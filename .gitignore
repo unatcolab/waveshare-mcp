@@ -1,0 +1,14 @@
+/workspace/
+session-logs/
+session_logs/
+.impeccable/
+PRODUCT.md
+.claude/
+.codex/
+.gemini/
+.cursor/
+CLAUDE.local.md
+.env
+.env.*
+*.local
+.DS_Store

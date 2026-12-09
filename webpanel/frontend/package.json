@@ -1,0 +1,19 @@
+{
+  "name": "hardware-decomp-web-panel-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^5.0.3",
+    "@tsconfig/svelte": "^5.0.4",
+    "svelte": "^5.25.0",
+    "svelte-check": "^4.1.6",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.2"
+  }
+}

@@ -1,0 +1,106 @@
+# Editable VID/PID -> logical device alias map.
+# Serial tools only accept device_class: uart. CAN/Flipper ports are rejected
+# for capture_serial/write_serial by design.
+devices:
+  - alias: isolated_multibus
+    description: Waveshare Industrial Isolated Multi-Bus Converter (FT232RL)
+    vid: 0x0403
+    pid: 0x6001
+    device_class: uart
+    transport: ftdi
+    min_baudrate: 300
+    max_baudrate: 921600
+    notes: >-
+      In-line Group A (USB/RS232/TTL) to Group B (RS485/RS232/TTL) bridge.
+      RS485 direction control is automatic; local echo may appear on RX
+      depending on mode and wiring, so a wired loopback or a second node is
+      needed for a positive test.
+
+  - alias: ch347_uart
+    description: Waveshare USB to UART/I2C/SPI/JTAG (CH347 UART port)
+    vid: 0x1a86
+    # No PID: match CH347 modes that expose a tty (including M0/M1/M3).
+    device_class: uart
+    transport: ch347
+    min_baudrate: 1200
+    max_baudrate: 9000000
+    notes: M0 exposes two CDC ttys; M2 is HID-only and exposes no native tty.
+
+  - alias: ch347_m0
+    description: CH347 dual UART (M0 USB inventory)
+    vid: 0x1a86
+    pid: 0x55da
+    device_class: ch347
+    transport: usb
+    ch347_mode: M0
+
+  - alias: ch347_spi
+    description: Waveshare USB to UART/I2C/SPI/JTAG (CH347, M1 SPI capable)
+    vid: 0x1a86
+    pid: 0x55db
+    device_class: ch347
+    transport: usb
+    ch347_mode: M1
+
+  - alias: ch347_m2
+    description: CH347 HID UART/I2C/SPI (M2, inventory only)
+    vid: 0x1a86
+    pid: 0x55dc
+    device_class: ch347
+    transport: usb
+    ch347_mode: M2
+
+  - alias: ch347_jtag
+    description: Waveshare USB to UART/I2C/SPI/JTAG (CH347, M3 JTAG)
+    vid: 0x1a86
+    pid: 0x55dd
+    device_class: ch347
+    transport: usb
+    ch347_mode: M3
+
+  - alias: ch347f
+    description: CH347F variant (runtime-multiplexed interfaces)
+    vid: 0x1a86
+    pid: 0x55de
+    device_class: ch347
+    transport: usb
+    ch347_mode: CH347F
+
+  - alias: ch347_other
+    description: Other CH347 packaging (PID 0x55e7)
+    vid: 0x1a86
+    pid: 0x55e7
+    device_class: ch347
+    transport: usb
+    ch347_mode: unknown
+
+  - alias: waveshare_can_a
+    description: Waveshare USB to CAN Adapter Model A (STM32 + CH340)
+    vid: 0x1a86
+    pid: 0x7523
+    device_class: can
+    transport: serial
+    host_baudrate: 2000000
+    # REQUIRED stable physical selector. USB-CAN-A shares the CH340 VID:PID
+    # with many plain UART bridges. The shared ID is not admitted as generic
+    # UART, and a bare tty path is not stable across replug. Set one of:
+    #   serial_number: "0001"
+    #   usb_location: "1-2.3"        # udevadm info -q property -n /dev/ttyUSBx
+    serial_number: null
+    usb_location: null
+    # REQUIRED with a physical selector: add silent_mode_code as an integer
+    # (1 or 2) only after verifying silent behavior for this adapter's exact
+    # firmware off the live bus. There is no default; the two codes can mean
+    # different modes on different firmware. Without a selector this entry is
+    # unconfigured.
+    notes: >-
+      Host serial link defaults to 2 Mbaud 8N1. Mode and CAN bitrate persist
+      across power cycles until the reset button is held during power-up.
+
+  - alias: flipper_zero
+    description: Flipper Zero USB CDC CLI (inventory/read-only only)
+    vid: 0x0483
+    pid: 0x5740
+    device_class: flipper
+    transport: usb
+    max_baudrate: 3000000

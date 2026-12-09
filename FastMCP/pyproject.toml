@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "waveshare-bench-mcp"
+version = "0.1.0"
+description = "Read-only-by-default MCP server for Waveshare USB/serial/CAN/SPI/JTAG adapters"
+requires-python = ">=3.11"
+classifiers = ["Operating System :: POSIX :: Linux"]
+dependencies = [
+  "mcp>=1.2.0,<2",
+  "pydantic>=2.7",
+  "pyserial>=3.5",
+  "pyusb>=1.2.1",
+  "cantools>=40.2.2",
+  "pyyaml>=6.0",
+  "anyio>=4.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "pytest-asyncio>=0.23",
+  "ruff>=0.6",
+]
+
+[project.scripts]
+waveshare-bench-mcp = "waveshare_bench_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/waveshare_bench_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
