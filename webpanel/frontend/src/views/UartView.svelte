@@ -10,7 +10,28 @@
     SerialWriteResult,
   } from '../lib/types';
 
-  const STD_BAUDS = [300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1000000, 2000000];
+  const STD_BAUDS = [
+    300, 600, 1200, 2400, 4800, 9600, 14400, 19200, 38400, 57600, 115200, 230400,
+    460800, 500000, 576000, 921600, 1000000, 1500000, 2000000, 3000000,
+    4000000, 6000000, 7500000, 9000000,
+  ];
+  const MAX_TX_BYTES = 4096;
+  const utf8Encoder = new TextEncoder();
+
+  function inRange(value: unknown, min: number, max: number): value is number {
+    return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
+  }
+
+  function parseTxHex(payload: string): { compact: string; bytes: number; error: string | null } {
+    const compact = payload.replace(/\s+/g, '');
+    const bytes = Math.floor(compact.length / 2);
+    const error = !compact ? 'Enter at least one byte'
+      : !/^[0-9a-fA-F]+$/.test(compact) ? 'Non-hex characters in payload'
+      : compact.length % 2 !== 0 ? 'Odd number of hex digits'
+      : bytes > MAX_TX_BYTES ? 'Payload exceeds 4096 bytes'
+      : null;
+    return { compact, bytes, error };
+  }
 
   const uartOptions = $derived.by(() => {
     const devs = (bench.inventory?.devices ?? []).filter((d) => d.device_class === 'uart');
@@ -34,6 +55,7 @@
   let sampleSec = $state(1.0);
   let estimating = $state(false);
   let baudRes = $state<BaudEstimateResult | null>(null);
+  let baudResDevice = $state('');
 
   // TX state (serial_tx gated)
   let txEncoding = $state<'utf8' | 'hex'>('utf8');
@@ -53,6 +75,31 @@
   let pollingModbus = $state(false);
   let mbRes = $state<ModbusPollResult | null>(null);
 
+  const deviceInput = $derived(device.trim());
+  const baudOptions = $derived.by(() => {
+    const matches = bench.inventory?.devices.filter((d) =>
+      d.device_class === 'uart' && (d.alias === deviceInput || d.serial_port === deviceInput),
+    );
+    const adapter = matches?.length === 1 ? matches[0] : undefined;
+    const minBaud = adapter?.min_baudrate ?? 0;
+    const maxBaud = adapter?.max_baudrate ?? Infinity;
+    const rates = new Set(STD_BAUDS.filter((b) => b >= minBaud && b <= maxBaud));
+    const best = baudResDevice === deviceInput ? baudRes?.best_baud : null;
+    if (best && Number.isInteger(best) && best >= minBaud && best <= maxBaud) rates.add(best);
+    return Array.from(rates).sort((a, b) => a - b);
+  });
+  const baudValid = $derived(baudOptions.includes(baudrate));
+  const uartBusy = $derived(capturing || estimating || transmitting || pollingModbus);
+  const canCapture = $derived(
+    bench.canInvokeRead && !uartBusy && Boolean(deviceInput) && baudValid && inRange(durationSec, 0.5, 60),
+  );
+  const canEstimate = $derived(bench.canInvokeRead && !uartBusy && Boolean(deviceInput) && inRange(sampleSec, 0.5, 3));
+  const suggestedBaud = $derived(baudRes?.best_baud ?? null);
+  const canUseSuggestedBaud = $derived(
+    baudResDevice === deviceInput && suggestedBaud !== null && baudOptions.includes(suggestedBaud),
+  );
+  const txReadBackPath = $derived(txRes?.workspace_rel_path || txRes?.log_path);
+
   const mbMaxQuantity = $derived(mbFunctionCode === 1 || mbFunctionCode === 2 ? 2000 : 125);
 
   $effect(() => {
@@ -62,15 +109,11 @@
   });
 
   const mbError = $derived.by((): string | null => {
-    const slave = Number(mbSlaveId);
-    if (!Number.isInteger(slave) || slave < 1 || slave > 247) return 'Slave ID must be 1–247';
-    const start = Number(mbStartAddr);
-    if (!Number.isInteger(start) || start < 0 || start > 65535) return 'Start address must be 0–65535';
-    const qty = Number(mbQuantity);
-    if (!Number.isInteger(qty) || qty < 1 || qty > mbMaxQuantity) return `Quantity must be 1–${mbMaxQuantity}`;
-    if (start + qty > 65536) return 'start_address + quantity exceeds 65536';
-    const to = Number(mbTimeoutSec);
-    if (!Number.isFinite(to) || to < 0.05 || to > 5.0) return 'Timeout must be 0.05–5.0 s';
+    if (!inRange(mbSlaveId, 1, 247) || !Number.isInteger(mbSlaveId)) return 'Slave ID must be 1–247';
+    if (!inRange(mbStartAddr, 0, 65535) || !Number.isInteger(mbStartAddr)) return 'Start address must be 0–65535';
+    if (!inRange(mbQuantity, 1, mbMaxQuantity) || !Number.isInteger(mbQuantity)) return `Quantity must be 1–${mbMaxQuantity}`;
+    if (mbStartAddr + mbQuantity > 65536) return 'Start address + quantity exceeds 65536';
+    if (!inRange(mbTimeoutSec, 0.05, 5)) return 'Timeout must be 0.05–5 s';
     return null;
   });
 
@@ -83,33 +126,27 @@
     });
   });
 
-  const txHexError = $derived.by((): string | null => {
-    if (txEncoding !== 'hex' || !txPayload.trim()) return null;
-    const compact = txPayload.replace(/\s+/g, '');
-    if (!/^[0-9a-fA-F]+$/.test(compact)) return 'Non-hex characters in payload';
-    if (compact.length % 2 !== 0) return 'Odd number of hex digits';
-    return null;
-  });
-
-  const txByteEstimate = $derived.by(() => {
-    if (txEncoding === 'hex') {
-      const clean = txPayload.replace(/\s+/g, '');
-      return Math.floor(clean.length / 2);
-    }
-    const base = new TextEncoder().encode(txPayload).length;
-    return base + (txAppendNewline ? 2 : 0);
-  });
+  const txHex = $derived(txEncoding === 'hex' ? parseTxHex(txPayload) : null);
+  const txByteEstimate = $derived(txHex?.bytes ?? utf8Encoder.encode(txPayload).length + (txAppendNewline ? 2 : 0));
+  const txError = $derived(
+    !inRange(txReadBackSec, 0, 60) ? 'Read-back must be 0–60 s'
+      : !txPayload.length ? 'Enter a payload'
+      : txHex?.error ?? (txByteEstimate > MAX_TX_BYTES ? 'Payload exceeds 4096 bytes' : null),
+  );
+  const canWrite = $derived(bench.canInvokeWrite('write_serial') && !uartBusy && Boolean(deviceInput) && baudValid && !txError);
+  const canPoll = $derived(bench.canInvokeWrite('modbus_rtu_poll') && !uartBusy && Boolean(deviceInput) && baudValid && !mbError);
 
   async function runCapture(): Promise<void> {
+    if (!canCapture) return;
     capturing = true;
     try {
       const res = await bench.callTool<SerialCaptureResult>('capture_serial', {
-        device_alias_or_port: device,
-        baudrate: Number(baudrate),
-        duration_sec: Number(durationSec),
-        bytesize: Number(bytesize),
+        device_alias_or_port: deviceInput,
+        baudrate,
+        duration_sec: durationSec,
+        bytesize,
         parity,
-        stopbits: Number(stopbits),
+        stopbits,
         encoding_preview: encodingPreview,
       });
       if (res.ok && res.result) {
@@ -122,13 +159,16 @@
   }
 
   async function runBaudEstimate(): Promise<void> {
+    if (!canEstimate) return;
+    const scannedDevice = deviceInput;
     estimating = true;
     try {
       const res = await bench.callTool<BaudEstimateResult>('estimate_uart_baud', {
-        device_alias_or_port: device,
-        sample_sec_per_rate: Number(sampleSec),
+        device_alias_or_port: scannedDevice,
+        sample_sec_per_rate: sampleSec,
       });
       if (res.ok && res.result) {
+        baudResDevice = scannedDevice;
         baudRes = res.result;
       }
     } finally {
@@ -137,22 +177,23 @@
   }
 
   async function runWrite(): Promise<void> {
+    if (!canWrite) return;
     transmitting = true;
     try {
       const res = await bench.callTool<SerialWriteResult>('write_serial', {
-        device_alias_or_port: device,
-        baudrate: Number(baudrate),
-        payload: txPayload,
+        device_alias_or_port: deviceInput,
+        baudrate,
+        payload: txHex?.compact ?? txPayload,
         encoding: txEncoding,
-        bytesize: Number(bytesize),
+        bytesize,
         parity,
-        stopbits: Number(stopbits),
-        append_newline: txEncoding === 'utf8' ? txAppendNewline : false,
-        read_back_sec: Number(txReadBackSec),
+        stopbits,
+        append_newline: txEncoding === 'utf8' && txAppendNewline,
+        read_back_sec: txReadBackSec,
       });
       if (res.ok && res.result) {
         txRes = res.result;
-        void bench.refreshArtifacts();
+        if (res.result.log_path || res.result.workspace_rel_path) void bench.refreshArtifacts();
       }
     } finally {
       transmitting = false;
@@ -160,19 +201,19 @@
   }
 
   async function runModbusPoll(): Promise<void> {
-    if (mbError) return;
+    if (!canPoll) return;
     pollingModbus = true;
     try {
       const args: Record<string, unknown> = {
-        device_alias_or_port: device,
-        baudrate: Number(baudrate),
-        slave_id: Number(mbSlaveId),
-        function_code: Number(mbFunctionCode),
-        start_address: Number(mbStartAddr),
-        quantity: Number(mbQuantity),
+        device_alias_or_port: deviceInput,
+        baudrate,
+        slave_id: mbSlaveId,
+        function_code: mbFunctionCode,
+        start_address: mbStartAddr,
+        quantity: mbQuantity,
         parity,
-        stopbits: Number(stopbits),
-        timeout_sec: Number(mbTimeoutSec),
+        stopbits,
+        timeout_sec: mbTimeoutSec,
       };
       if (mbEchoMode === 'on') args.strip_local_echo = true;
       else if (mbEchoMode === 'off') args.strip_local_echo = false;
@@ -220,8 +261,11 @@
 
       <div class="field" style="width: 115px">
         <label for="uart-baud">Baudrate</label>
-        <select id="uart-baud" class="mono" bind:value={baudrate}>
-          {#each STD_BAUDS as b}
+        <select id="uart-baud" class="mono" bind:value={baudrate} aria-invalid={!baudValid}>
+          {#if !baudValid}
+            <option value={baudrate} disabled>{baudrate} (unsupported)</option>
+          {/if}
+          {#each baudOptions as b}
             <option value={b}>{b}</option>
           {/each}
         </select>
@@ -259,7 +303,7 @@
         </select>
       </div>
 
-      <button class="primary" disabled={!bench.canInvokeRead || capturing} onclick={() => void runCapture()}>
+      <button class="primary" disabled={!canCapture} onclick={() => void runCapture()}>
         {capturing ? 'Capturing…' : 'Capture UART'}
       </button>
 
@@ -270,28 +314,36 @@
         <input id="baud-sample" class="mono" type="number" min="0.5" max="3" step="0.5" bind:value={sampleSec} />
       </div>
 
-      <button disabled={!bench.canInvokeRead || estimating} onclick={() => void runBaudEstimate()}>
+      <button disabled={!canEstimate} onclick={() => void runBaudEstimate()}>
         {estimating ? 'Estimating…' : 'Auto-Baud Scan'}
       </button>
     </div>
+    {#if !baudValid}
+      <div class="notice amber">Select a supported baud rate for {deviceInput} before capturing, transmitting or polling.</div>
+    {/if}
 
     {#if baudRes}
       <div class="baud-panel" transition:slide={{ duration: 180 }}>
         <div class="sub-head">
           <span class="mono">
-            Auto-Baud Result:
-            {#if baudRes.best_baud}
-              <strong class="emerald">{baudRes.best_baud} bps</strong>
+            Auto-Baud Result · {baudResDevice}:
+            {#if suggestedBaud !== null}
+              <strong class="emerald">{suggestedBaud} bps</strong>
             {:else}
               <strong class="amber">No confident text-like rate</strong>
             {/if}
           </span>
-          {#if baudRes.best_baud}
-            <button class="primary" onclick={() => { if (baudRes?.best_baud) baudrate = baudRes.best_baud; }}>
-              Use {baudRes.best_baud} bps
+          {#if suggestedBaud !== null}
+            <button class="primary" disabled={!canUseSuggestedBaud} onclick={() => {
+              if (canUseSuggestedBaud && suggestedBaud !== null) baudrate = suggestedBaud;
+            }}>
+              Use {suggestedBaud} bps
             </button>
           {/if}
         </div>
+        {#if suggestedBaud !== null && !canUseSuggestedBaud}
+          <div class="notice amber">The suggested rate is not available for this selection. Scan the current device again.</div>
+        {/if}
         <div class="baud-bars">
           {#each baudRes.candidates as c (c.baud)}
             <div class="baud-row" class:best={c.baud === baudRes.best_baud}>
@@ -354,8 +406,8 @@
         </div>
 
         <div class="field" style="width: 118px">
-          <label for="tx-rb">Read-back (0–5 s)</label>
-          <input id="tx-rb" class="mono" type="number" min="0" max="5" step="0.25" bind:value={txReadBackSec} />
+          <label for="tx-rb">Read-back (0–60 s)</label>
+          <input id="tx-rb" class="mono" type="number" min="0" max="60" step="0.25" bind:value={txReadBackSec} />
         </div>
 
         {#if txEncoding === 'utf8'}
@@ -365,12 +417,12 @@
           </label>
         {/if}
 
-        {#if txHexError}
-          <span class="pill crimson">{txHexError}</span>
+        {#if txError && (txPayload.length > 0 || !inRange(txReadBackSec, 0, 60))}
+          <span class="pill crimson">{txError}</span>
         {/if}
 
-        <span class="mono byte-count" class:over={txByteEstimate > 4096}>
-          {txByteEstimate} / 4096 B
+        <span class="mono byte-count" class:over={txByteEstimate > MAX_TX_BYTES}>
+          {txByteEstimate} / {MAX_TX_BYTES} B
         </span>
       </div>
 
@@ -384,7 +436,7 @@
         ></textarea>
         <button
           class="amber"
-          disabled={!bench.canInvokeWrite('write_serial') || transmitting || !txPayload || Boolean(txHexError) || txByteEstimate > 4096}
+          disabled={!canWrite}
           onclick={() => void runWrite()}
         >
           {transmitting ? 'Sending…' : 'Transmit'}
@@ -397,22 +449,30 @@
             <span class="pill emerald mono">{txRes.bytes_written} B written</span>
             <span class="pill mono">tx {shortSha(txRes.payload_sha256)}</span>
             <span class="pill mono">rx {txRes.read_back_bytes} B</span>
-            {#if txRes.workspace_rel_path || txRes.log_path}
+            {#if txReadBackPath}
               <button
                 class="tiny"
                 style="margin-left:auto"
-                onclick={() => txRes && bench.openArtifactInHex(txRes.workspace_rel_path || txRes.log_path || '')}
+                onclick={() => txReadBackPath && bench.openArtifactInHex(txReadBackPath)}
               >
                 Open Read-Back
               </button>
             {/if}
             <button
-              style={txRes.workspace_rel_path || txRes.log_path ? '' : 'margin-left:auto'}
+              style={txReadBackPath ? '' : 'margin-left:auto'}
               onclick={() => txRes && bench.jumpToAudit(txRes.audit_id)}
             >
               Audit {txRes.audit_id.slice(0, 8)}
             </button>
           </div>
+          {#if txRes.read_back_capture_truncated}
+            <div class="notice amber">
+              Read-back capture hit the capture size limit; some trailing bytes were not recorded.
+            </div>
+          {/if}
+          {#if txRes.read_back_preview_truncated}
+            <div class="notice amber">Read-back preview clipped. Open the saved read-back to see all captured bytes.</div>
+          {/if}
           {#if txRes.read_back_notice}
             <div class="notice amber">{txRes.read_back_notice}</div>
           {/if}
@@ -482,7 +542,7 @@
 
         <button
           class="amber"
-          disabled={!bench.canInvokeWrite('modbus_rtu_poll') || pollingModbus || Boolean(mbError)}
+          disabled={!canPoll}
           onclick={() => void runModbusPoll()}
         >
           {pollingModbus ? 'Polling…' : 'Poll Modbus RTU'}

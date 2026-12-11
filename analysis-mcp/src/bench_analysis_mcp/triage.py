@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import bz2
-import errno
 import hashlib
 import json
 import lzma
@@ -24,11 +23,13 @@ from heapq import merge
 from itertools import chain, islice
 from operator import itemgetter
 from pathlib import Path
+from threading import Event, Lock
 from typing import Any, BinaryIO, Literal, NamedTuple
 from uuid import UUID
 
 from .byte_stats import byte_histogram, entropy_from_counts
 from .errors import SandboxTimeoutError, SandboxUnavailableError, ToolInputError, WorkspaceViolation
+from .lifecycle import _check_cancelled
 from .sandbox import (
     _run_bounded_subprocess,
     probe_bwrap,
@@ -39,12 +40,13 @@ from .workspace import (
     _assert_unchanged_file,
     _hash_open_file,
     _pending_output_dir,
+    _PendingOutput,
+    _pin_workspace_root,
     _pread_exact,
     _read_exact,
     _read_exact_into,
     _read_stable_file,
-    canonical_workspace,
-    ensure_cache_dir,
+    _require_current_workspace_file,
     open_workspace_fd_ro,
     open_workspace_ro,
     snapshot_workspace_file,
@@ -129,6 +131,7 @@ _ZIP64_DESCRIPTOR = struct.Struct("<IQQ")
 _ZIP_AES_METHOD = 99
 _ZIP_AES_EXTRA_ID = 0x9901
 _ZIP_AES_EXTRA = struct.Struct("<H2sBH")
+_ZIP_TRADITIONAL_HEADER_BYTES = 12
 _ZIP_METHODS = frozenset({*range(7), 8, 9, 10, 12, 14, 16, 18, 19, *range(93, 99)})
 _ZIP_SMALL_EXTRA_BYTES = 4096
 _PEM_BEGIN = b"-----BEGIN "
@@ -170,16 +173,21 @@ _UBI_VID_HEADER_SIZE = 64
 _UBI_MAX_ERASE_COUNTER = (1 << 31) - 1
 _UBIFS_MAGIC = b"\x31\x18\x10\x06"
 _UBIFS_NODE_HEADER = struct.Struct("<4xI8xIBB2x")
+_UBIFS_INODE_HEADER = struct.Struct("<92xI16xI16xH26x")
+_UBIFS_DATA_HEADER = struct.Struct("<40xIHH")
 _UBIFS_ENTRY_HEADER = struct.Struct("<49xBH4x")
 _UBIFS_INDEX_HEADER = struct.Struct("<24xH2x")
 _UBIFS_SIGNATURE_HEADER = struct.Struct("<24xII32x")
 _UBIFS_INDEX_BRANCH_MIN = 12 + 8  # LEB, offset, length, and a simple key.
 _UBIFS_INDEX_BRANCH_MAX = _UBIFS_INDEX_BRANCH_MIN + 64  # Optional authentication hash.
-_UBIFS_MAX_INLINE_NODE_SIZE = 4256
+_UBIFS_BLOCK_BYTES = 4096
+_UBIFS_COMPRESSION_TYPES = 4
+_UBIFS_CIPHER_BLOCK_BYTES = 16
+_UBIFS_MAX_INLINE_NODE_SIZE = _UBIFS_INODE_HEADER.size + _UBIFS_BLOCK_BYTES
 # On-flash node type IDs. The maximum for index, orphan, and signature nodes depends on the volume.
 _UBIFS_NODE_TYPES: tuple[tuple[str, int, int | None], ...] = (
-    ("inode", 160, _UBIFS_MAX_INLINE_NODE_SIZE),
-    ("data", 48, 4144),
+    ("inode", _UBIFS_INODE_HEADER.size, _UBIFS_MAX_INLINE_NODE_SIZE),
+    ("data", _UBIFS_DATA_HEADER.size + 1, _UBIFS_DATA_HEADER.size + _UBIFS_BLOCK_BYTES),
     ("directory_entry", _UBIFS_ENTRY_HEADER.size + 1, 312),
     ("extended_attribute", _UBIFS_ENTRY_HEADER.size + 1, 312),
     ("truncation", 56, 56),
@@ -235,8 +243,10 @@ _ANDROID_VENDOR_BOOT_FIELDS = struct.Struct("<8xII8xI2068xII8x")
 _ANDROID_VENDOR_TABLE_FIELDS = struct.Struct("<4I")
 _ANDROID_VENDOR_HEADER_BYTES = {3: 2112, 4: 2128}
 _ANDROID_VENDOR_PAGE_SIZES = frozenset({2048, 4096, 8192, 16384})
-_ANDROID_VENDOR_ENTRY = struct.Struct("<3I96x")
+_ANDROID_VENDOR_ENTRY_FIELDS = struct.Struct("<3I")
 _ANDROID_VENDOR_NAME_BYTES = 32
+_ANDROID_VENDOR_ENTRY_PREFIX_BYTES = _ANDROID_VENDOR_ENTRY_FIELDS.size + _ANDROID_VENDOR_NAME_BYTES
+_ANDROID_VENDOR_ENTRY_BYTES = _ANDROID_VENDOR_ENTRY_PREFIX_BYTES + 64  # Vendor-defined board_id.
 _ANDROID_VENDOR_PROBE_ENTRIES = 4096
 _ANDROID_VENDOR_SHORT_TABLE = 16
 _ANDROID_SPARSE_MAGIC = b"\x3a\xff\x26\xed"
@@ -281,6 +291,7 @@ _GPT_V1_MARKER = re.compile(_GPT_MAGIC + rb"(?=\x00\x00\x01\x00.{8}\x00{4})", re
 _GPT_HEADER = struct.Struct("<12xII4x4Q16xQ3I")
 _GPT_PMBR_ENTRY = struct.Struct("<4xB3xII")
 _GPT_ENTRY_LBAS = struct.Struct("<QQ")
+_GPT_ENTRY_GEOMETRY_BYTES = 32 + _GPT_ENTRY_LBAS.size
 _GPT_SECTOR_SIZES = tuple(1 << shift for shift in range(9, 17))
 _GPT_ZERO_GUID = bytes(16)
 _GPT_MIN_TABLE_RESERVATION = 16 * 1024
@@ -322,6 +333,7 @@ _EXFAT_EXT_SIGNATURE = b"\0\0\x55\xaa"
 _EXFAT_LAST_CLUSTER = 0xFFFFFFFF
 _EXFAT_NONZERO_RUN = re.compile(rb"[^\x00]+")
 _EXFAT_ROOT_PROBE_ENTRIES = 512
+_EXFAT_CHAIN_PROBE = 256  # Also covers every cluster of a maximum-size up-case table.
 _EXFAT_FAT_PREFIX = b"\xff" * 7
 _NTFS_MAGIC = b"NTFS    "
 _NTFS_MARKER = re.compile(_NTFS_MAGIC + rb"\x00[\x02\x04\x08\x10].\x00{7}", re.DOTALL)
@@ -348,7 +360,9 @@ _EXT4_RO_MARKERS = 0x1F778
 _EXT4_JOURNAL_DEVICE = 0x08
 _EXT4_META_BG = 0x10
 _EXT4_64BIT = 0x80
+_EXT4_FLEX_BG = 0x200
 _EXT4_CSUM_SEED = 0x2000
+_EXT4_GDT_CSUM = 0x10
 _EXT4_BIGALLOC = 0x200
 _EXT4_METADATA_CSUM = 0x400
 _EXT4_MIN_PROBE_BYTES = 0x15C
@@ -378,7 +392,8 @@ _F2FS_SUPER_CRC_OFFSET = 3068
 _F2FS_SUPER_SIZE = _F2FS_SUPER_CRC_OFFSET + 4
 _F2FS_SEGMENT_BLOCKS = 512
 _F2FS_CRC_SEED = 0xF2F52010 ^ 0xFFFFFFFF
-_F2FS_CHECKPOINT_HEADER = struct.Struct("<136xII20xI")
+_F2FS_CHECKPOINT_HEADER = struct.Struct("<Q128xII20xI")
+_F2FS_CP_MIN_CRC_OFFSET = 192
 _F2FS_SB_CSUM = 0x0800
 _F2FS_READONLY = 0x4000
 _F2FS_DEVICE_ALIAS = 0x8000
@@ -417,6 +432,8 @@ _XFS_U64 = struct.Struct(">Q")
 _XFS_AGF = struct.Struct(">12I")
 _XFS_AGI = struct.Struct(">4I")
 _XFS_AG_HEADERS = ((b"XAGF\0\0\0\1", 64, 216), (b"XAGI\0\0\0\1", 296, 312), (b"XAFL", 8, 32))
+_XFS_AGFL_HEADER_SIZE = 36
+_XFS_MIN_AG_BLOCKS = 64
 _XFS_SB_CRC = 224
 _XFS_META_UUID = 1 << 2
 _XFS_ZONED = 1 << 9
@@ -534,7 +551,6 @@ _LUKS2_CHECKSUMS = {
     b"sha3-512": hashlib.sha3_512,
 }
 _LUKS2_U64_MAX = (1 << 64) - 1
-_LUKS2_BACKUP_FLAGS = ("backup-final", "backup-previous", "backup-moved-segment")
 _LUKS2_JSON_DEPTH = 32  # json-c's default limit, used by cryptsetup.
 _LUKS2_JSON_STRUCTURE = re.compile(rb'"(?:[^"\\]++|\\.)*+"|[\[\]{}]', re.DOTALL)
 _LUKS2_JSON_CLOSE = re.compile(rb"[ \t\r\n]*+[}\]]")
@@ -1579,9 +1595,22 @@ def _detect_cortex_m_vector_tables(data: bytes) -> list[dict[str, Any]]:
     return hits
 
 
-@lru_cache(maxsize=1)
-def _can_sandbox_probes() -> bool:
-    return probe_bwrap().available
+_sandbox_probe_available: bool | None = None
+_sandbox_probe_lock = Lock()
+
+
+def _can_sandbox_probes(cancel: Event | None) -> bool:
+    global _sandbox_probe_available
+    while (available := _sandbox_probe_available) is None:
+        _check_cancelled(cancel)
+        if not _sandbox_probe_lock.acquire(timeout=0.05):
+            continue
+        try:
+            if _sandbox_probe_available is None:
+                _sandbox_probe_available = probe_bwrap(cancel=cancel).available
+        finally:
+            _sandbox_probe_lock.release()
+    return available
 
 
 def _strict_sandbox_probes() -> bool:
@@ -1592,18 +1621,22 @@ def _probe_streams(
     args: list[str],
     *,
     timeout_sec: float,
-    pass_fds: tuple[int, ...] = (),
+    fd: int | None = None,
     ro_bind_dirs: tuple[Path, ...] = (),
+    sandbox_ready: bool = False,
+    cancel: Event | None = None,
 ) -> tuple[bytes, bytes] | None:
+    _check_cancelled(cancel)
     strict = _strict_sandbox_probes()
-    if (pass_fds or ro_bind_dirs) and (strict or _can_sandbox_probes()):
+    if (fd is not None or ro_bind_dirs) and (strict or sandbox_ready or _can_sandbox_probes(cancel)):
         try:
             _, stdout, stderr = run_readonly_probe_sandboxed(
                 args,
-                fd=pass_fds[0] if pass_fds else None,
+                fd=fd,
                 ro_bind_dirs=ro_bind_dirs,
                 timeout_sec=timeout_sec,
                 max_stream_bytes=_SUBPROC_OUTPUT_CAP,
+                cancel=cancel,
             )
             return stdout, stderr
         except SandboxUnavailableError:
@@ -1618,15 +1651,18 @@ def _probe_streams(
             timeout_sec=timeout_sec,
             max_stream_bytes=_SUBPROC_OUTPUT_CAP,
             env={"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"},
-            pass_fds=pass_fds,
+            pass_fds=(fd,) if fd is not None else (),
+            cancel=cancel,
         )
     except (OSError, SandboxTimeoutError):
         return None
     return stdout, stderr
 
 
-def _run_readonly_tool(args: list[str], *, timeout_sec: float, pass_fds: tuple[int, ...] = ()) -> str | None:
-    streams = _probe_streams(args, timeout_sec=timeout_sec, pass_fds=pass_fds)
+def _run_readonly_tool(
+    args: list[str], *, timeout_sec: float, fd: int | None = None, cancel: Event | None = None,
+) -> str | None:
+    streams = _probe_streams(args, timeout_sec=timeout_sec, fd=fd, cancel=cancel)
     if streams is None:
         return None
     stdout, stderr = streams
@@ -1846,7 +1882,10 @@ def _has_zlib_stream(
 
 def _has_bzip2_stream(data: bytes, off: int, file_size: int, work: list[int]) -> bool:
     if data[off + 4] == _BZIP2_END_MAGIC[0]:
-        return data.startswith(_BZIP2_EMPTY_TAIL, off + 4)
+        tail = off + 4
+        return tail + len(_BZIP2_EMPTY_TAIL) <= file_size and data.startswith(
+            _BZIP2_EMPTY_TAIL[:len(data) - tail], tail
+        )
     visible = len(data)
     if off + 18 > visible or off + 34 > file_size:
         return False
@@ -1885,11 +1924,12 @@ def _has_bzip2_stream(data: bytes, off: int, file_size: int, work: list[int]) ->
     return decoder.eof or len(prefix) > _STREAM_PROBE_OUTPUT_BYTES or (decoder.needs_input and end < file_size)
 
 
-def _bzip2_streams(data: bytes, file_size: int) -> Iterator[tuple[int, None]]:
+def _bzip2_streams(data: bytes, file_size: int, *, cancel: Event | None) -> Iterator[tuple[int, None]]:
     start = 0
     visible = len(data)
     work = [max(256 * 1024, 2 * visible)]
     while (off := data.find(_BZIP2_PREFIX, start)) >= 0:
+        _check_cancelled(cancel)
         # Use the native literal search on sparse data and skip dense bare prefixes in C.
         stop = min(visible, off + _BZIP2_PROBE_INPUT_BYTES)
         match = _BZIP2_SIGNATURE.search(data, off, stop)
@@ -2181,6 +2221,7 @@ def _lz4_block_output_size(data: bytes, pos: int, end: int, block_limit: int) ->
 
 def _lz4_frame_end(
     data: bytes, pos: int, file_size: int, block_max: int, flags: int, expected: int | None, work: list[int],
+    *, cancel: Event | None,
 ) -> tuple[int | None, int | None] | None:
     visible = len(data)
     block_checksum = 4 if flags & 0x10 else 0
@@ -2188,6 +2229,7 @@ def _lz4_frame_end(
     bound = file_size - content_checksum
     decoded = unknown_blocks = 0
     for index in range(_LZ4_PROBE_BLOCKS):
+        _check_cancelled(cancel)
         if pos + 4 > bound:
             return None
         if pos + 4 > visible:
@@ -2230,11 +2272,12 @@ def _lz4_frame_end(
     return None, None
 
 
-def _lz4_frames(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
+def _lz4_frames(data: bytes, file_size: int, *, cancel: Event | None) -> Iterator[tuple[int, dict[str, Any]]]:
     visible = len(data)
     # Two-bucket budget: short probes stay isolated from long chains without going unbudgeted.
     work = [max(65536, visible), max(65536, 2 * visible)]
     for off in _magic_offsets(data, _LZ4_MAGIC):
+        _check_cancelled(cancel)
         start = off + len(_LZ4_MAGIC)
         if start + 3 > visible:
             break
@@ -2248,7 +2291,7 @@ def _lz4_frames(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, An
             continue
         expected = _LE_U64.unpack_from(data, fields)[0] if flags & 8 else None
         block_max = 1 << (8 + 2 * block_code)
-        extent = _lz4_frame_end(data, checksum + 1, file_size, block_max, flags, expected, work)
+        extent = _lz4_frame_end(data, checksum + 1, file_size, block_max, flags, expected, work, cancel=cancel)
         if extent is None:
             continue
         end, decoded = extent
@@ -2263,10 +2306,11 @@ def _lz4_frames(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, An
         yield off, details
 
 
-def _known_lzma_size_offsets(data: bytes) -> Iterator[int]:
+def _known_lzma_size_offsets(data: bytes, *, cancel: Event | None) -> Iterator[int]:
     pos = 10
     visible = len(data)
     while (marker := data.find(_LZMA_KNOWN_SIZE_SUFFIX, pos)) >= 0:
+        _check_cancelled(cancel)
         off = marker - 10
         if data.startswith(_LZMA_ZERO_WINDOW, off + 1):
             # None of the intervening headers can have a nonzero dictionary size.
@@ -2299,12 +2343,13 @@ def _has_lzma_prefix(
     return _decoded_stream_prefix(decoder.eof, len(decoded), clipped)
 
 
-def _lzma_alone_streams(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
+def _lzma_alone_streams(data: bytes, file_size: int, *, cancel: Event | None) -> Iterator[tuple[int, dict[str, Any]]]:
     unknown = (marker - 5 for marker in _magic_offsets(data, _LZMA_UNKNOWN_SIZE_MARKER) if marker >= 5)
     visible = len(data)
     view = None
     work = max(256 * 1024, 2 * visible)
-    for off in merge(_known_lzma_size_offsets(data), unknown):
+    for off in merge(_known_lzma_size_offsets(data, cancel=cancel), unknown):
+        _check_cancelled(cancel)
         if off + _LZMA_HEADER.size + 5 > visible or work < 1024:
             break
         properties, dictionary, unpacked = _LZMA_HEADER.unpack_from(data, off)
@@ -2374,9 +2419,10 @@ def _zip_local_header(data: bytes, off: int, file_size: int, extra_budgets: list
     payload = extra + extra_size
     available = file_size - payload
     aes = method == _ZIP_AES_METHOD
+    encrypted = bool(flags & 1)
     needs_zip64 = packed == _ZIP64_SENTINEL or unpacked == _ZIP64_SENTINEL
     if (
-        (not flags & 1 if aes else method not in _ZIP_METHODS)
+        (not encrypted if aes else method not in _ZIP_METHODS)
         or not name_size
         or payload > len(data)
         or (packed != _ZIP64_SENTINEL and packed > available)
@@ -2390,7 +2436,10 @@ def _zip_local_header(data: bytes, off: int, file_size: int, extra_budgets: list
             return None
         extra_budgets[bucket] -= extra_size
     zip64 = False
-    aes_overhead = aes_version = 0
+    masked = flags & 0x2000
+    traditional = encrypted and not (aes or masked or flags & 0x40)
+    encryption_overhead = _ZIP_TRADITIONAL_HEADER_BYTES if traditional else 0
+    aes_version = 0
     while extra < payload:
         start = extra + _ZIP_EXTRA_HEADER.size
         if start > payload:
@@ -2402,8 +2451,7 @@ def _zip_local_header(data: bytes, off: int, file_size: int, extra_budgets: list
         if field == 1:
             if zip64:
                 return None
-            # APPNOTE 4.5.3 permits a 0-byte ZIP64 extra field in a streamed local header
-            # (flag bit 3) when the 32-bit size fields are not 0xFFFFFFFF sentinels.
+            # Recognize streamed headers that defer both sizes to the ZIP64 descriptor.
             if size == 0:
                 if needs_zip64 or not (flags & 8):
                     return None
@@ -2418,7 +2466,7 @@ def _zip_local_header(data: bytes, off: int, file_size: int, extra_budgets: list
                 if packed == _ZIP64_SENTINEL:
                     packed = packed64
         elif aes and field == _ZIP_AES_EXTRA_ID:
-            if aes_overhead or size < _ZIP_AES_EXTRA.size:
+            if aes_version or size < _ZIP_AES_EXTRA.size:
                 return None
             aes_version, vendor, strength, method = _ZIP_AES_EXTRA.unpack_from(data, start)
             if (
@@ -2426,22 +2474,27 @@ def _zip_local_header(data: bytes, off: int, file_size: int, extra_budgets: list
                 or method not in _ZIP_METHODS or (aes_version == 2 and crc)
             ):
                 return None
-            aes_overhead = 16 + 4 * strength  # Salt, password verifier, authentication code.
-    if (needs_zip64 and not zip64) or (aes and not aes_overhead):
+            encryption_overhead = 16 + 4 * strength  # Salt, password verifier, authentication code.
+    if (needs_zip64 and not zip64) or (aes and not aes_version):
         return None
-    masked = flags & 0x2000
     streamed = flags & 8 and not masked
+    check_stored = method == 0 and not masked and (not encrypted or aes or traditional)
+    if check_stored:
+        if streamed and not packed and unpacked:
+            # Stored data has a known physical extent once its original size is known.
+            packed = unpacked + encryption_overhead
+            if not zip64 and packed > _ZIP64_SENTINEL:
+                return None
+        if (not streamed or (packed and unpacked)) and packed != unpacked + encryption_overhead:
+            return None
     descriptor = _ZIP64_DESCRIPTOR if zip64 else _ZIP_DESCRIPTOR
-    if max(packed, aes_overhead) + (descriptor.size if streamed else 0) > available:
+    if max(packed, encryption_overhead) + (descriptor.size if streamed else 0) > available:
         return None
-    if packed < aes_overhead and (packed or not (streamed or masked)):
-        return None
-    check_stored = method == 0 and not masked and (aes or not flags & 1)
-    if check_stored and (not streamed or (packed and unpacked)) and packed != unpacked + aes_overhead:
+    if packed < encryption_overhead and (packed or not (streamed or masked)):
         return None
     if streamed and packed and not _has_zip_descriptor(
         data, payload + packed, file_size, descriptor, 0 if aes_version == 2 else crc or None,
-        packed, packed - aes_overhead if check_stored else unpacked or None,
+        packed, packed - encryption_overhead if check_stored else unpacked or None,
     ):
         return None
     details: dict[str, Any] = {"record": "local_file", "compression_method": method, "zip64": zip64}
@@ -2492,7 +2545,7 @@ def _has_zip64_empty_footer(data: bytes, off: int, file_size: int) -> bool:
     return data.startswith(_ZIP_END_MAGIC, footer) and _has_zip_empty_end(data, footer, file_size, directory)
 
 
-def _zip_records(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
+def _zip_records(data: bytes, file_size: int, *, cancel: Event | None) -> Iterator[tuple[int, dict[str, Any]]]:
     end = len(data)
 
     def next_record(magic: bytes, start: int) -> int:
@@ -2506,6 +2559,7 @@ def _zip_records(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, A
     # Overlapping local headers may point into the same long sequence of extra fields.
     extra_budgets = [end, 2 * end]
     while (off := min(local, classic, extended)) < end:
+        _check_cancelled(cancel)
         if off == local:
             details = _zip_local_header(data, off, file_size, extra_budgets)
             if details is not None:
@@ -2583,16 +2637,22 @@ def _raw_crc32(view: memoryview, initial_state: int) -> int:
     return zlib.crc32(view, initial_state ^ _CRC32_MASK) ^ _CRC32_MASK
 
 
-def _ubi_erase_headers(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
+def _ubi_erase_headers(data: bytes, file_size: int, *, cancel: Event | None) -> Iterator[tuple[int, dict[str, Any]]]:
     view = memoryview(data)
     for off in _magic_offsets(data, _UBI_EC_PREFIX):
+        _check_cancelled(cancel)
         end = off + _UBI_EC_HEADER.size
         if end > len(data):
             break
         counter, vid_offset, data_offset, image_seq, crc = _UBI_EC_HEADER.unpack_from(data, off)
         if counter > _UBI_MAX_ERASE_COUNTER or vid_offset < _UBI_EC_HEADER.size:
             continue
-        if not vid_offset + _UBI_VID_HEADER_SIZE <= data_offset <= file_size - off:
+        vid_end = vid_offset + _UBI_VID_HEADER_SIZE
+        if not vid_end <= data_offset <= file_size - off:
+            continue
+        # UBI rounds the VID end up to a power-of-two I/O unit. Even the largest
+        # such unit that divides data_offset must put vid_end in the preceding unit.
+        if vid_end <= data_offset - (data_offset & -data_offset):
             continue
         if _raw_crc32(view[off : end - 4], _CRC32_MASK) != crc:
             continue
@@ -2605,12 +2665,13 @@ def _ubi_erase_headers(data: bytes, file_size: int) -> Iterator[tuple[int, dict[
         }
 
 
-def _ubifs_nodes(data: bytes) -> Iterator[tuple[int, dict[str, Any]]]:
+def _ubifs_nodes(data: bytes, *, cancel: Event | None) -> Iterator[tuple[int, dict[str, Any]]]:
     view = memoryview(data)
     # Two-bucket CRC budget: keeps large overlapping candidates from starving ordinary small nodes
     # while bounding dense short-node collisions.
     crc_work = [max(65536, 2 * len(data)), max(65536, 2 * len(data))]
     for off in _magic_offsets(data, _UBIFS_MAGIC):
+        _check_cancelled(cancel)
         if off + _UBIFS_NODE_HEADER.size > len(data):
             break
         crc, size, node_type, group = _UBIFS_NODE_HEADER.unpack_from(data, off)
@@ -2622,7 +2683,25 @@ def _ubifs_nodes(data: bytes) -> Iterator[tuple[int, dict[str, Any]]]:
             continue
         if maximum is not None and size > maximum:
             continue
-        if node_type in (2, 3):
+        if node_type == 0:
+            links, inline_size, compression = _UBIFS_INODE_HEADER.unpack_from(data, off)
+            actual = size - _UBIFS_INODE_HEADER.size
+            if compression >= _UBIFS_COMPRESSION_TYPES or inline_size > _UBIFS_BLOCK_BYTES:
+                continue
+            # The journal leaves data_len intact on deletion, but may omit the bytes.
+            if actual != inline_size and (links or actual):
+                continue
+        elif node_type == 1:
+            unpacked, compression, compressed = _UBIFS_DATA_HEADER.unpack_from(data, off)
+            if not 0 < unpacked <= _UBIFS_BLOCK_BYTES or compression >= _UBIFS_COMPRESSION_TYPES:
+                continue
+            actual = size - _UBIFS_DATA_HEADER.size
+            if not compression and actual != unpacked:
+                # File encryption can pad uncompressed data; compr_size then carries its length before encryption.
+                padded = (unpacked + _UBIFS_CIPHER_BLOCK_BYTES - 1) & -_UBIFS_CIPHER_BLOCK_BYTES
+                if compressed != unpacked or actual != padded:
+                    continue
+        elif node_type in (2, 3):
             inode_type, name_size = _UBIFS_ENTRY_HEADER.unpack_from(data, off)
             if size != _UBIFS_ENTRY_HEADER.size + name_size + 1 or inode_type >= 7 or data[end - 1] != 0:
                 continue
@@ -2649,7 +2728,7 @@ def _ubifs_nodes(data: bytes) -> Iterator[tuple[int, dict[str, Any]]]:
             yield off, {"node_type": kind, "size_bytes": size}
 
 
-def _first_jffs2_header(data: bytes, file_size: int) -> int | None:
+def _first_jffs2_header(data: bytes, file_size: int, *, cancel: Event | None) -> int | None:
     last_start = len(data) - 12
     if last_start < 0:
         return None
@@ -2658,6 +2737,7 @@ def _first_jffs2_header(data: bytes, file_size: int) -> int | None:
     for magic, fields, accurate_delta in _JFFS2_PROBES:
         start = 0
         while (off := data.find(magic, start, last_start + len(magic))) >= 0:
+            _check_cancelled(cancel)
             node_type, length, crc = fields.unpack_from(data, off)
             accurate_type = node_type | _JFFS2_ACCURATE
             if _JFFS2_MIN_NODE_SIZE.get(accurate_type, fields.size) <= length <= file_size - off:
@@ -2678,44 +2758,57 @@ def _first_jffs2_header(data: bytes, file_size: int) -> int | None:
 def _android_sparse_chunk_extent(
     data: bytes, pos: int, minimum_end: int, file_size: int, *,
     block_size: int, blocks_left: int, chunk_size: int, chunks: int, probe_chunks: int,
+    work: list[int],
 ) -> int | None:
     """Return the stored end, zero for a partial probe, or None for malformed metadata."""
     visible = len(data)
-    for _ in range(probe_chunks):
-        if pos + _ANDROID_SPARSE_CHUNK.size > visible:
-            return 0
-        kind, blocks, size = _ANDROID_SPARSE_CHUNK.unpack_from(data, pos)
-        if kind == _ANDROID_SPARSE_CRC:
-            if blocks:
-                return None
-            payload_size = 4
-        else:
-            if not 0 < blocks <= blocks_left:
-                return None
-            blocks_left -= blocks
-            if kind == _ANDROID_SPARSE_RAW:
-                payload_size = blocks * block_size
-            elif kind == _ANDROID_SPARSE_FILL:
+    bucket = probe_chunks > _ANDROID_SPARSE_SHORT_CHUNKS
+    limit = min(probe_chunks, work[bucket])
+    checked = 0
+    try:
+        for checked in range(1, limit + 1):
+            if pos + _ANDROID_SPARSE_CHUNK.size > visible:
+                checked -= 1  # This header was not read.
+                return 0
+            kind, blocks, size = _ANDROID_SPARSE_CHUNK.unpack_from(data, pos)
+            if kind == _ANDROID_SPARSE_CRC:
+                if blocks:
+                    return None
                 payload_size = 4
-            elif kind == _ANDROID_SPARSE_SKIP:
-                payload_size = 0
             else:
+                if not 0 < blocks <= blocks_left:
+                    return None
+                blocks_left -= blocks
+                if kind == _ANDROID_SPARSE_RAW:
+                    payload_size = blocks * block_size
+                elif kind == _ANDROID_SPARSE_FILL:
+                    payload_size = 4
+                elif kind == _ANDROID_SPARSE_SKIP:
+                    payload_size = 0
+                else:
+                    return None
+            minimum_end += payload_size
+            if size != chunk_size + payload_size or minimum_end > file_size:
                 return None
-        minimum_end += payload_size
-        if size != chunk_size + payload_size or minimum_end > file_size:
-            return None
-        pos += size
-    if probe_chunks < chunks:
+            pos += size
+    finally:
+        work[bucket] -= checked
+    if limit < probe_chunks and pos + _ANDROID_SPARSE_CHUNK.size <= visible:
+        return None  # A visible header could not be checked within the shared budget.
+    if limit < chunks:
         return 0
     return None if blocks_left else pos
 
 
-def _android_sparse_images(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
+def _android_sparse_images(
+    data: bytes, file_size: int, *, cancel: Event | None,
+) -> Iterator[tuple[int, dict[str, Any]]]:
     visible = len(data)
     # Two-bucket chunk budget: short probes stay isolated from long chains without going unbudgeted.
     chunk_budget = max(4096, 2 * (visible // _ANDROID_SPARSE_CHUNK.size))
     work = [chunk_budget, chunk_budget]
     for off in _magic_offsets(data, _ANDROID_SPARSE_MAGIC):
+        _check_cancelled(cancel)
         if off + _ANDROID_SPARSE_HEADER.size > visible:
             break
         major, minor, header_size, chunk_size, block_size, blocks, chunks = _ANDROID_SPARSE_HEADER.unpack_from(
@@ -2730,15 +2823,12 @@ def _android_sparse_images(data: bytes, file_size: int) -> Iterator[tuple[int, d
             or (blocks and not chunks) or minimum_end > file_size
         ):
             continue
-        probe_chunks = min(chunks, _ANDROID_SPARSE_PROBE_CHUNKS, max(0, (visible - pos) // _ANDROID_SPARSE_CHUNK.size))
-        if probe_chunks:
-            bucket = probe_chunks > _ANDROID_SPARSE_SHORT_CHUNKS
-            if probe_chunks > work[bucket]:
-                continue
-            work[bucket] -= probe_chunks
+        visible_headers = max(0, (visible - pos - _ANDROID_SPARSE_CHUNK.size) // chunk_size + 1)
+        probe_chunks = min(chunks, _ANDROID_SPARSE_PROBE_CHUNKS, visible_headers)
         end = _android_sparse_chunk_extent(
             data, pos, minimum_end, file_size,
             block_size=block_size, blocks_left=blocks, chunk_size=chunk_size, chunks=chunks, probe_chunks=probe_chunks,
+            work=work,
         )
         if end is not None:
             yield off, {
@@ -2755,10 +2845,11 @@ def _round_up_boot_page(size: int, page_size: int) -> int:
     return (size + page_size - 1) & -page_size
 
 
-def _android_boot_images(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
+def _android_boot_images(data: bytes, file_size: int, *, cancel: Event | None) -> Iterator[tuple[int, dict[str, Any]]]:
     visible = len(data)
     page = _ANDROID_BOOT_PAGE_BYTES
     for off in _magic_offsets(data, _ANDROID_BOOT_MAGIC):
+        _check_cancelled(cancel)
         if off + _ANDROID_BOOT_FIELDS.size > visible:
             break
         kernel, ramdisk, header_size, version = _ANDROID_BOOT_FIELDS.unpack_from(data, off)
@@ -2789,12 +2880,12 @@ def _has_vendor_ramdisk_layout(
     contiguous_end = 0
     unordered: list[tuple[int, int]] | None = None
     for _ in range(checked):
-        size, offset, kind = _ANDROID_VENDOR_ENTRY.unpack_from(data, table)
+        size, offset, kind = _ANDROID_VENDOR_ENTRY_FIELDS.unpack_from(data, table)
         end = offset + size
         if end > ramdisk_size or kind > 3:
             return False
-        name_start = table + 12
-        nul = data.find(b"\0", name_start, name_start + _ANDROID_VENDOR_NAME_BYTES)
+        name_start = table + _ANDROID_VENDOR_ENTRY_FIELDS.size
+        nul = data.find(b"\0", name_start, table + _ANDROID_VENDOR_ENTRY_PREFIX_BYTES)
         if nul < 0:
             return False
         name = data[name_start:nul]
@@ -2818,11 +2909,14 @@ def _has_vendor_ramdisk_layout(
     return checked < count or contiguous_end == ramdisk_size
 
 
-def _android_vendor_boot_images(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
+def _android_vendor_boot_images(
+    data: bytes, file_size: int, *, cancel: Event | None,
+) -> Iterator[tuple[int, dict[str, Any]]]:
     visible = len(data)
-    entry_budget = max(4096, 2 * (visible // _ANDROID_VENDOR_ENTRY.size))
+    entry_budget = max(4096, 2 * (visible // _ANDROID_VENDOR_ENTRY_BYTES))
     table_work = [entry_budget, entry_budget]
     for off in _magic_offsets(data, _ANDROID_VENDOR_BOOT_MAGIC):
+        _check_cancelled(cancel)
         if off + _ANDROID_VENDOR_BOOT_FIELDS.size > visible:
             break
         version, page, ramdisk, header_size, dtb = _ANDROID_VENDOR_BOOT_FIELDS.unpack_from(data, off)
@@ -2837,7 +2931,7 @@ def _android_vendor_boot_images(data: bytes, file_size: int) -> Iterator[tuple[i
                 data, off + _ANDROID_VENDOR_BOOT_FIELDS.size
             )
             if (
-                table_size != count * stride or (count and stride < _ANDROID_VENDOR_ENTRY.size)
+                table_size != count * stride or (count and stride < _ANDROID_VENDOR_ENTRY_BYTES)
                 or (ramdisk and not count)
             ):
                 continue
@@ -2857,7 +2951,9 @@ def _android_vendor_boot_images(data: bytes, file_size: int) -> Iterator[tuple[i
         checked = 0
         if count:
             table = off + table_start
-            checked = min(count, _ANDROID_VENDOR_PROBE_ENTRIES, max(0, (visible - table) // stride))
+            # Board IDs and extension bytes are opaque to the layout check.
+            visible_entries = max(0, (visible - table - _ANDROID_VENDOR_ENTRY_PREFIX_BYTES) // stride + 1)
+            checked = min(count, _ANDROID_VENDOR_PROBE_ENTRIES, visible_entries)
             if checked:
                 bucket = checked > _ANDROID_VENDOR_SHORT_TABLE
                 if checked > table_work[bucket]:
@@ -2872,46 +2968,56 @@ def _android_vendor_boot_images(data: bytes, file_size: int) -> Iterator[tuple[i
         if version == 4:
             details["bootconfig_size_bytes"] = bootconfig
             details["ramdisk_table_entries"] = count
-            details["ramdisk_table_verified"] = checked == count
+            details["ramdisk_table_verified"] = checked == count and off + table_start + table_size <= visible
         yield off, details
 
 
-def _avb_descriptor_count(data: bytes, pos: int, end: int, steps: int) -> int | None:
-    """Return a complete count, None for a clipped/bounded walk, or -1 for malformed framing."""
+def _avb_descriptor_count(data: bytes, pos: int, end: int, steps: int, work: list[int]) -> int | None:
+    """Return a complete count, None for a clipped/capped walk, or -1 if the candidate must be rejected."""
     visible = len(data)
-    for count in range(steps):
-        if pos == end:
-            return count
-        payload = pos + _AVB_DESCRIPTOR.size
-        if payload > visible:
-            return None
-        tag, size = _AVB_DESCRIPTOR.unpack_from(data, pos)
-        pos = payload + size
-        if size & 7 or pos > end or 0 < end - pos < _AVB_DESCRIPTOR.size:
-            return -1
-        if tag < len(_AVB_DESCRIPTOR_FIELDS):
-            layout = _AVB_DESCRIPTOR_FIELDS[tag]
-            fixed_end = payload + layout.size
-            if fixed_end > pos:
-                return -1
-            if fixed_end > visible:
+    limit = min(steps, _AVB_SHORT_DESCRIPTORS + work[0])
+    checked = 0
+    try:
+        for _ in range(limit):
+            if pos == end:
+                return checked
+            payload = pos + _AVB_DESCRIPTOR.size
+            if payload > visible:
                 return None
-            fields = layout.unpack_from(data, payload)
-            if tag == 0:
-                key_end = fixed_end + fields[0]
-                value_end = key_end + 1 + fields[1]
-                if value_end >= pos or (key_end < visible and data[key_end] != 0) or (
-                    value_end < visible and data[value_end] != 0
-                ):
-                    return -1
-            elif tag == 4:
-                if not fields[0] or fixed_end + fields[1] + fields[2] > pos:
-                    return -1
-            elif fixed_end + sum(fields) > pos:
+            tag, size = _AVB_DESCRIPTOR.unpack_from(data, pos)
+            checked += 1
+            pos = payload + size
+            if size & 7 or pos > end or 0 < end - pos < _AVB_DESCRIPTOR.size:
                 return -1
-        if pos > visible:
-            return None
-    return steps if pos == end else None
+            if tag < len(_AVB_DESCRIPTOR_FIELDS):
+                layout = _AVB_DESCRIPTOR_FIELDS[tag]
+                fixed_end = payload + layout.size
+                if fixed_end > pos:
+                    return -1
+                if fixed_end > visible:
+                    return None
+                fields = layout.unpack_from(data, payload)
+                if tag == 0:
+                    key_end = fixed_end + fields[0]
+                    value_end = key_end + 1 + fields[1]
+                    if value_end >= pos or (key_end < visible and data[key_end] != 0) or (
+                        value_end < visible and data[value_end] != 0
+                    ):
+                        return -1
+                elif tag == 4:
+                    if not fields[0] or fixed_end + fields[1] + fields[2] > pos:
+                        return -1
+                elif fixed_end + sum(fields) > pos:
+                    return -1
+            if pos > visible:
+                return None
+    finally:
+        work[0] -= max(0, checked - _AVB_SHORT_DESCRIPTORS)
+    if pos == end:
+        return checked
+    if limit < steps and pos + _AVB_DESCRIPTOR.size <= visible:
+        return -1
+    return None
 
 
 def _avb_overlap(first: int, size: int, second: int, other_size: int) -> bool:
@@ -2955,11 +3061,7 @@ def _parse_avb_vbmeta(data: bytes, off: int, extent: int, work: list[int]) -> di
         start = aux_start + descriptors_offset
         end = start + descriptors_size
         steps = min(_AVB_PROBE_DESCRIPTORS, max(0, (min(end, visible) - start) // _AVB_DESCRIPTOR.size))
-        if steps > _AVB_SHORT_DESCRIPTORS:
-            if steps > work[0]:
-                return None
-            work[0] -= steps
-        count = _avb_descriptor_count(data, start, end, steps)
+        count = _avb_descriptor_count(data, start, end, steps, work)
         if count == -1:
             return None
     return {
@@ -2968,9 +3070,12 @@ def _parse_avb_vbmeta(data: bytes, off: int, extent: int, work: list[int]) -> di
     }
 
 
-def _avb_images(data: bytes, file_size: int, skip: int) -> Iterator[tuple[int, dict[str, Any]]]:
+def _avb_images(
+    data: bytes, file_size: int, skip: int, *, cancel: Event | None,
+) -> Iterator[tuple[int, dict[str, Any]]]:
     work = [2 * (len(data) // _AVB_DESCRIPTOR.size)]
     for off in _magic_offsets(data, _AVB_MAGIC):
+        _check_cancelled(cancel)
         if off + _AVB_HEADER.size > len(data):
             break
         if off != skip and (details := _parse_avb_vbmeta(data, off, file_size - off, work)) is not None:
@@ -2978,7 +3083,7 @@ def _avb_images(data: bytes, file_size: int, skip: int) -> Iterator[tuple[int, d
 
 
 def _avb_partition_tail(
-    fd: int, prefix: bytes, file_size: int, clean_rel: str,
+    fd: int, prefix: bytes, file_size: int, clean_rel: str, *, cancel: Event | None,
 ) -> tuple[int, dict[str, Any], dict[str, Any]] | None:
     footer = file_size - _AVB_FOOTER.size
     if footer < _AVB_HEADER.size:
@@ -2988,6 +3093,7 @@ def _avb_partition_tail(
     if file_size > len(prefix):
         data = _pread_exact(fd, _AVB_FOOTER.size, footer, clean_rel)
         pos = 0
+    _check_cancelled(cancel)
     if not data.startswith(_AVB_FOOTER_MAGIC, pos) or not data.startswith(_AVB_FOOTER_RESERVED, pos + 36):
         return None
     major, minor, original_size, offset, size = _AVB_FOOTER.unpack_from(data, pos)
@@ -2998,6 +3104,7 @@ def _avb_partition_tail(
         data, pos = prefix, offset
     else:
         data, pos = _pread_exact(fd, probe_size, offset, clean_rel), 0
+        _check_cancelled(cancel)
     metadata = _parse_avb_vbmeta(data, pos, size, [2 * (probe_size // _AVB_DESCRIPTOR.size)])
     if metadata is None or metadata["vbmeta_size_bytes"] != size:
         return None
@@ -3017,27 +3124,74 @@ def _has_gpt_protective_mbr(data: bytes, base: int, last_lba: int) -> bool:
     return False
 
 
+class _GptHeader(NamedTuple):
+    size: int
+    crc: int
+    current: int
+    alternate: int
+    first: int
+    last: int
+    table_lba: int
+    count: int
+    stride: int
+    table_crc: int
+
+    @property
+    def disk_last(self) -> int:
+        return max(self.current, self.alternate)
+
+    @property
+    def table_bytes(self) -> int:
+        return self.count * self.stride
+
+
+def _gpt_header(data: bytes, off: int) -> _GptHeader | None:
+    header = _GptHeader(*_GPT_HEADER.unpack_from(data, off))
+    if (
+        not _GPT_HEADER.size <= header.size <= _GPT_SECTOR_SIZES[-1]
+        or off + header.size > len(data) or min(header.current, header.alternate) != 1
+        or not header.first <= header.last < header.disk_last or not header.count
+        or header.stride < 128 or header.stride & (header.stride - 1)
+        or data.startswith(_GPT_ZERO_GUID, off + 56)
+    ):
+        return None
+    return header
+
+
+def _gpt_table_fits(header: _GptHeader, sector: int) -> bool:
+    if header.size > sector:
+        return False
+    table_bytes = header.table_bytes
+    reserved = (max(table_bytes, _GPT_MIN_TABLE_RESERVATION) + sector - 1) // sector
+    table_blocks = (table_bytes + sector - 1) // sector
+    disk_last = header.disk_last
+    if header.first < 2 + reserved or header.last + reserved >= disk_last:
+        return False
+    if header.current == 1:
+        return 2 <= header.table_lba <= header.first - table_blocks
+    return header.last < header.table_lba <= disk_last - table_blocks
+
+
+def _gpt_header_crc_matches(data: bytes, view: memoryview, off: int, header: _GptHeader, sector_end: int) -> bool:
+    computed = zlib.crc32(_ZERO_CRC_WORD, zlib.crc32(view[off : off + 16]))
+    end = off + header.size
+    return zlib.crc32(view[off + 20 : end], computed) == header.crc and not _NONZERO_BYTE.search(data, end, sector_end)
+
+
 def _gpt_disk_location(
-    data: bytes, off: int, file_size: int, header_size: int, current: int, disk_last: int,
-    first: int, last: int, table_lba: int, table_bytes: int,
+    data: bytes, off: int, file_size: int, header: _GptHeader,
 ) -> tuple[int, int] | None:
     location = None
+    disk_last = header.disk_last
     for sector in _GPT_SECTOR_SIZES:
-        base = off - current * sector
+        base = off - header.current * sector
         if base < 0:
             break
-        if header_size > sector or base + (disk_last + 1) * sector > file_size:
-            continue
-        if not _has_gpt_protective_mbr(data, base, disk_last):
-            continue
-        reserved = (max(table_bytes, _GPT_MIN_TABLE_RESERVATION) + sector - 1) // sector
-        table_blocks = (table_bytes + sector - 1) // sector
-        if first < 2 + reserved or last + reserved >= disk_last:
-            continue
-        if current == 1:
-            if not 2 <= table_lba <= first - table_blocks:
-                continue
-        elif not last < table_lba <= disk_last - table_blocks:
+        if (
+            base + (disk_last + 1) * sector > file_size
+            or not _has_gpt_protective_mbr(data, base, disk_last)
+            or not _gpt_table_fits(header, sector)
+        ):
             continue
         if location is not None:
             return None  # More than one sector size and protective MBR explain the same header.
@@ -3046,11 +3200,11 @@ def _gpt_disk_location(
 
 
 def _gpt_partitions(
-    data: bytes, table: int, table_end: int, stride: int, first: int, last: int,
+    data: bytes, table: int, probe_end: int, stride: int, first: int, last: int,
 ) -> list[tuple[int, int, int]] | None:
     ranges = []
     guids: set[bytes] = set()
-    for entry in range(table, table_end, stride):
+    for entry in range(table, probe_end - _GPT_ENTRY_GEOMETRY_BYTES + 1, stride):
         if data.startswith(_GPT_ZERO_GUID, entry):
             continue
         guid = data[entry + 16 : entry + 32]
@@ -3068,66 +3222,23 @@ def _gpt_partitions(
     return ranges
 
 
-def _gpt_disks(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
-    visible = len(data)
-    # Bound overlapping header CRCs/padding checks and partition array checks independently.
-    header_work = visible
-    table_work = 2 * visible
-    seen: set[int] = set()
-    view = None
-    for marker in _GPT_V1_MARKER.finditer(data, _GPT_SECTOR_SIZES[0]):
-        off = marker.start()
-        if off + _GPT_HEADER.size > visible:
-            break
-        header_size, header_crc, current, backup, first, last, table_lba, count, stride, crc = (
-            _GPT_HEADER.unpack_from(data, off)
-        )
-        header_end = off + header_size
-        disk_last = max(current, backup)
-        if (
-            not _GPT_HEADER.size <= header_size <= _GPT_SECTOR_SIZES[-1]
-            or header_end > visible or min(current, backup) != 1
-            or not first <= last < disk_last or not count or stride < 128 or stride & (stride - 1)
-            or data.startswith(_GPT_ZERO_GUID, off + 56)
-        ):
-            continue
-        table_bytes = count * stride
-        location = _gpt_disk_location(
-            data, off, file_size, header_size, current, disk_last, first, last, table_lba, table_bytes
-        )
-        if location is None:
-            continue
-        base, sector = location
-        if base in seen:
-            continue
-        sector_end = min(visible, off + sector)
-        if sector_end - off > header_work:
-            continue
-        header_work -= sector_end - off
-        if view is None:
-            view = memoryview(data)
-        computed = zlib.crc32(_ZERO_CRC_WORD, zlib.crc32(view[off : off + 16]))
-        if zlib.crc32(view[off + 20 : header_end], computed) != header_crc:
-            continue
-        if _NONZERO_BYTE.search(data, header_end, sector_end):
-            continue
-        table = base + table_lba * sector
-        table_end = table + table_bytes
-        partitions = partition_count = None
-        complete = table_end <= visible and table_bytes <= _GPT_MAX_TABLE_PROBE_BYTES
+def _gpt_details(
+    header: _GptHeader, disk_guid: bytes, data: bytes, table: int, probe_end: int, *,
+    view: memoryview, base: int, sector: int,
+) -> dict[str, Any] | None:
+    complete = probe_end == table + header.table_bytes
+    partitions = partition_count = None
+    if probe_end - table >= _GPT_ENTRY_GEOMETRY_BYTES:
+        if complete and zlib.crc32(view[table:probe_end]) != header.table_crc:
+            return None
+        ranges = _gpt_partitions(data, table, probe_end, header.stride, header.first, header.last)
+        if ranges is None:
+            return None
         if complete:
-            if table_bytes > table_work:
-                continue
-            table_work -= table_bytes
-            if zlib.crc32(view[table:table_end]) != crc:
-                continue
-            ranges = _gpt_partitions(data, table, table_end, stride, first, last)
-            if ranges is None:
-                continue
             partition_count = len(ranges)
             partitions = [
                 {
-                    "number": (entry - table) // stride + 1,
+                    "number": (entry - table) // header.stride + 1,
                     "offset": base + start * sector,
                     "size_bytes": (end - start + 1) * sector,
                     "type_guid": str(UUID(bytes_le=data[entry : entry + 16])),
@@ -3136,14 +3247,123 @@ def _gpt_disks(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any
                 }
                 for start, end, entry in islice(ranges, _GPT_MAX_REPORTED_PARTITIONS)
             ]
-        seen.add(base)
-        yield base, {
-            "header_copy": "primary" if current == 1 else "backup",
-            "sector_size_bytes": sector, "size_bytes": (disk_last + 1) * sector,
-            "disk_guid": str(UUID(bytes_le=data[off + 56 : off + 72])),
-            "partition_entry_count": count, "partition_count": partition_count,
-            "partition_table_verified": complete, "partitions": partitions,
-        }
+    return {
+        "header_copy": "primary" if header.current == 1 else "backup",
+        "sector_size_bytes": sector, "size_bytes": (header.disk_last + 1) * sector,
+        "disk_guid": str(UUID(bytes_le=disk_guid)),
+        "partition_entry_count": header.count, "partition_count": partition_count,
+        "partition_table_verified": complete, "partitions": partitions,
+    }
+
+
+def _gpt_root_backup(
+    prefix: bytes, file_size: int, probe: Callable[[int, int], bytes], *, cancel: Event | None,
+) -> dict[str, Any] | None:
+    # Only a protective MBR at the artifact start can explain a standalone tail.
+    sectors = [
+        sector for sector in _GPT_SECTOR_SIZES
+        if not file_size % sector and _has_gpt_protective_mbr(prefix, 0, file_size // sector - 1)
+    ]
+    if not sectors:
+        return None
+    tail_start = file_size - sectors[-1]
+    _check_cancelled(cancel)
+    tail = probe(tail_start, sectors[-1])
+    _check_cancelled(cancel)
+    view = memoryview(tail)
+    candidate = None
+    for sector in sectors:
+        off = len(tail) - sector
+        if not _GPT_V1_MARKER.match(tail, off) or (header := _gpt_header(tail, off)) is None:
+            continue
+        if (
+            header.current != file_size // sector - 1 or header.alternate != 1
+            or not _gpt_table_fits(header, sector) or not _gpt_header_crc_matches(tail, view, off, header, off + sector)
+        ):
+            continue
+        if candidate is not None:
+            return None
+        candidate = header, sector, off
+    if candidate is None:
+        return None
+    header, sector, off = candidate
+    table_bytes = header.table_bytes
+    if table_bytes > _GPT_MAX_TABLE_PROBE_BYTES:
+        return None
+    table = header.table_lba * sector
+    if table + table_bytes <= len(prefix):
+        data, view = prefix, memoryview(prefix)
+    elif table >= tail_start:
+        data, table = tail, table - tail_start
+    else:
+        data, table = probe(table, table_bytes), 0
+        view = memoryview(data)
+    _check_cancelled(cancel)
+    return _gpt_details(
+        header, tail[off + 56 : off + 72], data, table, table + table_bytes, view=view, base=0, sector=sector,
+    )
+
+
+def _gpt_disks(
+    data: bytes, file_size: int, *, cancel: Event | None, probe: Callable[[int, int], bytes] | None = None,
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    visible = len(data)
+    # Bound overlapping header CRCs/padding checks and partition array checks independently.
+    header_work = visible
+    table_work = 2 * visible
+    verified: set[int] = set()
+    provisional: dict[int, dict[str, Any]] = {}
+    view = None
+    for marker in _GPT_V1_MARKER.finditer(data, _GPT_SECTOR_SIZES[0]):
+        _check_cancelled(cancel)
+        off = marker.start()
+        if off + _GPT_HEADER.size > visible:
+            break
+        header = _gpt_header(data, off)
+        if header is None:
+            continue
+        location = _gpt_disk_location(data, off, file_size, header)
+        if location is None:
+            continue
+        base, sector = location
+        if base in verified:
+            continue
+        table = base + header.table_lba * sector
+        table_end = table + header.table_bytes
+        probe_end = min(visible, table_end, table + _GPT_MAX_TABLE_PROBE_BYTES)
+        complete = probe_end == table_end
+        if not complete and (base in provisional or len(provisional) >= _SIGNATURES_PER_KIND):
+            continue
+        sector_end = min(visible, off + sector)
+        if sector_end - off > header_work:
+            continue
+        header_work -= sector_end - off
+        if view is None:
+            view = memoryview(data)
+        if not _gpt_header_crc_matches(data, view, off, header, sector_end):
+            continue
+        probe_size = probe_end - table
+        if probe_size >= _GPT_ENTRY_GEOMETRY_BYTES:
+            if probe_size > table_work:
+                continue
+            table_work -= probe_size
+        details = _gpt_details(
+            header, data[off + 56 : off + 72], data, table, probe_end, view=view, base=base, sector=sector,
+        )
+        if details is None:
+            continue
+        if complete:
+            provisional.pop(base, None)
+            verified.add(base)
+            yield base, details
+        else:
+            provisional[base] = details
+    if probe is not None and visible < file_size and 0 not in verified:
+        backup = _gpt_root_backup(data, file_size, probe, cancel=cancel)
+        if backup is not None:
+            provisional.pop(0, None)
+            yield 0, backup
+    yield from provisional.items()
 
 
 @lru_cache(maxsize=1)
@@ -3184,6 +3404,23 @@ def _crc32c(data: bytes | memoryview, seed: int = 0xFFFFFFFF) -> int:
     return seed
 
 
+@lru_cache(maxsize=1)
+def _ext4_crc16_table() -> tuple[int, ...]:
+    entries = []
+    for byte in range(256):
+        for _ in range(8):
+            byte = (byte >> 1) ^ (0xA001 if byte & 1 else 0)
+        entries.append(byte)
+    return tuple(entries)
+
+
+def _ext4_crc16(data: bytes | memoryview, seed: int) -> int:
+    table = _ext4_crc16_table()
+    for byte in data:
+        seed = table[(seed ^ byte) & 0xFF] ^ (seed >> 8)
+    return seed
+
+
 def _has_ext4_group0(data: bytes, slot: int, desc_size: int, first: int, blocks: int, inode_blocks: int) -> bool:
     block_map, inode_map, inode_table = _EXT4_BLOCK_FIELDS.unpack_from(data, slot)
     if desc_size >= 64:
@@ -3199,12 +3436,13 @@ def _has_ext4_group0(data: bytes, slot: int, desc_size: int, first: int, blocks:
     )
 
 
-def _ext4_filesystems(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
+def _ext4_filesystems(data: bytes, file_size: int, *, cancel: Event | None) -> Iterator[tuple[int, dict[str, Any]]]:
     visible = len(data)
     checksum_work = 2 * visible
     view = None
     # Filter dynamic-revision primary headers in C before unpacking geometry on each two-byte magic hit.
     for marker in _EXT4_PRIMARY_MARKER.finditer(data, _EXT4_SUPER_OFFSET + _EXT4_MAGIC_OFFSET):
+        _check_cancelled(cancel)
         sb = marker.start() - _EXT4_MAGIC_OFFSET
         if sb + _EXT4_MIN_PROBE_BYTES > visible:
             break
@@ -3226,7 +3464,8 @@ def _ext4_filesystems(data: bytes, file_size: int) -> Iterator[tuple[int, dict[s
         block_size = 1024 << block_log
         if (
             not 128 <= inode_size <= block_size or inode_size & (inode_size - 1)
-            or not 0 < inodes_per_group <= block_size * 8 or inodes_per_group % (block_size // inode_size)
+            or not 0 < inodes_per_group <= block_size * 8 or inodes_per_group & 7
+            or inodes_per_group % (block_size // inode_size)
             or not 0 < clusters_per_group <= block_size * 8 or clusters_per_group & 7
             or blocks_per_group != clusters_per_group << (cluster_log - block_log)
         ):
@@ -3258,11 +3497,13 @@ def _ext4_filesystems(data: bytes, file_size: int) -> Iterator[tuple[int, dict[s
             gdt_blocks = max(1, first_meta_bg)
         gdt_block = 1 + _EXT4_SUPER_OFFSET // block_size
         gdt_end = gdt_block + gdt_blocks
-        if gdt_end + 2 + inode_blocks > blocks:
+        group_limit = blocks if incompat & _EXT4_FLEX_BG else min(blocks, first_data + blocks_per_group)
+        if gdt_end + 2 + inode_blocks > group_limit:
             continue
         slot = base + gdt_block * block_size
         group0_checked = slot + desc_size <= visible
-        if group0_checked and not _has_ext4_group0(data, slot, desc_size, gdt_end, blocks, inode_blocks):
+        geometry_end = slot + (32 if desc_size >= 64 else 0) + _EXT4_BLOCK_FIELDS.size
+        if geometry_end <= visible and not _has_ext4_group0(data, slot, desc_size, gdt_end, group_limit, inode_blocks):
             continue
         checksum_verified = None
         if ro_compat & _EXT4_METADATA_CSUM:
@@ -3278,21 +3519,29 @@ def _ext4_filesystems(data: bytes, file_size: int) -> Iterator[tuple[int, dict[s
                 checksum = sb + _EXT4_CSUM_OFFSET
                 if _crc32c(view[sb:checksum]) != _LE_U32.unpack_from(data, checksum)[0]:
                     continue
-                if group0_checked:
-                    # The descriptor can exceed the superblock, so charge it by byte too.
-                    if desc_size + 20 > checksum_work:
-                        continue
-                    checksum_work -= desc_size + 20
-                    seed = (
-                        _LE_U32.unpack_from(data, sb + 0x270)[0]
-                        if incompat & _EXT4_CSUM_SEED else _crc32c(view[sb + 0x68 : sb + 0x78])
-                    )
-                    checksum = slot + _EXT4_GROUP_CSUM_OFFSET
-                    # Seed with the little-endian group number (zero) and zero the checksum field.
-                    crc = _crc32c(view[slot:checksum], _crc32c(_ZERO_CRC_WORD, seed))
-                    crc = _crc32c(view[checksum + 2 : slot + desc_size], _crc32c(b"\0\0", crc))
-                    if (crc & 0xFFFF) != _LE_U16.unpack_from(data, checksum)[0]:
-                        continue
+        if group0_checked and ro_compat & (_EXT4_METADATA_CSUM | _EXT4_GDT_CSUM):
+            if desc_size + 20 > checksum_work:
+                continue
+            checksum_work -= desc_size + 20
+            if view is None:
+                view = memoryview(data)
+            checksum = slot + _EXT4_GROUP_CSUM_OFFSET
+            uuid_offset = sb + 0x68
+            if ro_compat & _EXT4_METADATA_CSUM:
+                seed = (
+                    _LE_U32.unpack_from(data, sb + 0x270)[0]
+                    if incompat & _EXT4_CSUM_SEED else _crc32c(view[uuid_offset : uuid_offset + 16])
+                )
+                crc = _crc32c(view[slot:checksum], _crc32c(_ZERO_CRC_WORD, seed))
+                crc = _crc32c(view[checksum + 2 : slot + desc_size], _crc32c(b"\0\0", crc))
+            else:
+                # GDT_CSUM uses reflected CRC16 and skips, rather than zeroes, the checksum field.
+                seed = _ext4_crc16(view[uuid_offset : uuid_offset + 16], 0xFFFF)
+                crc = _ext4_crc16(view[slot:checksum], _ext4_crc16(_ZERO_CRC_WORD, seed))
+                if desc_size >= 64:
+                    crc = _ext4_crc16(view[checksum + 2 : slot + desc_size], crc)
+            if (crc & 0xFFFF) != _LE_U16.unpack_from(data, checksum)[0]:
+                continue
         yield base, {
             "size_bytes": size, "block_size": block_size, "cluster_size": 1024 << cluster_log,
             "inode_count": inodes, "block_group_count": groups,
@@ -3300,27 +3549,43 @@ def _ext4_filesystems(data: bytes, file_size: int) -> Iterator[tuple[int, dict[s
         }
 
 
-def _erofs_root_inode(data: bytes, pos: int, lower: int, upper: int) -> bool | None:
+def _erofs_inode(
+    data: bytes, pos: int, lower: int, upper: int, base: int, block_size: int, mode_type: int,
+) -> tuple[bool, int | None] | None:
     if not lower <= pos <= upper - 32:
         return None
     if pos + _EROFS_INODE_HEAD.size > len(data):
-        return False
+        return False, None
     flags, xattr_count, mode = _EROFS_INODE_HEAD.unpack_from(data, pos)
-    if flags & ~0x1F or ((flags >> 1) & 7) > 4 or not stat.S_ISDIR(mode):
+    layout = (flags >> 1) & 7
+    if flags & ~0x1F or layout > 4 or stat.S_IFMT(mode) != mode_type:
         return None
     # Extended inodes occupy two slots. Xattrs use a 12-byte header and four bytes per additional slot.
-    end = pos + (64 if flags & 1 else 32) + (8 + xattr_count * 4 if xattr_count else 0)
+    extended = flags & 1
+    end = pos + (64 if extended else 32) + (8 + xattr_count * 4 if xattr_count else 0)
     if end > upper:
         return None
-    return end <= len(data)
+    size_field = _LE_U64 if extended else _LE_U32
+    if pos + 8 + size_field.size > len(data):
+        return False, None
+    (size,) = size_field.unpack_from(data, pos + 8)
+    if size >= 1 << 63:
+        return None
+    if layout == 2 and size:
+        tail = (size - 1) % block_size + 1
+        if (end - base) % block_size + tail > block_size or end + tail > upper:
+            return None
+        end += tail
+    return end <= len(data), size
 
 
-def _erofs_filesystems(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
+def _erofs_filesystems(data: bytes, file_size: int, *, cancel: Event | None) -> Iterator[tuple[int, dict[str, Any]]]:
     visible = len(data)
     # A checksummed block can be 64 KiB; overlapping candidates share one byte budget.
     checksum_work = visible
     view = None
     for marker in _EROFS_HEADER_MARKER.finditer(data, _EROFS_SUPER_OFFSET):
+        _check_cancelled(cancel)
         sb = marker.start()
         sb_end = sb + _EROFS_SUPER.size
         if sb_end > visible:
@@ -3352,26 +3617,34 @@ def _erofs_filesystems(data: bytes, file_size: int) -> Iterator[tuple[int, dict[
                 continue
         else:
             table = table_end = sb_end
+        root_in_box = bool(root & _EROFS_METABOX_NID)
         if incompat & _EROFS_METABOX:
             if not slots:
                 continue
             if sb + 136 <= visible:
                 (box_nid,) = _LE_U64.unpack_from(data, sb + 128)
-                box = meta_pos + box_nid * 32
-                if box_nid & _EROFS_METABOX_NID or not (
-                    sb_end <= box <= table - 32 or table_end <= box <= extent - 32
-                ):
+                if box_nid & _EROFS_METABOX_NID:
                     continue
+                pos = meta_pos + box_nid * 32
+                lower, upper = (sb_end, table) if pos < table else (table_end, extent)
+                box = _erofs_inode(data, pos, lower, upper, base, block_size, stat.S_IFREG)
+                if box is None:
+                    continue
+                _, box_size = box
+                if root_in_box and box_size is not None:
+                    root_end = ((root ^ _EROFS_METABOX_NID) + 1) * 32
+                    if root_end > box_size:
+                        continue
+        elif root_in_box:
+            continue
         root_checked = False
-        if root & _EROFS_METABOX_NID:
-            if not incompat & _EROFS_METABOX:
-                continue
-        else:
+        if not root_in_box:
             pos = meta_pos + root * 32
             lower, upper = (sb_end, table) if pos < table else (table_end, extent)
-            root_checked = _erofs_root_inode(data, pos, lower, upper)
-            if root_checked is None:
+            inode = _erofs_inode(data, pos, lower, upper, base, block_size, stat.S_IFDIR)
+            if inode is None:
                 continue
+            root_checked, _ = inode
         checksum_verified = None
         if compat & _EROFS_SB_CSUM:
             end = base + block_size if block_size > _EROFS_SUPER_OFFSET else sb + block_size
@@ -3411,30 +3684,57 @@ def _f2fs_devices(data: bytes, sb: int, segments: int) -> tuple[int, int] | None
     return count, primary
 
 
-def _f2fs_has_checkpoint(view: memoryview, pos: int, end: int, block_size: int) -> bool:
+def _f2fs_checkpoint_crc_matches(view: memoryview, start: int, block_size: int, crc_offset: int) -> bool:
+    checksum = start + crc_offset
+    crc = zlib.crc32(view[start:checksum], _F2FS_CRC_SEED)
+    if crc_offset < block_size - 4:
+        crc = zlib.crc32(view[checksum + 4 : start + block_size], crc)
+    return crc ^ 0xFFFFFFFF == _LE_U32.unpack_from(view, checksum)[0]
+
+
+def _f2fs_has_checkpoint(
+    view: memoryview, pos: int, end: int, block_size: int, payload: int, checksum_work: list[int],
+) -> bool | None:
     for start in (pos, pos + _F2FS_SEGMENT_BLOCKS * block_size):
-        stop = start + block_size
-        if stop > end:
+        if start + block_size > end:
             break
-        pack, summary, crc_offset = _F2FS_CHECKPOINT_HEADER.unpack_from(view, start)
-        if not (3 <= pack <= _F2FS_SEGMENT_BLOCKS and 0 < summary < pack - 1 and 192 <= crc_offset <= block_size - 4):
+        version, pack, summary, crc_offset = _F2FS_CHECKPOINT_HEADER.unpack_from(view, start)
+        if not (
+            3 <= pack <= _F2FS_SEGMENT_BLOCKS and payload < summary < pack - 1
+            and _F2FS_CP_MIN_CRC_OFFSET <= crc_offset <= block_size - 4
+        ):
             continue
-        checksum = start + crc_offset
-        crc = zlib.crc32(view[start:checksum], _F2FS_CRC_SEED)
-        if checksum + 4 < stop:
-            crc = zlib.crc32(view[checksum + 4 : stop], crc)
-        if crc ^ 0xFFFFFFFF == _LE_U32.unpack_from(view, checksum)[0]:
+        footer = start + (pack - 1) * block_size
+        if footer + block_size > end:
+            continue
+        footer_version, _, _, footer_crc = _F2FS_CHECKPOINT_HEADER.unpack_from(view, footer)
+        if version != footer_version or not _F2FS_CP_MIN_CRC_OFFSET <= footer_crc <= block_size - 4:
+            continue
+        # A checkpoint pack is committed only when both blocks have matching versions and valid CRCs.
+        span = block_size - 4
+        if span > checksum_work[0]:
+            return None
+        checksum_work[0] -= span
+        if not _f2fs_checkpoint_crc_matches(view, start, block_size, crc_offset):
+            continue
+        if span > checksum_work[0]:
+            return None
+        checksum_work[0] -= span
+        if _f2fs_checkpoint_crc_matches(view, footer, block_size, footer_crc):
             return True
     return False
 
 
-def _f2fs_filesystems(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
+def _f2fs_filesystems(
+    data: bytes, file_size: int, *, cancel: Event | None = None,
+) -> Iterator[tuple[int, dict[str, Any]]]:
     visible = len(data)
     # Share work across overlapping candidates, including checkpoint probes for ambiguous copies.
-    checksum_work = 2 * visible
+    checksum_work = [2 * visible]
     mirrors: set[int] = set()
     view = None
     for marker in _F2FS_HEADER_MARKER.finditer(data, _F2FS_SUPER_OFFSET):
+        _check_cancelled(cancel)
         sb = marker.start()
         if sb + _F2FS_SUPER_SIZE > visible:
             break
@@ -3480,9 +3780,9 @@ def _f2fs_filesystems(data: bytes, file_size: int) -> Iterator[tuple[int, dict[s
             continue
         checksum_verified = None
         if features & _F2FS_SB_CSUM:
-            if crc_offset != _F2FS_SUPER_CRC_OFFSET or crc_offset > checksum_work:
+            if crc_offset != _F2FS_SUPER_CRC_OFFSET or crc_offset > checksum_work[0]:
                 continue
-            checksum_work -= crc_offset
+            checksum_work[0] -= crc_offset
             if view is None:
                 view = memoryview(data)
             stored = _LE_U32.unpack_from(data, sb + crc_offset)[0]
@@ -3500,19 +3800,19 @@ def _f2fs_filesystems(data: bytes, file_size: int) -> Iterator[tuple[int, dict[s
                 primary_fits = False  # The earlier copy's geometry and UUID survive.
             elif not next_mirror:
                 cp = cp_at << block_bits
-                if cp + block_size > size or backup + cp + block_size > visible:
+                if cp + 3 * block_size > min(size, visible - backup):
                     continue
-                probe_work = (2 + 2 * primary_fits) * block_size
-                if probe_work > checksum_work:
-                    continue
-                checksum_work -= probe_work
                 if view is None:
                     view = memoryview(data)
                 primary_ok = primary_fits and _f2fs_has_checkpoint(
-                    view, primary + cp, min(visible, primary + size), block_size
+                    view, primary + cp, min(visible, primary + size), block_size, payload, checksum_work,
                 )
-                backup_ok = _f2fs_has_checkpoint(view, backup + cp, min(visible, backup + size), block_size)
-                if primary_ok == backup_ok:
+                if primary_ok is None:
+                    continue
+                backup_ok = _f2fs_has_checkpoint(
+                    view, backup + cp, min(visible, backup + size), block_size, payload, checksum_work,
+                )
+                if backup_ok is None or primary_ok == backup_ok:
                     continue
                 primary_fits = primary_ok
         base = primary if primary_fits else backup
@@ -3532,8 +3832,8 @@ def _f2fs_filesystems(data: bytes, file_size: int) -> Iterator[tuple[int, dict[s
 def _btrfs_stripe_lanes(profile: int, count: int, sub_stripes: int) -> int:
     if (copies := _BTRFS_MIRROR_COPIES.get(profile)) is not None:
         return int(count == copies)
-    if profile == 1 << 3:  # RAID0
-        return count if count >= 2 else 0
+    if profile == 1 << 3:  # RAID0 can have a single device.
+        return count
     if profile == 1 << 6:  # RAID10
         return count // 2 if sub_stripes == 2 and not count % 2 else 0
     if profile == 1 << 7:  # RAID5
@@ -3547,7 +3847,8 @@ def _btrfs_system_chunks(
     data: bytes, pos: int, end: int, sector: int, node: int, chunk_root: int,
     devid: int, device_size: int, device_uuid: bytes,
 ) -> int:
-    ranges = []
+    logical_ranges = []
+    local_ranges = []
     root_mapped = False
     while pos < end:
         stripes_start = pos + _BTRFS_CHUNK.size
@@ -3576,27 +3877,32 @@ def _btrfs_system_chunks(
             physical_end = offset + stripe_size
             if not device or offset & (sector - 1) or physical_end > _U64_MASK:
                 return 0
-            if device == devid and (physical_end > device_size or not data.startswith(device_uuid, stripe + 16)):
-                return 0
+            if device == devid:
+                if physical_end > device_size or not data.startswith(device_uuid, stripe + 16):
+                    return 0
+                local_ranges.append((offset, physical_end))
             if dup and stripe != stripes_start:
                 first_device, first_offset = _BTRFS_STRIPE.unpack_from(data, stripes_start)
                 if device != first_device or abs(offset - first_offset) < stripe_size:
+                    return 0
+                if device != devid and not data.startswith(data[stripes_start + 16 : stripes_start + 32], stripe + 16):
                     return 0
             if stripe_devices is not None:
                 if device in stripe_devices:
                     return 0
                 stripe_devices.add(device)
-        ranges.append((logical, logical_end))
+        logical_ranges.append((logical, logical_end))
         root_mapped |= logical <= chunk_root and chunk_root + node <= logical_end
     if not root_mapped:
         return 0
-    ranges.sort()
-    previous = 0
-    for start, stop in ranges:
-        if start < previous:
-            return 0
-        previous = stop
-    return len(ranges)
+    for ranges in (logical_ranges, local_ranges):
+        ranges.sort()
+        previous = 0
+        for start, stop in ranges:
+            if start < previous:
+                return 0
+            previous = stop
+    return len(logical_ranges)
 
 
 def _btrfs_superblock(
@@ -3654,23 +3960,28 @@ def _btrfs_superblock(
     }
 
 
-def _btrfs_root_superblock(fd: int, scan_data: bytes, file_size: int, path: str) -> dict[str, Any] | None:
+def _btrfs_root_superblock(
+    fd: int, scan_data: bytes, st: os.stat_result, path: str, *, cancel: Event | None,
+) -> dict[str, Any] | None:
     for physical in _BTRFS_SUPER_OFFSETS:
+        _check_cancelled(cancel)
         end = physical + _BTRFS_SUPER_SIZE
-        if end > file_size:
+        if end > st.st_size:
             break
         if end <= len(scan_data):
             data, sb = scan_data, physical
-        elif physical != _BTRFS_SUPER_OFFSETS[0]:
-            data, sb = _pread_exact(fd, _BTRFS_SUPER_SIZE, physical, path), 0
         else:
-            continue
-        if (info := _btrfs_superblock(data, sb, physical, file_size)) is not None:
+            data, sb = _pread_exact(fd, _BTRFS_SUPER_SIZE, physical, path), 0
+            _assert_unchanged_file(fd, st, path)
+            _check_cancelled(cancel)
+        if (info := _btrfs_superblock(data, sb, physical, st.st_size)) is not None:
             return info
     return None
 
 
-def _btrfs_embedded(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
+def _btrfs_embedded(
+    data: bytes, file_size: int, *, cancel: Event | None = None,
+) -> Iterator[tuple[int, dict[str, Any]]]:
     visible = len(data)
     if visible <= _BTRFS_SUPER_OFFSETS[0] + _BTRFS_SUPER_SIZE:
         return
@@ -3678,6 +3989,7 @@ def _btrfs_embedded(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str
     checks = [visible // _BTRFS_SUPER_SIZE]
     seen: set[int] = set()
     for marker in _BTRFS_MARKER.finditer(data, _BTRFS_SUPER_OFFSETS[0] + _BTRFS_MAGIC_OFFSET + 1):
+        _check_cancelled(cancel)
         sb = marker.start() - _BTRFS_MAGIC_OFFSET
         if sb + _BTRFS_SUPER_SIZE > visible:
             break
@@ -3721,14 +4033,12 @@ def _xfs_geometry(data: bytes, sb: int, file_size: int) -> _XfsGeometry | None:
         or not 8 <= inode_log <= min(block_log, 11) or inode != 1 << inode_log
         or inopb_log != block_log - inode_log or inodes_per_block != block // inode
         or not 16 << 20 <= ag_size <= 1 << 40 or ag_log != (ag_blocks - 1).bit_length()
-        or not ag_count or not (ag_count - 1) * ag_blocks < blocks <= ag_count * ag_blocks
+        or not ag_count or not (ag_count - 1) * ag_blocks + _XFS_MIN_AG_BLOCKS <= blocks <= ag_count * ag_blocks
         or progress > 1 or imax > 100 or data[sb + 179] or data[sb + 192] + block_log > 16
         or not 0 < log_blocks * block <= 2 << 30
     ):
         return None
     header_blocks = (4 * sector + block - 1) // block
-    if blocks - (ag_count - 1) * ag_blocks <= header_blocks:
-        return None
     if log_start:
         agno, agbno = divmod(log_start, 1 << ag_log)
         if not (
@@ -3823,11 +4133,21 @@ def _xfs_verify_copy(
             bno, cnt, _, bno_level, cnt_level, _, first, last, free_list, free, longest, trees = _XFS_AGF.unpack_from(
                 data, pos + 16
             )
-            slots = (sector - 36) // 4
+            slots = (sector - _XFS_AGFL_HEADER_SIZE) // _XFS_U32.size
+            agfl_slots = slots
+            if free_list and (last - first) % slots + 1 != free_list:
+                # Pre-Linux-4.5 64-bit kernels padded struct xfs_agfl to 40 bytes (118 slots on 512 B sectors).
+                if (
+                    sector == 512 and first > last and max(first, last) < slots - 1
+                    and (last - first) % (slots - 1) + 1 == free_list
+                ):
+                    agfl_slots = slots - 1
+                else:
+                    return None
             if (
                 not (first_root <= bno < ag_blocks and first_root <= cnt < ag_blocks) or bno == cnt
                 or not 1 <= min(bno_level, cnt_level) <= max(bno_level, cnt_level) <= 32
-                or max(first, last) >= slots or free_list > slots or not longest <= free <= ag_blocks
+                or max(first, last) >= agfl_slots or free_list > agfl_slots or not longest <= free <= ag_blocks
                 or trees > ag_blocks
             ):
                 return None
@@ -3835,9 +4155,20 @@ def _xfs_verify_copy(
             total, inode_tree, level, free = _XFS_AGI.unpack_from(data, pos + 16)
             if (
                 not first_root <= inode_tree < ag_blocks or not 1 <= level <= 32
+                or inode_tree in (bno, cnt)
                 or not free <= total <= ag_blocks * (block // geometry.inode)
             ):
                 return None
+        elif free_list:
+            # Only the active ring entries are current; inactive slots can retain old block numbers.
+            occupied = {bno, cnt, inode_tree}
+            entries = pos + _XFS_AGFL_HEADER_SIZE
+            for step in range(free_list):
+                slot = (first + step) % agfl_slots
+                (agbno,) = _XFS_U32.unpack_from(data, entries + slot * _XFS_U32.size)
+                if not first_root <= agbno < ag_blocks or agbno in occupied:
+                    return None
+                occupied.add(agbno)
     return {
         "size_bytes": geometry.size, "data_size_bytes": geometry.data_blocks * block,
         "block_size": block, "sector_size": sector, "inode_size": geometry.inode,
@@ -3850,7 +4181,10 @@ def _xfs_verify_copy(
     }
 
 
-def _xfs_root_superblock(fd: int, scan_data: bytes, file_size: int, path: str) -> dict[str, Any] | None:
+def _xfs_root_superblock(
+    fd: int, scan_data: bytes, st: os.stat_result, path: str, *, cancel: Event | None,
+) -> dict[str, Any] | None:
+    file_size = st.st_size
     geometry = _xfs_geometry(scan_data, 0, file_size)
     if geometry is None or scan_data[126]:
         return None
@@ -3859,6 +4193,7 @@ def _xfs_root_superblock(fd: int, scan_data: bytes, file_size: int, path: str) -
     # XFS has no fixed backup offset. Only probe where recognizable primary geometry puts a copy.
     last = geometry.ag_count - 1
     for group in sorted({1, last // 2, last} - {0}):
+        _check_cancelled(cancel)
         if group > last:
             continue
         off = group * geometry.ag_blocks * geometry.block
@@ -3867,17 +4202,22 @@ def _xfs_root_superblock(fd: int, scan_data: bytes, file_size: int, path: str) -
             copy, sb = scan_data, off
         else:
             copy, sb = _pread_exact(fd, span, off, path), 0
+            _assert_unchanged_file(fd, st, path)
+            _check_cancelled(cancel)
         if _xfs_geometry(copy, sb, file_size) == geometry:
             if (info := _xfs_verify_copy(copy, sb, geometry, group)) is not None:
                 return info
     return None
 
 
-def _xfs_filesystems(data: bytes, file_size: int, *, skip_root: bool) -> Iterator[tuple[int, dict[str, Any]]]:
+def _xfs_filesystems(
+    data: bytes, file_size: int, *, skip_root: bool, cancel: Event | None = None,
+) -> Iterator[tuple[int, dict[str, Any]]]:
     visible = len(data)
     checks = [2 * visible]
     seen: set[int] = set()
     for marker in _XFS_MARKER.finditer(data, 1):
+        _check_cancelled(cancel)
         sb = marker.start()
         geometry = _xfs_geometry(data, sb, file_size)
         if geometry is None:
@@ -3944,7 +4284,7 @@ def _iso_volume(data: bytes, pos: int, file_size: int) -> _IsoVolume | None:
     if block not in (512, 1024, 2048) or not 1 <= sequence <= volumes:
         return None
     size = _iso_both_u32(data, pos + 80) * block
-    if not _ISO_SYSTEM_BYTES + 2 * _ISO_SECTOR <= size <= file_size:
+    if not _ISO_SYSTEM_BYTES + 2 * _ISO_SECTOR <= size <= file_size or size % _ISO_SECTOR:
         return None
     paths_size = _iso_both_u32(data, pos + 132)
     if paths_size < 10:
@@ -4018,6 +4358,8 @@ def _iso_descriptors(
         if kind == 2:
             other = _iso_volume(data, pos, volume.size)
             if other is None or other[:4] != volume[:4] or end >= base + other.metadata_start:
+                return None
+            if _iso_path_roots(data, base, other) is None or _iso_root_directory(data, base, other) is None:
                 return None
             earliest_metadata = min(earliest_metadata, base + other.metadata_start)
             joliet |= data[pos + 6] == 1 and data.startswith(_ISO_JOLIET_ESCAPES, pos + 88)
@@ -4100,12 +4442,13 @@ def _iso_boot_catalog(data: bytes, base: int, size: int, sector: int) -> dict[st
     return info
 
 
-def _iso_images(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
+def _iso_images(data: bytes, file_size: int, *, cancel: Event | None = None) -> Iterator[tuple[int, dict[str, Any]]]:
     visible = len(data)
     search = _ISO_SYSTEM_BYTES
     work = [max(2 * _ISO_DESCRIPTOR_LIMIT, 4 * (visible // _ISO_SECTOR))]
     seen: set[int] = set()
     while (primary := data.find(_ISO_PRIMARY, search)) >= 0:
+        _check_cancelled(cancel)
         search = primary + len(_ISO_PRIMARY)
         if primary + _ISO_SECTOR > visible or not work[0]:
             break
@@ -4123,7 +4466,10 @@ def _iso_images(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, An
             start = prev
         # The opaque system area may itself contain bytes resembling descriptors. Try a later
         # origin only if the earlier one's volume or recorded metadata does not fit.
+        skipped_primary = False
         for first in range(start, primary + 1, _ISO_SECTOR):
+            if first != start and data.startswith(_ISO_PRIMARY, first - _ISO_SECTOR):
+                skipped_primary = True
             base = first - _ISO_SYSTEM_BYTES
             if base in seen:
                 break
@@ -4134,7 +4480,9 @@ def _iso_images(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, An
             work[0] -= 1
             paths = _iso_path_roots(data, base, volume)
             root = _iso_root_directory(data, base, volume) if paths is not None else None
-            if root is None:
+            # A shifted origin that skips a primary needs independent evidence. Otherwise a
+            # conflicting repeated descriptor can masquerade as a second image in a clipped scan.
+            if root is None or (skipped_primary and not (root or paths)):
                 continue
             descriptors = _iso_descriptors(data, base, primary, volume, work)
             if descriptors is None:
@@ -4222,17 +4570,40 @@ def _udf_partition_maps(
     return maps if pos == end else None
 
 
+def _udf_directory_entry_valid(raw: bytes | memoryview, kind: int, protected: int) -> bool:
+    header = 176 if kind == 261 else 216 if kind == 266 else 0
+    if not header or protected < header or raw[27] != 4:
+        return False
+    attributes, allocation = _UDF_EXTENT.unpack_from(raw, header - 8)
+    # A nonempty extended attribute area starts with a 24-byte header descriptor.
+    if (attributes and (attributes < 24 or attributes & 3)) or header + attributes + allocation > protected:
+        return False
+    encoding = raw[34] & 7
+    if encoding == 3:  # Inline data occupies the allocation field.
+        return allocation == _LE_U64.unpack_from(raw, 56)[0]
+    return encoding < 3 and allocation % (8, 16, 20)[encoding] == 0
+
+
 def _udf_fileset(
     read: Callable[[int, int], bytes | memoryview], base: int, block: int, lvd: bytes | memoryview,
     maps: list[tuple[str, int]], parts: dict[int, tuple[int, int, int, int]],
 ) -> dict[str, Any]:
-    def locate(raw: bytes | memoryview, offset: int) -> tuple[int | None, int] | None:
+    def locate(raw: bytes | memoryview, offset: int, *, whole_blocks: bool = True) -> tuple[int | None, int] | None:
         length, logical, reference = _UDF_ADDRESS.unpack_from(raw, offset)
-        if not 512 <= length < 1 << 30 or reference >= len(maps):
+        # The high bits encode the extent type; these control records must be recorded and allocated.
+        # A single-block root ICB may carry the File Entry descriptor length (176..block), whereas
+        # multi-block or file-set extents must be whole logical blocks.
+        valid_length = (
+            block <= length < 1 << 30 and length % block == 0
+            if whole_blocks
+            else (176 <= length <= block) or (block < length < 1 << 30 and length % block == 0)
+        )
+        if not valid_length or reference >= len(maps):
             return None
         category, number = maps[reference]
         _, start, count, _ = parts[number]
-        if category == "physical" and logical * block + length > count * block:
+        blocks_used = (length + block - 1) // block
+        if category == "physical" and logical + blocks_used > count:
             return None
         return (base + (start + logical) * block if category == "physical" else None), logical
 
@@ -4246,9 +4617,14 @@ def _udf_fileset(
     tag = _udf_tag(fsd, block, logical)
     if tag is False:
         return {"fileset_status": "not_visible", "fileset_offset": at}
-    if tag is None or tag[0] != 256 or tag[1] < 512 or fsd[417:440] != _UDF_DOMAIN:
+    fsd_label = _udf_dstring(fsd[112:240])
+    lvd_label = _udf_dstring(lvd[84:212])
+    if (
+        tag is None or tag[0] != 256 or tag[1] < 512 or fsd[417:440] != _UDF_DOMAIN
+        or fsd[48:112] != lvd[20:84] or fsd_label is None or fsd_label != lvd_label
+    ):
         return {"fileset_status": "invalid", "fileset_offset": at}
-    root = locate(fsd, 400)
+    root = locate(fsd, 400, whole_blocks=False)
     info: dict[str, Any] = {"fileset_status": "verified", "fileset_offset": at}
     if root is None:
         info["root_directory_status"] = "invalid"
@@ -4261,9 +4637,7 @@ def _udf_fileset(
     tag = _udf_tag(raw, block, logical)
     if tag is False:
         status = "not_visible"
-    elif tag is not None and (
-        (tag[0] == 261 and tag[1] >= 176 or tag[0] == 266 and tag[1] >= 216) and raw[27] == 4
-    ):
+    elif tag is not None and _udf_directory_entry_valid(raw, *tag):
         status = "verified"
     else:
         status = "invalid"
@@ -4309,7 +4683,12 @@ def _udf_integrity(
             status = "not_visible"
             break
         if tag is None:
-            status = "invalid"
+            if _NONZERO_BYTE.search(raw) is not None:
+                status = "invalid"
+            elif len(raw) < block:
+                status = "not_visible"
+            else:
+                status = "verified" if info else "invalid"
             break
         if tag[0] == 8 and tag[1] >= 512:
             cursor = stop
@@ -4341,7 +4720,8 @@ def _udf_integrity(
             "maximum_write_version": _udf_version(maximum_write),
             "file_count_hint": files, "directory_count_hint": dirs,
         }
-        cursor += 1
+        # A continuation ends the current extent; its trailing blocks are not part of the log.
+        cursor = stop if following is not None else cursor + 1
     else:
         if cursor == stop and following is None:
             status = "verified" if info else "invalid"
@@ -4374,7 +4754,10 @@ def _udf_sequence(
         if tag is False:
             break
         if tag is None:
-            return None
+            if _NONZERO_BYTE.search(raw) is not None:
+                return None
+            terminated = len(raw) == block  # A complete unrecorded sector also terminates the sequence.
+            break
         kind, end = tag
         verified += 1
         if kind in (1, 3, 4, 5, 8) and end < 512:
@@ -4473,7 +4856,9 @@ def _udf_details(
     if bound <= 256:
         return None
     partial = None
-    anchors = (256, bound - 1, bound - 257) if (file_size - base) % block == 0 else (256,)
+    # A sub-block artifact trailer does not change the last full logical block.
+    anchors = (256, bound - 1, bound - 257)
+    tried: set[tuple[int, int]] = set()
     for anchor in dict.fromkeys(anchors):
         if anchor < 256:
             continue
@@ -4490,8 +4875,9 @@ def _udf_details(
         if main is not None and reserve is not None and main[0] < sum(reserve) and reserve[0] < sum(main):
             continue
         for name, extent in (("main", main), ("reserve", reserve)):
-            if extent is None or extent[0] <= anchor < sum(extent):
+            if extent is None or extent in tried or extent[0] <= anchor < sum(extent):
                 continue
+            tried.add(extent)
             info = _udf_sequence(read, base, block, bound, extent, nsr, work)
             if info is None:
                 continue
@@ -4542,7 +4928,9 @@ def _udf_bea_offsets(data: bytes) -> Iterator[int]:
         yield match.start()
 
 
-def _udf_images(data: bytes, file_size: int, *, skip_root: bool = False) -> Iterator[tuple[int, dict[str, Any]]]:
+def _udf_images(
+    data: bytes, file_size: int, *, skip_root: bool = False, cancel: Event | None = None,
+) -> Iterator[tuple[int, dict[str, Any]]]:
     view = memoryview(data)
 
     def read(pos: int, size: int) -> memoryview:
@@ -4551,6 +4939,7 @@ def _udf_images(data: bytes, file_size: int, *, skip_root: bool = False) -> Iter
     seen = {0} if skip_root else set()
     work = [max(256 * 1024, 4 * len(data))]
     for bea in _udf_bea_offsets(data):
+        _check_cancelled(cancel)
         if work[0] < 512:
             break
         for stride, blocks in ((2048, _UDF_SECTORS[:3]), (4096, _UDF_SECTORS[3:])):
@@ -4580,15 +4969,18 @@ def _udf_images(data: bytes, file_size: int, *, skip_root: bool = False) -> Iter
                     break
 
 
-def _udf_root(fd: int, data: bytes, size: int, path: str) -> dict[str, Any] | None:
+def _udf_root(fd: int, data: bytes, size: int, path: str, *, cancel: Event | None) -> dict[str, Any] | None:
     if len(data) >= size or len(data) < _ISO_SYSTEM_BYTES + 7:
         return None
     view = memoryview(data)
 
     def read(pos: int, length: int) -> bytes | memoryview:
+        _check_cancelled(cancel)
         if pos + length <= len(view):
             return view[pos:pos + length]
-        return _pread_exact(fd, length, pos, path)
+        raw = _pread_exact(fd, length, pos, path)
+        _check_cancelled(cancel)
+        return raw
 
     work = [4 * _UDF_DESCRIPTOR_LIMIT * 4096]
     for block in _UDF_SECTORS:
@@ -4676,6 +5068,38 @@ def _qcow2_extensions(
     return True
 
 
+def _qcow2_refcounts_valid(
+    data: bytes, base: int, cluster: int, bits: int, table: int, entries: int,
+    extents: list[tuple[int, int]], l2_refs: dict[int, tuple[int, bool]], refblocks: set[int],
+) -> bool:
+    per_block = cluster * 8 // bits
+    mask = (1 << bits) - 1
+
+    def count(offset: int) -> int | None:
+        table_index, block_index = divmod(offset // cluster, per_block)
+        if table_index >= entries:
+            return None  # Outside the visible table sample, not evidence of a free cluster.
+        start = _QCOW2_U64.unpack_from(data, base + table + table_index * 8)[0]
+        if not start:
+            return 0
+        byte, shift = divmod(block_index * bits, 8)
+        at = base + start + byte
+        if bits <= 8:
+            return (data[at] >> shift) & mask if at < len(data) else None
+        end = at + bits // 8
+        return int.from_bytes(data[at:end], "big") if end <= len(data) else None
+
+    if count(0) == 0 or any(count(offset) == 0 for offset in refblocks):
+        return False
+    for start, end in extents:
+        if count(start) == 0 or end - start > cluster and count(end - 1) == 0:
+            return False
+    for offset, (references, copied) in l2_refs.items():
+        if (recorded := count(offset)) is not None and (recorded < references or (copied and recorded != 1)):
+            return False
+    return True
+
+
 def _qcow2_header(data: bytes, view: memoryview, base: int, bound: int, work: list[int]) -> dict[str, Any] | None:
     (
         backing, backing_length, cluster_bits, virtual_size, crypt, l1_count, l1, refcounts,
@@ -4744,7 +5168,8 @@ def _qcow2_header(data: bytes, view: memoryview, base: int, bound: int, work: li
         return None
     min_size = max(end for _, end in extents)
     checked = []
-    l2_offsets: set[int] | None = None
+    l2_refs: dict[int, tuple[int, bool]] = {}
+    refblocks: set[int] = set()
     for active_l1, start, count in ((True, l1, l1_count), (False, refcounts, refcount_bytes // 8)):
         pos = base + start
         entries = max(0, min(count, (visible - pos) // 8, _QCOW2_TABLE_PROBE))
@@ -4755,11 +5180,8 @@ def _qcow2_header(data: bytes, view: memoryview, base: int, bound: int, work: li
         if not entries:
             continue
         words = _QCOW2_U64.iter_unpack(view[pos : pos + entries * 8])
-        for index, (entry,) in enumerate(words):
+        for (entry,) in words:
             if not entry:
-                # A clean image has a refcount block covering the header cluster.
-                if not active_l1 and not index and not incompatible & 3:
-                    return None
                 continue
             offset = entry & ~_QCOW2_COPIED if active_l1 else entry
             end = offset + cluster
@@ -4768,17 +5190,32 @@ def _qcow2_header(data: bytes, view: memoryview, base: int, bound: int, work: li
             if any(offset < previous_end and previous < end for previous, previous_end in extents):
                 return None
             if active_l1:
-                if l2_offsets is None:
-                    l2_offsets = set()
-                l2_offsets.add(offset)
-            elif l2_offsets is not None and offset in l2_offsets:
+                references, copied = l2_refs.get(offset, (0, False))
+                l2_refs[offset] = references + 1, copied or bool(entry & _QCOW2_COPIED)
+            elif offset in l2_refs or offset in refblocks:
                 return None
+            else:
+                refblocks.add(offset)
             min_size = max(min_size, end)
+
+    refcount_bits = 1 << refcount_order
+    if not incompatible & 3:  # Dirty or corrupt images can have stale allocation counts and copied flags.
+        if min_size > refcount_bytes * cluster * cluster // refcount_bits:
+            return None
+        if checked[1]:
+            probes = 1 + 2 * len(extents) + len(l2_refs) + len(refblocks)
+            if probes > work[0]:
+                return None
+            work[0] -= probes
+            if not _qcow2_refcounts_valid(
+                data, base, cluster, refcount_bits, refcounts, checked[1], extents, l2_refs, refblocks,
+            ):
+                return None
 
     return {
         "virtual_size_bytes": virtual_size, "minimum_container_bytes": min_size, "cluster_size": cluster,
         "l1_entries": l1_count, "l1_entries_checked": checked[0], "refcount_entries_checked": checked[1],
-        "refcount_bits": 1 << refcount_order, "internal_snapshots": snapshots,
+        "refcount_bits": refcount_bits, "internal_snapshots": snapshots,
         "header_extensions_complete": extensions, "has_backing_file": bool(backing), "external_data_file": external,
         "incompatible_features": incompatible, "compatible_features": compatible, "autoclear_features": autoclear,
         "encryption": _QCOW2_ENCRYPTION[crypt], "compression": ("deflate", "zstd")[compression]
@@ -4974,59 +5411,64 @@ def _vhdx_bat(
     if entries * 8 > length:
         return None
     pos = base + start
-    visible = len(data)
-    checked = max(0, min(entries, _VHDX_BAT_PROBE, (visible - pos) // 8))
+    available = min(entries, max(0, (len(data) - pos) // 8))
+    checked = min(available, _VHDX_BAT_PROBE)
+    extra_checked = 0
     extents: list[tuple[int, int]] = []
-    extra_bitmaps: set[int] = set()
-    for index in range(checked):
-        entry = _LE_U64.unpack_from(data, pos + index * 8)[0]
-        if not entry:
-            continue
-        state = entry & 7
-        offset = entry & -_VHDX_MIB
-        chunk, slot = divmod(index, stride)
-        if entry & (_VHDX_MIB - 8):
-            return None
-        if slot == ratio:
-            if state != 6 or not has_parent:
-                return None
-            size = _VHDX_MIB
-        else:
-            block = index - chunk
-            if block >= blocks or state in (4, 5) or (state == 7 and not has_parent):
-                return None
-            if state < 6 and not (offset and state in (1, 3)):
+    block_size = geo.block_size
+    tail_bytes = geo.virtual_size % block_size
+    tail_offset = None
+    for chunk, first in enumerate(range(0, checked, stride)):
+        bitmap = first + ratio
+        needs_bitmap = False
+        for index in range(first, min(checked, bitmap)):
+            entry = _LE_U64.unpack_from(data, pos + index * 8)[0]
+            if not entry:
                 continue
-            size = min(geo.block_size, geo.virtual_size - block * geo.block_size)
-            if state == 7:
-                bitmap = (chunk + 1) * stride - 1
-                if pos + (bitmap + 1) * 8 <= visible:
-                    if _LE_U64.unpack_from(data, pos + bitmap * 8)[0] & 7 != 6:
-                        return None
-                    if bitmap >= checked:
-                        extra_bitmaps.add(bitmap)
-        extents.append((offset, offset + size))
-    for index in extra_bitmaps:
-        entry = _LE_U64.unpack_from(data, pos + index * 8)[0]
-        if entry & (_VHDX_MIB - 8):
-            return None
-        offset = entry & -_VHDX_MIB
-        extents.append((offset, offset + _VHDX_MIB))
+            state = entry & 7
+            offset = entry & -_VHDX_MIB
+            block = index - chunk
+            if (
+                entry & (_VHDX_MIB - 8) or block >= blocks or state in (4, 5)
+                or (state == 7 and not has_parent)
+            ):
+                return None
+            if state in (0, 2):
+                if offset:  # FileOffsetMB is reserved for not-present and zero payloads.
+                    return None
+                continue
+            if state < 6 and not offset:
+                continue
+            needs_bitmap |= state == 7
+            extents.append((offset, offset + block_size))
+            if tail_bytes and block == blocks - 1:
+                tail_offset = offset
+        # Validate each sampled chunk's bitmap slot once, even outside the sequential sample.
+        if bitmap < available:
+            extra_checked += bitmap >= checked
+            entry = _LE_U64.unpack_from(data, pos + bitmap * 8)[0]
+            if not entry:
+                if needs_bitmap:
+                    return None
+            elif not has_parent or entry & (_VHDX_MIB - 1) != 6:
+                return None
+            else:
+                offset = entry & -_VHDX_MIB
+                extents.append((offset, offset + _VHDX_MIB))
     if not _sort_disjoint_extents(extents):
         return None
     for left, right in extents:
         at = bisect_left(regions, (left,))
-        if (
-            right > bound or (at and left < regions[at - 1][1])
-            or (at < len(regions) and regions[at][0] < right)
-        ):
+        if (at and left < regions[at - 1][1]) or (at < len(regions) and regions[at][0] < right):
             return None
-    minimum = max(regions[-1][1], extents[-1][1] if extents else 0)
+    minimum = regions[-1][1]
+    if extents:
+        left, right = extents[-1]
+        # Older images can end after the last addressable sector, but cannot reuse the block's tail.
+        minimum = max(minimum, left + tail_bytes if left == tail_offset else right)
     if not has_parent and geo.parameters & 1:
         minimum = max(minimum, geo.virtual_size + sum(end - start for start, end in regions))
-        if minimum > bound:
-            return None
-    return entries, checked + len(extra_bitmaps), minimum
+    return (entries, checked + extra_checked, minimum) if minimum <= bound else None
 
 
 def _vhdx_image(data: bytes, base: int, bound: int, remaining: list[int]) -> dict[str, Any] | None:
@@ -5132,11 +5574,12 @@ def _luks2_ref_list(value: Any, section: dict[str, Any]) -> bool:
     return isinstance(value, list) and all(isinstance(key, str) and key in section for key in value)
 
 
-def _luks2_segments(segments: dict[str, Any], keyslots_end: int) -> tuple[int, int] | None:
+def _luks2_segments(segments: dict[str, Any], keyslots_end: int, digested: set[str]) -> tuple[int, int] | None:
     active: list[tuple[int, int]] = []
     backup_seen = dynamic_seen = False
     for index in range(len(segments)):
-        segment = segments.get(str(index))
+        segment_id = str(index)
+        segment = segments.get(segment_id)
         if segment is None:
             return None
         offset = _luks2_uint(segment.get("offset"))
@@ -5148,6 +5591,8 @@ def _luks2_segments(segments: dict[str, Any], keyslots_end: int) -> tuple[int, i
         ):
             return None
         kind = segment["type"]
+        if kind in ("crypt", "hw-opal", "hw-opal-crypt") and segment_id not in digested:
+            return None
         if kind in ("crypt", "hw-opal-crypt"):
             sector = segment.get("sector_size")
             if (
@@ -5156,12 +5601,19 @@ def _luks2_segments(segments: dict[str, Any], keyslots_end: int) -> tuple[int, i
                 or not segment["encryption"] or _luks2_uint(segment.get("iv_tweak")) is None
             ):
                 return None
-        if kind.startswith("hw-opal") and size is None:
-            return None
+        if kind in ("hw-opal", "hw-opal-crypt"):
+            locking_size = _luks2_uint(segment.get("opal_segment_size"))
+            locking_range, key_size = segment.get("opal_segment_number"), segment.get("opal_key_size")
+            if (
+                size is None or locking_size is None or size > locking_size
+                or type(locking_range) is not int or not 1 <= locking_range < 1 << 32
+                or type(key_size) is not int or not 0 < key_size < 1 << 32
+            ):
+                return None
         flags = segment.get("flags", [])
         if not isinstance(flags, list) or not all(isinstance(flag, str) for flag in flags):
             return None
-        if any(flag in _LUKS2_BACKUP_FLAGS for flag in flags):
+        if any(flag.startswith("backup-") for flag in flags):
             backup_seen = True
             continue
         if backup_seen or dynamic_seen:
@@ -5234,19 +5686,39 @@ def _luks2_metadata(raw: memoryview, header_size: int, bound: int) -> dict[str, 
             or not isinstance(area.get("type"), str) or not area["type"]
         ):
             return None
+        if slot["type"] == "luks2":
+            af, area_key_size, encryption = slot.get("af"), area.get("key_size"), area.get("encryption")
+            stripes = af.get("stripes") if isinstance(af, dict) else None
+            if (
+                area["type"] != "raw" or (start | length) % 512
+                or type(area_key_size) is not int or not 0 < area_key_size < 1 << 32
+                or not isinstance(encryption, str) or not encryption
+                or not isinstance(af, dict) or af.get("type") != "luks1"
+                or type(stripes) is not int or not 0 < stripes <= 65536
+                or length < key_size * stripes
+            ):
+                return None
         extents.append((start, start + length))
     if not _sort_disjoint_extents(extents):
         return None
-    for digest in digests.values():
+    slot_digests: dict[str, str] = {}
+    digested_segments: set[str] = set()
+    for digest_id, digest in digests.items():
         if (
             not _luks2_ref_list(digest.get("keyslots"), keyslots)
             or not _luks2_ref_list(digest.get("segments"), segments)
         ):
             return None
+        for key in digest["keyslots"]:
+            if keyslots[key]["type"] == "luks2" and slot_digests.setdefault(key, digest_id) != digest_id:
+                return None
+        digested_segments.update(digest["segments"])
+    if any(slot["type"] == "luks2" and key not in slot_digests for key, slot in keyslots.items()):
+        return None
     for token in tokens.values():
         if not _luks2_ref_list(token.get("keyslots"), keyslots):
             return None
-    layout = _luks2_segments(segments, slots_end)
+    layout = _luks2_segments(segments, slots_end, digested_segments)
     if layout is None:
         return None
     first, active = layout
@@ -5262,9 +5734,15 @@ def _luks2_cstring(field: bytes) -> bytes | None:
     return field[:end] if end >= 0 else None
 
 
+class _Luks2Copy(NamedTuple):
+    header: dict[str, Any]
+    metadata: tuple[memoryview, dict[str, Any]] | None
+
+
 def _luks2_copy(
     data: bytes, base: int, size: int, relative: int, bound: int, work: list[int],
-) -> dict[str, Any] | None:
+    *, peer: _Luks2Copy | None = None,
+) -> _Luks2Copy | None:
     pos = base + relative
     binary_end = pos + _LUKS2_BINARY_BYTES
     visible = len(data)
@@ -5291,7 +5769,7 @@ def _luks2_copy(
         return None
     end = pos + size
     complete = end <= visible
-    info: dict[str, Any] = {}
+    metadata = None
     if complete:
         bucket = size > 64 * 1024
         if work[bucket] < size:
@@ -5306,13 +5784,18 @@ def _luks2_copy(
         nul = data.find(b"\0", binary_end, end)
         if nul < 0 or data.count(b"\0", nul, end) != end - nul:
             return None
-        if not _luks2_json_depth_ok(data, binary_end, nul):
-            return None
-        metadata = _luks2_metadata(view[binary_end:nul], size, bound)
-        if metadata is None:
-            return None
-        info = metadata
-    info.update(
+        raw = view[binary_end:nul]
+        # Verify both checksums independently; only identical JSON can share validated geometry.
+        if peer is not None and peer.metadata is not None and raw == peer.metadata[0]:
+            metadata = peer.metadata
+        else:
+            if not _luks2_json_depth_ok(data, binary_end, nul):
+                return None
+            geometry = _luks2_metadata(raw, size, bound)
+            if geometry is None:
+                return None
+            metadata = raw, geometry
+    info = dict(
         header_offset=pos, sequence_id=seq, copy="secondary" if relative else "primary",
         metadata_copy_size_bytes=size, checksum_algorithm=algorithm.decode("ascii"),
         metadata_checksum_verified=complete, uuid=uuid.decode("ascii").lower(),
@@ -5321,7 +5804,7 @@ def _luks2_copy(
         info["label"] = label.decode("utf-8", errors="replace")
     if subsystem:
         info["subsystem"] = subsystem.decode("utf-8", errors="replace")
-    return info
+    return _Luks2Copy(info, metadata)
 
 
 def _luks2_images(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
@@ -5347,18 +5830,21 @@ def _luks2_images(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, 
             continue
         bound = file_size - base
         primary = _luks2_copy(data, base, size, 0, bound, work)
-        backup = _luks2_copy(data, base, size, size, bound, work)
+        backup = _luks2_copy(data, base, size, size, bound, work, peer=primary)
         if primary is None and backup is None:
             continue
-        primary_ok = bool(primary and primary["metadata_checksum_verified"])
-        backup_ok = bool(backup and backup["metadata_checksum_verified"])
+        primary_ok = primary is not None and primary.metadata is not None
+        backup_ok = backup is not None and backup.metadata is not None
         if backup is not None and (
-            primary is None or (backup_ok, backup["sequence_id"]) > (primary_ok, primary["sequence_id"])
+            primary is None or (backup_ok, backup.header["sequence_id"]) > (primary_ok, primary.header["sequence_id"])
         ):
-            info = backup
+            selected = backup
         else:
-            info = primary
-        assert info is not None
+            selected = primary
+        assert selected is not None
+        info = selected.header
+        if selected.metadata is not None:
+            info.update(selected.metadata[1])
         info["metadata_copies_verified"] = primary_ok + backup_ok
         if primary_ok or backup_ok:
             verified_bases.add(base)
@@ -5459,32 +5945,70 @@ def _exfat_link(data: bytes, fat: int, cluster: int, limit: int) -> int | None:
     return entry if 2 <= entry <= limit or entry == _EXFAT_LAST_CLUSTER else 0
 
 
+def _exfat_chain(
+    data: bytes, fat: int, limit: int, cluster: int, count: int | None, occupied: set[int], work: list[int],
+) -> tuple[list[int], bool] | None:
+    chain: list[int] = []
+    if cluster in occupied:
+        return None
+    for index in range(min(_EXFAT_CHAIN_PROBE, work[4])):
+        chain.append(cluster)
+        occupied.add(cluster)
+        work[4] -= 1
+        following = _exfat_link(data, fat, cluster, limit)
+        if following is None:
+            break
+        last = following == _EXFAT_LAST_CLUSTER
+        if not following or following in occupied or (count is not None and last != (index + 1 == count)):
+            return None
+        if last:
+            return chain, True
+        cluster = following
+    return chain, False
+
+
 def _exfat_upcase(
-    data: bytes, geo: _ExfatGeometry, base: int, fat: int, entry: tuple[int, int, int],
-    occupied: set[int], work: list[int],
+    data: bytes, heap: int, cluster_size: int, chain: list[int], complete: bool, size: int, expected: int,
+    work: list[int],
 ) -> bool | None:
-    cluster, size, expected = entry
     if work[2] < size:
         return False
     work[2] -= size
-    checksum = 0
-    while size:
-        if cluster in occupied:
-            return None
-        occupied.add(cluster)
-        following = _exfat_link(data, fat, cluster, geo.clusters + 1)
-        if following is None:
-            return False
-        count = min(size, geo.cluster)
-        if not following or (following == _EXFAT_LAST_CLUSTER) != (count == size):
-            return None
-        start = base + geo.heap + (cluster - 2) * geo.cluster
-        if start + count > len(data):
+    checksum = codepoint = 0
+    identity_run = False
+    view = memoryview(data)
+    for cluster in chain:
+        count = min(size, cluster_size)
+        start = heap + (cluster - 2) * cluster_size
+        available = max(0, min(count, (len(data) - start) & ~1))
+        end = start + available
+        if codepoint >= 128 and not identity_run and data.find(b"\xff\xff", start, end) < 0:
+            # Outside ASCII, a window without run markers consists entirely of literal words.
+            codepoint += available // 2
+            if codepoint > 65536:
+                return None
+        else:
+            for (value,) in _LE_U16.iter_unpack(view[start:end]):
+                if codepoint == 65536:
+                    return None
+                if identity_run:
+                    run_end = codepoint + value
+                    if not value or run_end > 65536 or (codepoint < 123 and run_end > 97):
+                        return None
+                    codepoint, identity_run = run_end, False
+                elif value == 0xFFFF and codepoint != 0xFFFF:
+                    identity_run = True
+                else:
+                    if codepoint < 128 and value != (codepoint - 32 if 97 <= codepoint <= 122 else codepoint):
+                        return None
+                    codepoint += 1
+        if available < count:
             return False
         checksum = _exfat_rotate_sum(data, start, start + count, checksum)
         size -= count
-        cluster = following
-    return True if checksum == expected else None
+    if size or not complete:
+        return False
+    return True if codepoint == 65536 and not identity_run and checksum == expected else None
 
 
 def _exfat_root(
@@ -5497,22 +6021,24 @@ def _exfat_root(
     info: dict[str, Any] = {
         "fat_probe_index": index, "fat_prefix_verified": fat + 8 <= visible,
         "root_metadata_checked": False, "root_directory_complete": False,
-        "upcase_checksum_verified": False, "bitmap_bits_checked": 0,
+        "upcase_checksum_verified": False, "bitmap_bits_checked": 0, "bitmap_chain_checked": False,
     }
-    cluster = geo.root
+    heap = base + geo.heap
+    limit = geo.clusters + 1
+    occupied: set[int] = set()
+    result = _exfat_chain(data, fat, limit, geo.root, None, occupied, work)
+    if result is None:
+        return None
+    root_chain, chain_complete = result
+    info["root_chain_checked"] = chain_complete
     remaining = min(_EXFAT_ROOT_PROBE_ENTRIES, work[3])
-    roots: set[int] = set()
     bitmap: list[tuple[int, int] | None] = [None] * geo.fats
     upcase = None
     label = None
-    while remaining:
-        following = _exfat_link(data, fat, cluster, geo.clusters + 1)
-        if following is None:
+    for cluster in root_chain:
+        if not remaining:
             break
-        roots.add(cluster)
-        if not following or following in roots:
-            return None
-        start = base + geo.heap + (cluster - 2) * geo.cluster
+        start = heap + (cluster - 2) * geo.cluster
         end = start + geo.cluster
         stop = min(end, visible, start + remaining * 32)
         for pos in range(start, stop - 31, 32):
@@ -5530,7 +6056,7 @@ def _exfat_root(
             if kind not in (0x81, 0x82):
                 continue
             first, size = _EXFAT_SYSTEM_ENTRY.unpack_from(data, pos + 20)
-            if not 2 <= first <= geo.clusters + 1 or not 0 < size <= geo.clusters * geo.cluster:
+            if not 2 <= first <= limit or not 0 < size <= geo.clusters * geo.cluster:
                 return None
             if kind == 0x81:
                 which = data[pos + 1] & 1
@@ -5543,46 +6069,49 @@ def _exfat_root(
                 upcase = first, size, _LE_U32.unpack_from(data, pos + 4)[0]
         if info["root_directory_complete"] or stop < end:
             break
-        if following == _EXFAT_LAST_CLUSTER:
-            info["root_directory_complete"] = True
-            break
-        cluster = following
+    else:
+        info["root_directory_complete"] = chain_complete
     if label is not None:
         info["volume_label"] = label
     checked = upcase is not None and None not in bitmap
     if info["root_directory_complete"] and not checked:
         return None
     info["root_metadata_checked"] = checked
-    for location in bitmap:
-        if location is not None:
-            if location[0] in roots:
+    # The inactive TexFAT bitmap's contents and FAT links are stale; still reserve its named first cluster.
+    for which, location in enumerate(bitmap):
+        if location is not None and which != index:
+            if location[0] in occupied:
                 return None
-            roots.add(location[0])
-    selected = bitmap[index]
-    if selected is not None:
-        bitmap_cluster, bitmap_size = selected
-        following = _exfat_link(data, fat, bitmap_cluster, geo.clusters + 1)
-        if following is not None and (
-            not following or following in roots or (following == _EXFAT_LAST_CLUSTER) != (bitmap_size <= geo.cluster)
-        ):
+            occupied.add(location[0])
+    bitmap_chain: list[int] = []
+    if (selected := bitmap[index]) is not None:
+        first, size = selected
+        result = _exfat_chain(data, fat, limit, first, (size + geo.cluster - 1) // geo.cluster, occupied, work)
+        if result is None:
             return None
-        if following is not None and following != _EXFAT_LAST_CLUSTER:
-            roots.add(following)
+        bitmap_chain, info["bitmap_chain_checked"] = result
     if upcase is not None:
-        if upcase[0] in roots:
+        first, size, expected = upcase
+        result = _exfat_chain(data, fat, limit, first, (size + geo.cluster - 1) // geo.cluster, occupied, work)
+        if result is None:
             return None
-        checksum = _exfat_upcase(data, geo, base, fat, upcase, roots, work)
+        upcase_chain, complete = result
+        checksum = _exfat_upcase(data, heap, geo.cluster, upcase_chain, complete, size, expected, work)
         if checksum is None:
             return None
         info["upcase_checksum_verified"] = checksum
-    if selected is not None:
-        start = base + geo.heap + (selected[0] - 2) * geo.cluster
-        for allocated in roots:
+    if bitmap_chain:
+        bits_checked = 0
+        for allocated in occupied:
             octet, bit = divmod(allocated - 2, 8)
-            if octet < geo.cluster and start + octet < visible:
-                if not data[start + octet] & (1 << bit):
-                    return None
-                info["bitmap_bits_checked"] += 1
+            chunk, offset = divmod(octet, geo.cluster)
+            if chunk < len(bitmap_chain):
+                at = heap + (bitmap_chain[chunk] - 2) * geo.cluster + offset
+                if at < visible:
+                    if not data[at] & (1 << bit):
+                        return None
+                    bits_checked += 1
+        info["bitmap_bits_checked"] = bits_checked
     return info
 
 
@@ -5638,8 +6167,9 @@ def _exfat_origin(
 def _exfat_filesystems(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
     if file_size < 1 << 20:
         return
-    # Slots: small-sector boot sum, large-sector boot sum, upcase sum, root directory entry probes.
-    work = [len(data), len(data), len(data), max(4096, len(data) // 32)]
+    # Slots: small-sector boot sum, large-sector boot sum, upcase bytes, root entries, FAT links.
+    probes = max(4096, len(data) // 32)
+    work = [len(data), len(data), len(data), probes, probes]
     consumed: set[int] = set()
     for pos in _magic_offsets(data, _EXFAT_MARKER):
         if pos in consumed or (geo := _exfat_sector(data, pos)) is None:
@@ -5693,7 +6223,11 @@ class _Fat32Geometry(NamedTuple):
 class _Fat32Chain(NamedTuple):
     status: int | None
     clusters: list[int]
-    complete: bool
+    tail: int  # Normalized EOC, or the next cluster whose FAT entry was not read.
+
+    @property
+    def complete(self) -> bool:
+        return self.tail == _FAT32_EOC
 
 
 def _fat32_geometry(data: bytes | memoryview, pos: int, *, matched: bool = False) -> _Fat32Geometry | None:
@@ -5725,26 +6259,32 @@ def _fat32_geometry(data: bytes | memoryview, pos: int, *, matched: bool = False
 def _fat32_chain(
     read: Callable[[int, int], bytes | memoryview], fat: int, geo: _Fat32Geometry, work: list[int],
 ) -> _Fat32Chain | None:
-    prefix = read(fat, _FAT32_HEADER.size)
-    if len(prefix) < _FAT32_HEADER.size:
-        if len(prefix) >= 4 and _LE_U32.unpack_from(prefix)[0] & _FAT32_MASK != (0x0FFFFF00 | geo.media):
+    window = read(fat, geo.sector)
+    if len(window) < _FAT32_HEADER.size:
+        if len(window) >= 4 and _LE_U32.unpack_from(window)[0] & _FAT32_MASK != (0x0FFFFF00 | geo.media):
             return None
-        return _Fat32Chain(None, [], False)
-    entry, status = _FAT32_HEADER.unpack_from(prefix)
+        return _Fat32Chain(None, [], geo.root)
+    entry, status = _FAT32_HEADER.unpack_from(window)
     if entry & _FAT32_MASK != (0x0FFFFF00 | geo.media) or status & 0x03FFFFFF != 0x03FFFFFF:
         return None
     chain: list[int] = []
     seen = None
     cluster = geo.root
+    page = 0
     for _ in range(min(work[0], _FAT32_CHAIN_LIMIT)):
-        raw = read(fat + cluster * 4, 4)
-        if len(raw) < 4:
+        offset = cluster * 4
+        next_page = offset & -geo.sector
+        if next_page != page:
+            page = next_page
+            window = read(fat + page, geo.sector)
+        index = offset - page
+        if index + 4 > len(window):
             break
         work[0] -= 1
         chain.append(cluster)
-        link = _LE_U32.unpack_from(raw)[0] & _FAT32_MASK
+        link = _LE_U32.unpack_from(window, index)[0] & _FAT32_MASK
         if link >= _FAT32_EOC:
-            return _Fat32Chain(status & _FAT32_MASK, chain, True)
+            return _Fat32Chain(status & _FAT32_MASK, chain, _FAT32_EOC)
         if not 2 <= link <= geo.clusters + 1 or link == cluster or (seen is not None and link in seen):
             return None
         if seen is None:
@@ -5752,7 +6292,20 @@ def _fat32_chain(
         else:
             seen.add(cluster)
         cluster = link
-    return _Fat32Chain(status & _FAT32_MASK, chain, False)
+    return _Fat32Chain(status & _FAT32_MASK, chain, cluster)
+
+
+def _fat32_chain_agreement(left: _Fat32Chain, right: _Fat32Chain) -> bool | None:
+    if left.complete and right.complete:
+        return left.clusters == right.clusters
+    if len(left.clusters) > len(right.clusters):
+        left, right = right, left
+    for lcluster, rcluster in zip(left.clusters, right.clusters, strict=False):
+        if lcluster != rcluster:
+            return False
+    n = len(left.clusters)
+    other_tail = right.clusters[n] if n < len(right.clusters) else right.tail
+    return None if left.tail == other_tail else False
 
 
 def _fat32_label(raw: bytes | memoryview) -> str:
@@ -5766,6 +6319,7 @@ def _fat32_directory(
     remaining = min(work[1], _FAT32_DIR_LIMIT)
     checked = 0
     label = None
+    used: set[int] | None = None
     for cluster in chain.clusters:
         at = start + (cluster - 2) * geo.cluster
         if not remaining:
@@ -5793,6 +6347,14 @@ def _fat32_directory(
                 or (attrs & 0x10 and (not first or size)) or size > geo.clusters * geo.cluster
             ):
                 return None
+            elif first:
+                if used is None:
+                    used = set(chain.clusters)
+                    if not chain.complete:
+                        used.add(chain.tail)
+                if first in used:
+                    return None
+                used.add(first)
         if len(window) < geo.cluster:
             return False, checked, label
         remaining -= geo.cluster // 32
@@ -5800,7 +6362,7 @@ def _fat32_directory(
 
 
 def _fat32_fsinfo(
-    read: Callable[[int, int], bytes | memoryview], base: int, geo: _Fat32Geometry,
+    read: Callable[[int, int], bytes | memoryview], base: int, geo: _Fat32Geometry, allocated: int,
 ) -> dict[str, Any]:
     if not geo.info:
         return {"fsinfo_status": "absent"}
@@ -5816,15 +6378,14 @@ def _fat32_fsinfo(
         if (
             _LE_U32.unpack_from(info)[0] != 0x41615252 or signature != 0x61417272
             or _LE_U32.unpack_from(info, 508)[0] != 0xAA550000
-            or (free != 0xFFFFFFFF and free > geo.clusters)
-            or (next_free != 0xFFFFFFFF and not 2 <= next_free <= geo.clusters + 1)
         ):
             status = "invalid"
             continue
         result: dict[str, Any] = {"fsinfo_status": "verified", "fsinfo_offset": pos}
-        if free != 0xFFFFFFFF:
+        # Hints age independently; do not replace the primary structure with a stale backup.
+        if free <= geo.clusters - allocated:
             result["free_clusters_hint"] = free
-        if next_free != 0xFFFFFFFF:
+        if 2 <= next_free <= geo.clusters + 1:
             result["next_free_cluster_hint"] = next_free
         return result
     return {"fsinfo_status": status}
@@ -5860,17 +6421,28 @@ def _fat32_origin(
         return None
     chains.sort(key=lambda pair: (pair[1].complete, len(pair[1].clusters), pair[1].status is not None), reverse=True)
     start = base + geo.data_offset
-    for selected in chains:
-        root = _fat32_directory(read, start, geo, selected[1], work)
-        if root is not None:
-            break
-    else:
+    selected = root = None
+    examined = None
+    for candidate in chains:
+        candidate_chain = candidate[1]
+        if (
+            examined is not None and candidate_chain.clusters == examined.clusters
+            and candidate_chain.tail == examined.tail
+        ):
+            continue
+        examined = candidate_chain
+        candidate_root = _fat32_directory(read, start, geo, candidate_chain, work)
+        if candidate_root is not None and (root is None or candidate_root[0]):
+            selected, root = candidate, candidate_root
+            if root[0]:
+                break
+    if selected is None or root is None:
         return None
     index, chain = selected
     if from_backup and not chain.clusters and backup_status != "verified":
         return None
     root_checked, root_entries, label = root
-    fsinfo = _fat32_fsinfo(read, base, geo)
+    fsinfo = _fat32_fsinfo(read, base, geo, len(chain.clusters))
     info: dict[str, Any] = {
         "size_bytes": geo.size, "bytes_per_sector": geo.sector, "cluster_size": geo.cluster,
         "cluster_count": geo.clusters, "fat_sectors": geo.fat_sectors, "fat_count": geo.copies,
@@ -5886,8 +6458,10 @@ def _fat32_origin(
     if geo.active is None and geo.copies > 1:
         if invalid:
             info["fat_root_chains_agree"] = False
-        elif all(copy.complete for _, copy in chains):
-            info["fat_root_chains_agree"] = chains[0][1].clusters == chains[1][1].clusters
+        else:
+            agreement = _fat32_chain_agreement(chains[0][1], chains[1][1])
+            if agreement is not None:
+                info["fat_root_chains_agree"] = agreement
     if chain.status is not None:
         info["clean_shutdown"] = bool(chain.status & 0x08000000)
         info["no_io_errors"] = bool(chain.status & 0x04000000)
@@ -5990,7 +6564,9 @@ class _LittlefsGeometry(NamedTuple):
 class _LittlefsLog(NamedTuple):
     offset: int
     revision: int
-    geo: _LittlefsGeometry
+    block_size: int
+    superblock_present: bool
+    geo: _LittlefsGeometry | None
     tail: tuple[int, int] | None
     commits: int
     complete: bool
@@ -5999,18 +6575,24 @@ class _LittlefsLog(NamedTuple):
 def _littlefs_log(
     view: memoryview, start: int, work: list[int], block_size: int = 0,
 ) -> _LittlefsLog | None:
-    # A block begins with the revision and the inverted superblock name tag.
-    at = start + 4 + len(_LITTLEFS_MARKER)
-    if start < 0 or at > len(view) or view[start + 4:at] != _LITTLEFS_MARKER:
+    at = start + 4
+    if start < 0 or at + 4 > len(view):
         return None
+    # Discovery requires the magic; peers and tail targets can be ordinary metadata blocks.
+    name_end = at + len(_LITTLEFS_MARKER)
+    live = view[at:name_end] == _LITTLEFS_MARKER
+    if not live and not block_size:
+        return None
+    prev = _LITTLEFS_NAME_TAG if live else 0xFFFFFFFF
+    if live:
+        at = name_end
+    confirmed_block_size = block_size
     budget = work[0]
     physical = start + block_size if block_size else None
     visible = min(len(view), start + min(block_size or _LITTLEFS_METADATA_LIMIT, _LITTLEFS_METADATA_LIMIT))
-    prev = _LITTLEFS_NAME_TAG
     crc_from = start
     commits = 0
-    live = True
-    forward = 0
+    committed_live = False
     geometry = confirmed = None
     tail = committed_tail = None
     complete = False
@@ -6027,7 +6609,7 @@ def _littlefs_log(
             complete = True
             break
         if kind in (0x500, 0x501):
-            if ident != 0x3FF or not 4 <= size < 0x3FF or (physical is not None and end + forward > physical):
+            if ident != 0x3FF or not 4 <= size < 0x3FF:
                 complete = True
                 break
             if body + 4 > visible or budget < 4:
@@ -6038,10 +6620,12 @@ def _littlefs_log(
                 complete = True
                 break
             commits += 1
+            committed_live = live
             confirmed = geometry if live else None
+            if confirmed is not None and confirmed.block_size == block_size:
+                confirmed_block_size = block_size
             committed_tail = tail
             prev = tag ^ ((kind & 1) << 31)
-            forward = 0
             crc_from = at = end
             continue
         if end > visible or end - body > budget:
@@ -6068,20 +6652,16 @@ def _littlefs_log(
                 break
             pair = _LITTLEFS_PAIR.unpack_from(view, body)
             tail = None if pair == (0xFFFFFFFF, 0xFFFFFFFF) else pair
-        elif kind == 0x5FF:
-            if ident != 0x3FF or size != _LITTLEFS_PAIR.size:
-                complete = True
-                break
-            forward = _LE_U32.unpack_from(view, body)[0]
-            if not forward:
-                complete = True
-                break
+        # Forward CRCs govern append safety, not the validity of the current commit.
         prev, at = tag, end
     work[0] = budget
-    if confirmed is None or confirmed.block_size != block_size:
+    if not commits or not confirmed_block_size:
         return None
     complete |= physical is not None and visible == physical and at + 4 > physical
-    return _LittlefsLog(start, _LE_U32.unpack_from(view, start)[0], confirmed, committed_tail, commits, complete)
+    return _LittlefsLog(
+        start, _LE_U32.unpack_from(view, start)[0], block_size, committed_live, confirmed, committed_tail,
+        commits, complete,
+    )
 
 
 def _littlefs_pick(first: _LittlefsLog | None, second: _LittlefsLog | None) -> _LittlefsLog | None:
@@ -6110,15 +6690,30 @@ def _littlefs_fits(geo: _LittlefsGeometry, size: int) -> bool:
 def _littlefs_chain(
     view: memoryview, base: int, bound: int, first: _LittlefsLog, copies: int, work: list[int],
 ) -> tuple[dict[str, Any], set[int]] | None:
-    block_size = first.geo.block_size
+    block_size = first.block_size
     selected = first
     pair = (0, 1)
     seen = {0, 1}
     pairs = 1
+    available_blocks = (bound - base) // block_size
+    furthest = 1
+    latest: tuple[_LittlefsLog, tuple[int, int], int] | None = None
     status = "end"
-    while selected.tail is not None:
+    while True:
+        if selected.superblock_present:
+            geo = selected.geo
+            if (
+                geo is None or geo.block_size != block_size or not _littlefs_fits(geo, bound - base)
+                or furthest >= geo.block_count
+            ):
+                return None
+            available_blocks = geo.block_count
+            latest = selected, pair, copies
+        if selected.tail is None:
+            break
         left, right = selected.tail
-        if left == right or left in seen or right in seen or max(left, right) >= selected.geo.block_count:
+        last = max(left, right)
+        if left == right or left in seen or right in seen or last >= available_blocks:
             return None
         if pairs == _LITTLEFS_PAIR_LIMIT:
             status = "bounded"
@@ -6128,15 +6723,18 @@ def _littlefs_chain(
         second_log = _littlefs_log(view, b, work, block_size)
         following = _littlefs_pick(first_log, second_log)
         if following is None:
-            status = "not_visible" if max(a, b) + 16 > len(view) else "no_verified_superblock"
+            status = "not_visible" if max(a, b) + block_size > len(view) else "no_verified_metadata"
             break
-        if not _littlefs_fits(following.geo, bound - base) or max(left, right) >= following.geo.block_count:
-            return None
         pair, selected = (left, right), following
-        copies = int(first_log is not None) + int(second_log is not None)
+        copies = sum(log is not None and log.geo is not None for log in (first_log, second_log))
         seen.update(pair)
+        furthest = max(furthest, last)
         pairs += 1
+    if latest is None:
+        return None
+    selected, pair, copies = latest
     geo = selected.geo
+    assert geo is not None
     return {
         "version": "2.1", "size_bytes": geo.size, "block_size": block_size, "block_count": geo.block_count,
         "name_max": geo.name_max, "file_max": geo.file_max, "attr_max": geo.attr_max,
@@ -6157,7 +6755,7 @@ def _littlefs_filesystems(data: bytes, file_size: int) -> Iterator[tuple[int, di
         pos = match - 4
         if pos in consumed or (candidate := _littlefs_log(view, pos, work)) is None:
             continue
-        block = candidate.geo.block_size
+        block = candidate.block_size
         candidates = tuple(base for base in (pos, pos - block) if 0 <= base <= file_size - 2 * block)
         best = None
         tied = False
@@ -6168,14 +6766,14 @@ def _littlefs_filesystems(data: bytes, file_size: int) -> Iterator[tuple[int, di
             peer_at = pos + block if primary else base
             peer = _littlefs_log(view, peer_at, work, block)
             selected = _littlefs_pick(candidate, peer) if primary else _littlefs_pick(peer, candidate)
-            if selected is None or not _littlefs_fits(selected.geo, file_size - base):
-                continue
+            assert selected is not None  # one copy is the discovered candidate
             paired = peer is not None
             rank = paired, paired or _littlefs_peer_header(view, peer_at, block), base == 0
             alternate = pos - block if primary else pos
-            if not any(rank) and alternate >= 0 and candidate.geo.size <= file_size - alternate:
+            required = candidate.geo.size if candidate.geo is not None else 2 * block
+            if not any(rank) and 0 <= alternate <= file_size - required:
                 continue
-            copies = 1 + int(paired)
+            copies = int(candidate.geo is not None) + int(peer is not None and peer.geo is not None)
             if best is None or rank > best[0]:
                 best, tied = (rank, base, selected, copies), False
             elif rank == best[0]:
@@ -6240,7 +6838,7 @@ def _ntfs_boot(data: bytes, pos: int) -> _NtfsBoot | None:
     first, second = mft * cluster, mirror * cluster
     mirror_length = max(4 * record, cluster)
     if (
-        min(first, second) < 8192 or first + record > size or second + mirror_length > size
+        min(first, second) < 8192 or first + max(record, cluster) > size or second + mirror_length > size
         or (first < second + mirror_length and second < first + record)
         or (checksum and sum(_NTFS_BOOT_WORDS.unpack_from(data, pos)) & 0xFFFFFFFF != checksum)
     ):
@@ -6297,6 +6895,7 @@ def _ntfs_mft_runs(
 ) -> list[tuple[int, int]] | None:
     runs = []
     lcn = 0
+    cluster_count = geo.size // geo.cluster
     remaining = clusters
     mirror_end = geo.mirror + max(1, (4 * geo.record + geo.cluster - 1) // geo.cluster)
     view = memoryview(raw)
@@ -6310,19 +6909,25 @@ def _ntfs_mft_runs(
         stop = mid + offset_bytes
         if not 1 <= length_bytes <= 8 or not 1 <= offset_bytes <= 8 or stop > end:
             return None
-        length = int.from_bytes(view[pos:mid], "little")
+        length = int.from_bytes(view[pos:mid], "little", signed=True)
         lcn += int.from_bytes(view[mid:stop], "little", signed=True)
+        limit = lcn + length
         if (
-            not 0 < length <= remaining or not 0 < lcn < lcn + length <= geo.size // geo.cluster
-            or (lcn < mirror_end and geo.mirror < lcn + length)
+            not 0 < length <= remaining or not 0 < lcn < limit <= cluster_count
+            or (lcn < mirror_end and geo.mirror < limit)
         ):
             return None
-        runs.append((lcn, length))
+        # Keep half-open physical extents in VCN order, merging adjacent mapping pairs.
+        if runs and runs[-1][1] == lcn:
+            runs[-1] = runs[-1][0], limit
+        else:
+            runs.append((lcn, limit))
         remaining -= length
         pos = stop
     if (
-        pos == end or remaining or not runs or runs[0][0] != geo.mft or runs[0][1] * geo.cluster < geo.record
-        or (len(runs) > 1 and not _sort_disjoint_extents([(start, start + count) for start, count in runs]))
+        pos == end or remaining or not runs or runs[0][0] != geo.mft
+        or (runs[0][1] - geo.mft) * geo.cluster < geo.record
+        or (len(runs) > 1 and not _sort_disjoint_extents(runs.copy()))
     ):
         return None
     return runs
@@ -6335,13 +6940,15 @@ def _ntfs_system_record(
     if record is None or record is False:
         return record
     raw, pos, used = record
-    standard = filename = False
+    standard = filename = has_attribute_list = more_extents = False
     info: dict[str, Any] = {}
     expected_name = b"$\0M\0F\0T\0" if number == 0 else b"$\0V\0o\0l\0u\0m\0e\0"
     while pos + 4 <= used:
         kind = _LE_U32.unpack_from(raw, pos)[0]
         if kind == 0xFFFFFFFF:
             required = "runs" if number == 0 else "version"
+            if more_extents and not has_attribute_list:
+                return None
             return info if standard and filename and required in info else None
         if pos + _NTFS_ATTR.size > used:
             return None
@@ -6357,6 +6964,8 @@ def _ntfs_system_record(
             name_end = name_at + 2 * name_length
             if not minimum <= name_at < name_end <= size:
                 return None
+        if kind == 0x20 and not name_length:
+            has_attribute_list = True
         if nonresident:
             low, high, run_at, allocated, length, initialized = _NTFS_NONRESIDENT.unpack_from(raw, pos + 16)
             if not name_end <= run_at < size:
@@ -6371,6 +6980,7 @@ def _ntfs_system_record(
                 runs = _ntfs_mft_runs(raw, pos + run_at, pos + size, high + 1, geo)
                 if runs is None:
                     return None
+                more_extents = high + 1 < allocated // geo.cluster
                 info["runs"] = runs
         else:
             value_len = _LE_U32.unpack_from(raw, pos + 16)[0]
@@ -6415,8 +7025,8 @@ def _ntfs_volume_record(
     skip = 3 * geo.record
     remaining = geo.record
     joined = None
-    for start, clusters in runs:
-        extent_bytes = clusters * geo.cluster
+    for start, limit in runs:
+        extent_bytes = (limit - start) * geo.cluster
         if skip >= extent_bytes:
             skip -= extent_bytes
             continue
@@ -6594,12 +7204,34 @@ class _VmdkScan(NamedTuple):
     tail: bytes
 
     def window(self, offset: int, length: int) -> tuple[bytes, int, int]:
-        """Return the available prefix of the requested range in either stable-read window."""
+        """Return the available prefix of a range from the stable-read windows."""
         tail_at = self.size - len(self.tail)
         if offset >= tail_at and self.tail:
             index = offset - tail_at
             return self.tail, index, max(0, min(length, len(self.tail) - index))
+        end = offset + length
+        if self.tail and end > len(self.prefix) >= tail_at:
+            # Only requests crossing the seam need a copy; either window alone handles the rest.
+            joined = self.prefix[offset:] + self.tail[len(self.prefix) - tail_at : end - tail_at]
+            return joined, 0, len(joined)
         return self.prefix, offset, max(0, min(length, len(self.prefix) - offset))
+
+    def positions(self) -> Iterator[int]:
+        yield from _magic_offsets(self.prefix, _VMDK_MARKER)
+        if not self.tail:
+            return
+        tail_at = self.size - len(self.tail)
+        joined_at = len(self.prefix) - tail_at
+        if joined_at < 0:
+            yield self.size - 2 * _VMDK_SECTOR
+            return
+        # Split the search by first visibility, including an eight-byte signature crossing the cut.
+        before = self.prefix[-7:]
+        seam = before + self.tail[joined_at : joined_at + 7]
+        for offset in _magic_offsets(seam, _VMDK_MARKER):
+            yield len(self.prefix) - len(before) + offset
+        for match in _VMDK_MARKER.finditer(self.tail, joined_at):
+            yield tail_at + match.start()
 
 
 def _vmdk_header(data: bytes, pos: int, bound: int) -> _VmdkHeader | None:
@@ -6687,18 +7319,12 @@ def _vmdk_descriptor(
     }
 
 
-def _vmdk_meta_marker(
-    scan: _VmdkScan, offset: int, kind: int, minimum: int, maximum: int,
-) -> int | Literal[False] | None:
-    data, pos, visible = scan.window(offset, _VMDK_SECTOR)
+def _vmdk_meta_marker(scan: _VmdkScan, offset: int, kind: int, sectors: int) -> bool | None:
+    data, pos, visible = scan.window(offset, _VMDK_META_MARKER.size)
     if visible < _VMDK_META_MARKER.size:
         return False
     count, size, marker = _VMDK_META_MARKER.unpack_from(data, pos)
-    if size or marker != kind or (count and not minimum <= count <= maximum):
-        return None
-    if _NONZERO_BYTE.search(data, pos + _VMDK_META_MARKER.size, pos + visible):
-        return None
-    return count
+    return True if count == sectors and not size and marker == kind else None
 
 
 def _vmdk_grain(
@@ -6708,7 +7334,7 @@ def _vmdk_grain(
         return None
     start = sector * _VMDK_SECTOR
     if not header.flags & _VMDK_COMPRESSED:
-        end = start + min(header.grain, header.capacity - lba) * _VMDK_SECTOR
+        end = start + header.grain * _VMDK_SECTOR
         return (end, False) if end <= bound else None
     minimum = start + _VMDK_GRAIN_MARKER.size + 8
     if minimum > bound:
@@ -6753,6 +7379,7 @@ def _vmdk_directory(
     grain_ranges = []
     values: dict[int, int] = {}
     sparse_directories: set[int] = set()
+    table_sectors = (header.entries_per_table * 4 + _VMDK_SECTOR - 1) // _VMDK_SECTOR
     for index in range(dirs):
         table = _LE_U32.unpack_from(data, pos + index * 4)[0]
         if not table:
@@ -6760,16 +7387,13 @@ def _vmdk_directory(
                 sparse_directories.add(index)
             continue
         entries = min(header.entries_per_table, header.grains - index * header.entries_per_table)
-        sectors = (entries * 4 + _VMDK_SECTOR - 1) // _VMDK_SECTOR
-        start, end = table, table + sectors
+        start, end = table, table + table_sectors
         if footer:
             if table <= header.overhead:
                 return None
-            marker = _vmdk_meta_marker(scan, base + (table - 1) * _VMDK_SECTOR, 1, sectors, 4)
-            if marker is None:
+            if _vmdk_meta_marker(scan, base + (table - 1) * _VMDK_SECTOR, 1, table_sectors) is None:
                 return None
             start -= 1
-            end = table + (marker or sectors)
             if end > directory - 1:
                 return None
         elif end > header.overhead:
@@ -6795,7 +7419,7 @@ def _vmdk_directory(
             if result is None:
                 return None
             stop, checked = result
-            if footer and stop > (directory - 1) * _VMDK_SECTOR:
+            if footer and stop > start * _VMDK_SECTOR:
                 return None
             # Sector-align intervals for collision checks, but the final compressed grain needn't have EOF padding.
             grain_ranges.append((entry, (stop + _VMDK_SECTOR - 1) // _VMDK_SECTOR))
@@ -6828,7 +7452,7 @@ def _vmdk_layout(
             or base + bound > scan.size
         ):
             return None
-        marker = _vmdk_meta_marker(scan, base + (gd - 1) * _VMDK_SECTOR, 2, directory_sectors, directory_sectors)
+        marker = _vmdk_meta_marker(scan, base + (gd - 1) * _VMDK_SECTOR, 2, directory_sectors)
         if marker is None:
             return None
         marker_checked = marker is not False
@@ -6845,6 +7469,8 @@ def _vmdk_layout(
     if not _sort_disjoint_extents(occupied):
         return None
     primary = _vmdk_directory(scan, base, header, gd, bound, occupied, work, footer=footer)
+    if footer and primary is None:
+        return None
     backup = (
         _vmdk_directory(scan, base, header, header.redundant, bound, occupied, work, footer=False)
         if header.redundant else None
@@ -6892,21 +7518,17 @@ def _vmdk_images(data: bytes, file_size: int, tail: bytes = b"") -> Iterator[tup
     pending: dict[int, tuple[_VmdkHeader, dict[str, Any]]] = {}
     # Cross-hit budgets: [descriptor_bytes, directory_and_grain_probes].
     work = [max(256 * 1024, 4 * len(data)), max(4096, len(data) // 64)]
-    markers = _magic_offsets(data, _VMDK_MARKER)
-    if tail:
-        markers = chain(markers, (file_size - 2 * _VMDK_SECTOR,))
-    for pos in markers:
+    for pos in scan.positions():
         if work[1] <= 0:
             break
         block, at, visible = scan.window(pos, _VMDK_SECTOR)
         if visible < _VMDK_SECTOR or not block.startswith(_VMDK_MAGIC, at):
             continue
-        previous = _vmdk_meta_marker(scan, pos - _VMDK_SECTOR, 3, 1, 1) if pos >= _VMDK_SECTOR else None
-        if previous is not None and previous is not False:
+        previous = _vmdk_meta_marker(scan, pos - _VMDK_SECTOR, 3, 1) if pos >= _VMDK_SECTOR else None
+        if previous:
             if not pending or scan.window(pos + _VMDK_SECTOR, _VMDK_SECTOR)[2] < _VMDK_SECTOR:
                 continue
-            eos = _vmdk_meta_marker(scan, pos + _VMDK_SECTOR, 0, 0, 0)
-            if eos is None or eos is False:
+            if not _vmdk_meta_marker(scan, pos + _VMDK_SECTOR, 0, 0):
                 continue
             footer = _vmdk_header(block, at, file_size)
             if footer is None or footer.directory == _VMDK_GD_AT_END:
@@ -6940,7 +7562,7 @@ def _vmdk_images(data: bytes, file_size: int, tail: bytes = b"") -> Iterator[tup
                 pending[pos] = head, info
         elif (layout := _vmdk_layout(scan, pos, head, work)) is not None:
             yield pos, {**info, **layout}
-    if len(data) < file_size:
+    if len(data) + len(tail) < file_size:
         for base, (_, info) in pending.items():
             yield base, {**info, "grain_directory_source": "unverified", "grain_directory_entries_checked": 0,
                          "grain_entries_checked": 0, "compressed_grain_markers_checked": 0}
@@ -7170,7 +7792,7 @@ def _tar_member_fits(data: bytes, off: int, payload: int, file_size: int, *, gnu
     return True
 
 
-def _first_tar_header(data: bytes, file_size: int) -> int | None:
+def _first_tar_header(data: bytes, file_size: int, *, cancel: Event | None) -> int | None:
     if len(data) < _TAR_BLOCK_BYTES:
         return None
     # Only search magic positions with a complete header inside the scan prefix.
@@ -7178,6 +7800,7 @@ def _first_tar_header(data: bytes, file_size: int) -> int | None:
     view = memoryview(data)
     start = _TAR_MAGIC_OFFSET
     while (magic := data.find(_TAR_MAGIC, start, limit)) >= 0:
+        _check_cancelled(cancel)
         start = magic + len(_TAR_MAGIC)
         gnu = data.startswith(b"  \x00", start)
         if not gnu and not data.startswith(b"\x0000", start):
@@ -7187,10 +7810,7 @@ def _first_tar_header(data: bytes, file_size: int) -> int | None:
         if checksum is None or not (digits := checksum[1]):
             continue
         expected = int(digits, 8)
-        if not 256 <= expected <= 256 + 504 * 255:
-            continue
-        # The archive checksum treats its own field as eight ASCII spaces.
-        if 256 + sum(view[off:off + 148]) + sum(view[off + 156:off + _TAR_BLOCK_BYTES]) != expected:
+        if expected > 256 + 504 * 255:
             continue
         size_start = off + 124
         if data[size_start] & 0x80:
@@ -7203,7 +7823,19 @@ def _first_tar_header(data: bytes, file_size: int) -> int | None:
                 continue
             size = int(size_field[1] or b"0", 8)
         padded = (size + _TAR_BLOCK_BYTES - 1) & -_TAR_BLOCK_BYTES
-        if _tar_member_fits(data, off, padded, file_size, gnu=gnu) and all(
+        if not _tar_member_fits(data, off, padded, file_size, gnu=gnu):
+            continue
+        # The checksum field stands for eight ASCII spaces. Some TAR writers signed the input bytes.
+        before = view[off:off + 148]
+        after = view[off + 156:off + _TAR_BLOCK_BYTES]
+        unsigned = 256 + sum(before) + sum(after)
+        # Signed and unsigned sums can differ only by 256 for each high-bit byte.
+        if unsigned != expected and (
+            unsigned < expected or (unsigned - expected) & 0xFF
+            or 256 + sum(before.cast("b")) + sum(after.cast("b")) != expected
+        ):
+            continue
+        if all(
             data[off + field] & 0x80 or _TAR_OCTAL.fullmatch(data, off + field, off + field + width)
             for field, width in _TAR_NUMERIC_FIELDS
         ):
@@ -7211,12 +7843,13 @@ def _first_tar_header(data: bytes, file_size: int) -> int | None:
     return None
 
 
-def _cpio_records(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, Any]]]:
+def _cpio_records(data: bytes, file_size: int, *, cancel: Event | None) -> Iterator[tuple[int, dict[str, Any]]]:
     visible = len(data)
     checksum_work = [max(65536, 2 * visible), max(65536, visible)]
     view = None
     continuations: set[int] = set()
     for match in _CPIO_SIGNATURE.finditer(data):
+        _check_cancelled(cancel)
         off = match.start()
         name = off + _CPIO_HEADER_SIZE
         if name > visible:
@@ -7256,8 +7889,10 @@ def _cpio_records(data: bytes, file_size: int) -> Iterator[tuple[int, dict[str, 
             continue
         if payload_end < end and _NONZERO_BYTE.search(data, payload_end, end):
             continue
-        # GNU cpio and the kernel only require a checksum for regular files.
-        checked = fmt != "newc" and not trailer and (file_type == stat.S_IFREG or checksum != 0)
+        # GNU cpio and the kernel may omit symlink checksums; SWUpdate checks the payload bytes.
+        checked = fmt != "newc" and not trailer and (
+            file_type == stat.S_IFREG or checksum != 0 or (fmt == "swupdate" and size != 0)
+        )
         verified = False
         if checked and payload_end <= visible and size <= _CPIO_CHECKSUM_BYTES:
             if size:
@@ -7302,6 +7937,9 @@ def _binary_signatures(
     ntfs_root: dict[str, Any] | None,
     fat32_root: dict[str, Any] | None,
     udf_root: dict[str, Any] | None,
+    *,
+    gpt_probe: Callable[[int, int], bytes] | None = None,
+    cancel: Event | None = None,
 ) -> list[dict[str, Any]]:
     signatures: list[dict[str, Any]] = []
     if btrfs_root is not None:
@@ -7328,6 +7966,7 @@ def _binary_signatures(
     pattern = _zlib_pattern(present)
     zlib_source = ((pattern, "zlib", "zlib compressed stream"),) if pattern is not None else ()
     for magic, kind, description in chain(_MAGIC_SIGNATURES, zlib_source):
+        _check_cancelled(cancel)
         if isinstance(magic, bytes) and not _can_match_magic(magic, present):
             continue
         if kind in ("gzip", "zlib"):
@@ -7349,6 +7988,7 @@ def _binary_signatures(
             remaining = _SIGNATURES_PER_KIND
             check_stream = _STREAM_CHECKS.get(kind)
         for off in _magic_offsets(data, magic):
+            _check_cancelled(cancel)
             details = None
             if kind == "elf":
                 details = _parse_elf_header(data, off, file_size) if off else elf
@@ -7367,38 +8007,49 @@ def _binary_signatures(
         (_UEFI_FV_MAGIC, "uefi_fv", "UEFI firmware volume", _uefi_fv_images(data, file_size)),
         (_UIMAGE_MAGIC, "uimage", "U-Boot legacy uImage", _uimage_headers(data, file_size)),
         (_FDT_MAGIC, "fdt_fit", "Flattened Device Tree / FIT image", _fdt_headers(data, file_size)),
-        (_ANDROID_SPARSE_MAGIC, "android_sparse", "Android sparse image", _android_sparse_images(data, file_size)),
-        (_ANDROID_BOOT_MAGIC, "android_boot", "Android boot image", _android_boot_images(data, file_size)),
+        (
+            _ANDROID_SPARSE_MAGIC, "android_sparse", "Android sparse image",
+            _android_sparse_images(data, file_size, cancel=cancel),
+        ),
+        (
+            _ANDROID_BOOT_MAGIC, "android_boot", "Android boot image",
+            _android_boot_images(data, file_size, cancel=cancel),
+        ),
         (
             _ANDROID_VENDOR_BOOT_MAGIC, "android_vendor_boot", "Android vendor boot image",
-            _android_vendor_boot_images(data, file_size),
+            _android_vendor_boot_images(data, file_size, cancel=cancel),
         ),
-        (_AVB_MAGIC, "avb_vbmeta", _AVB_DESCRIPTION, _avb_images(data, file_size, linked_vbmeta)),
-        (_GPT_MAGIC, "gpt", "GUID partition table", _gpt_disks(data, file_size)),
-        (_EXT4_MAGIC, "ext4", "ext4 filesystem", _ext4_filesystems(data, file_size)),
-        (_EROFS_MAGIC, "erofs", "EROFS filesystem", _erofs_filesystems(data, file_size)),
-        (_F2FS_MAGIC, "f2fs", "F2FS filesystem", _f2fs_filesystems(data, file_size)),
+        (_AVB_MAGIC, "avb_vbmeta", _AVB_DESCRIPTION, _avb_images(data, file_size, linked_vbmeta, cancel=cancel)),
+        (
+            _GPT_MAGIC if gpt_probe is None else b"\x55\xaa", "gpt", "GUID partition table",
+            _gpt_disks(data, file_size, cancel=cancel, probe=gpt_probe),
+        ),
+        (_EXT4_MAGIC, "ext4", "ext4 filesystem", _ext4_filesystems(data, file_size, cancel=cancel)),
+        (_EROFS_MAGIC, "erofs", "EROFS filesystem", _erofs_filesystems(data, file_size, cancel=cancel)),
+        (_F2FS_MAGIC, "f2fs", "F2FS filesystem", _f2fs_filesystems(data, file_size, cancel=cancel)),
         (_SQUASHFS_MAGIC, "squashfs_le", "SquashFS filesystem", _squashfs_headers(data, file_size)),
-        (_UBI_EC_PREFIX, "ubi", "UBI erase count header", _ubi_erase_headers(data, file_size)),
-        (_UBIFS_MAGIC, "ubifs", "UBIFS node", _ubifs_nodes(data)),
-        (_LZ4_MAGIC, "lz4", "LZ4 compressed frame", _lz4_frames(data, file_size)),
-        (_BZIP2_PREFIX, "bzip2", "bzip2 compressed stream", _bzip2_streams(data, file_size)),
-        (_ISO_PRIMARY, "iso9660", "ISO 9660 filesystem", _iso_images(data, file_size)),
+        (_UBI_EC_PREFIX, "ubi", "UBI erase count header", _ubi_erase_headers(data, file_size, cancel=cancel)),
+        (_UBIFS_MAGIC, "ubifs", "UBIFS node", _ubifs_nodes(data, cancel=cancel)),
+        (_LZ4_MAGIC, "lz4", "LZ4 compressed frame", _lz4_frames(data, file_size, cancel=cancel)),
+        (_BZIP2_PREFIX, "bzip2", "bzip2 compressed stream", _bzip2_streams(data, file_size, cancel=cancel)),
+        (_ISO_PRIMARY, "iso9660", "ISO 9660 filesystem", _iso_images(data, file_size, cancel=cancel)),
         (_QCOW2_V3_MAGIC, "qcow2", "QCOW2 v3 disk image", _qcow2_images(data, file_size)),
         (_VHDX_MAGIC, "vhdx", "VHDX v1 disk image", _vhdx_images(data, file_size)),
         (_LUKS2_PRIMARY, "luks2", "LUKS2 encrypted volume metadata", _luks2_images(data, file_size)),
         (_LITTLEFS_MARKER, "littlefs", "littlefs v2.1 filesystem", _littlefs_filesystems(data, file_size)),
         (_EXFAT_MARKER, "exfat", "exFAT filesystem", _exfat_filesystems(data, file_size)),
         (_VMDK_MAGIC + b"\0", "vmdk", "VMDK sparse disk extent", _vmdk_images(data, file_size, vmdk_tail)),
-        (b"\x00", "lzma", "LZMA-alone compressed stream", _lzma_alone_streams(data, file_size)),
-        (b"PK", "zip", "ZIP record", _zip_records(data, file_size)),
-        (_CPIO_MAGIC_PREFIX, "cpio", "CPIO archive (new ASCII format)", _cpio_records(data, file_size)),
+        (b"\x00", "lzma", "LZMA-alone compressed stream", _lzma_alone_streams(data, file_size, cancel=cancel)),
+        (b"PK", "zip", "ZIP record", _zip_records(data, file_size, cancel=cancel)),
+        (_CPIO_MAGIC_PREFIX, "cpio", "CPIO archive (new ASCII format)", _cpio_records(data, file_size, cancel=cancel)),
         (_PEM_BEGIN, "pem", "PEM textual encoding", _pem_blocks(data, file_size)),
     ):
+        _check_cancelled(cancel)
         if not _can_match_magic(required, present):
             continue
         for off, details in islice(matches, _SIGNATURES_PER_KIND):
             signatures.append(_signature_hit(off, kind, description, details))
+    _check_cancelled(cancel)
     if _can_match_magic(_NTFS_MAGIC, present):
         matches = _ntfs_filesystems(data, file_size, skip_root=ntfs_root is not None)
         for off, details in islice(matches, _SIGNATURES_PER_KIND - (ntfs_root is not None)):
@@ -7408,29 +8059,37 @@ def _binary_signatures(
         for off, details in islice(matches, _SIGNATURES_PER_KIND - (fat32_root is not None)):
             signatures.append(_signature_hit(off, "fat32", "FAT32 filesystem", details))
     if _can_match_magic(_UDF_BEA, present):
-        matches = _udf_images(data, file_size, skip_root=udf_root is not None)
+        matches = _udf_images(data, file_size, skip_root=udf_root is not None, cancel=cancel)
         for off, details in islice(matches, _SIGNATURES_PER_KIND - (udf_root is not None)):
             signatures.append(_signature_hit(off, "udf", _UDF_DESCRIPTION, details))
     if _can_match_magic(_BTRFS_MAGIC, present):
-        for off, info in islice(_btrfs_embedded(data, file_size), _SIGNATURES_PER_KIND - (btrfs_root is not None)):
+        matches = _btrfs_embedded(data, file_size, cancel=cancel)
+        for off, info in islice(matches, _SIGNATURES_PER_KIND - (btrfs_root is not None)):
             signatures.append(_signature_hit(off, "btrfs", _BTRFS_DESCRIPTION, info))
     if _can_match_magic(_XFS_MAGIC, present):
-        matches = _xfs_filesystems(data, file_size, skip_root=xfs_root is not None)
+        matches = _xfs_filesystems(data, file_size, skip_root=xfs_root is not None, cancel=cancel)
         for off, details in islice(matches, _SIGNATURES_PER_KIND - (xfs_root is not None)):
             signatures.append(_signature_hit(off, "xfs", _XFS_DESCRIPTION, details))
     if _can_match_magic(_CRAMFS_SIGNATURE, present) and _can_match_magic(_CRAMFS_LE_MAGIC, present):
         signatures.extend(_cramfs_signatures(data, file_size))
-    if _can_match_magic(b"\x85\x19", present) and (off := _first_jffs2_header(data, file_size)) is not None:
-        signatures.append(_signature_hit(off, "jffs2", "JFFS2 filesystem node header"))
-    if _can_match_magic(_TAR_MAGIC, present) and (off := _first_tar_header(data, file_size)) is not None:
-        signatures.append(_signature_hit(off, "tar", "TAR member header"))
+    if _can_match_magic(b"\x85\x19", present):
+        off = _first_jffs2_header(data, file_size, cancel=cancel)
+        if off is not None:
+            signatures.append(_signature_hit(off, "jffs2", "JFFS2 filesystem node header"))
+    if _can_match_magic(_TAR_MAGIC, present):
+        off = _first_tar_header(data, file_size, cancel=cancel)
+        if off is not None:
+            signatures.append(_signature_hit(off, "tar", "TAR member header"))
 
+    _check_cancelled(cancel)
     signatures.extend(_detect_cortex_m_vector_tables(data))
     signatures.sort(key=itemgetter("offset"))
     return signatures[:128]
 
 
-def _header_tool_outputs(fd: int, *, is_elf: bool, run_binwalk: bool) -> dict[str, str | None]:
+def _header_tool_outputs(
+    fd: int, *, is_elf: bool, run_binwalk: bool, cancel: Event | None = None,
+) -> dict[str, str | None]:
     # Use a descriptor-relative path to the same inode the built-in scanner read.
     path = f"/proc/self/fd/{fd}"
     jobs: dict[str, tuple[list[str], float]] = {}
@@ -7447,10 +8106,10 @@ def _header_tool_outputs(fd: int, *, is_elf: bool, run_binwalk: bool) -> dict[st
         return {}
     if len(jobs) == 1:
         key, (argv, timeout) = next(iter(jobs.items()))
-        return {key: _run_readonly_tool(argv, timeout_sec=timeout, pass_fds=(fd,))}
+        return {key: _run_readonly_tool(argv, timeout_sec=timeout, fd=fd, cancel=cancel)}
     with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
         futures = {
-            key: pool.submit(_run_readonly_tool, argv, timeout_sec=timeout, pass_fds=(fd,))
+            key: pool.submit(_run_readonly_tool, argv, timeout_sec=timeout, fd=fd, cancel=cancel)
             for key, (argv, timeout) in jobs.items()
         }
         return {key: future.result() for key, future in futures.items()}
@@ -7461,31 +8120,50 @@ def inspect_binary_headers(
     path: str,
     *,
     run_binwalk: bool = True,
+    cancel: Event | None = None,
 ) -> dict[str, Any]:
     """Inspect firmware headers, magic signatures, ELF/uImage/Cortex-M hints, file/readelf/binwalk."""
-    with open_workspace_ro(workspace, path) as (fh, st, clean_rel):
+    _check_cancelled(cancel)
+    checkpoint = partial(_check_cancelled, cancel) if cancel is not None else None
+    with _pin_workspace_root(workspace) as root, open_workspace_ro(root, path) as (fh, st, clean_rel):
         total_size = st.st_size
         scan_data = _read_exact(fh, min(total_size, MAX_INSPECT_SCAN_BYTES), clean_rel)
+        _check_cancelled(cancel)
+        fd = fh.fileno()
         # Positional probes use the same descriptor and are covered by the stable-file check below.
-        avb_tail = _avb_partition_tail(fh.fileno(), scan_data, total_size, clean_rel)
-        btrfs_root = _btrfs_root_superblock(fh.fileno(), scan_data, total_size, clean_rel)
-        xfs_root = _xfs_root_superblock(fh.fileno(), scan_data, total_size, clean_rel)
-        vmdk_tail = _vmdk_root_tail(fh.fileno(), scan_data, total_size, clean_rel)
-        ntfs_root = _ntfs_root(fh.fileno(), scan_data, total_size, clean_rel)
-        fat32_root = _fat32_root(fh.fileno(), scan_data, total_size, clean_rel)
-        udf_root = _udf_root(fh.fileno(), scan_data, total_size, clean_rel)
+        avb_tail = _avb_partition_tail(fd, scan_data, total_size, clean_rel, cancel=cancel)
+        btrfs_root = _btrfs_root_superblock(fd, scan_data, st, clean_rel, cancel=cancel)
+        xfs_root = _xfs_root_superblock(fd, scan_data, st, clean_rel, cancel=cancel)
+        vmdk_tail = _vmdk_root_tail(fd, scan_data, total_size, clean_rel)
+        ntfs_root = _ntfs_root(fd, scan_data, total_size, clean_rel)
+        fat32_root = _fat32_root(fd, scan_data, total_size, clean_rel)
+        udf_root = _udf_root(fd, scan_data, total_size, clean_rel, cancel=cancel)
         digest = hashlib.sha256(scan_data)
-        _read_stable_file(fh, st, clean_rel, digest.update, consumed=len(scan_data))
+        _read_stable_file(fh, st, clean_rel, digest.update, consumed=len(scan_data), checkpoint=checkpoint)
+        _check_cancelled(cancel)
 
         elf_info = _parse_elf_header(scan_data, 0, total_size) if scan_data.startswith(_ELF_MAGIC) else None
         counts = byte_histogram(scan_data)
+
+        gpt_probe: Callable[[int, int], bytes] | None = None
+        if total_size > len(scan_data) and scan_data.startswith(b"\x55\xaa", 510):
+            def read_gpt(offset: int, size: int) -> bytes:
+                _check_cancelled(cancel)
+                data = _pread_exact(fd, size, offset, clean_rel)
+                _assert_unchanged_file(fd, st, clean_rel)
+                return data
+
+            gpt_probe = read_gpt
+
         signatures = _binary_signatures(
             scan_data, elf_info, total_size, counts, avb_tail, btrfs_root, xfs_root, vmdk_tail, ntfs_root, fat32_root,
-            udf_root,
+            udf_root, gpt_probe=gpt_probe, cancel=cancel,
         )
-        tool_outputs = _header_tool_outputs(fh.fileno(), is_elf=elf_info is not None, run_binwalk=run_binwalk)
-        if tool_outputs:
-            _assert_unchanged_file(fh.fileno(), st, clean_rel)
+        _check_cancelled(cancel)
+        tool_outputs = _header_tool_outputs(fd, is_elf=elf_info is not None, run_binwalk=run_binwalk, cancel=cancel)
+        _check_cancelled(cancel)
+        root.require_current()
+        _require_current_workspace_file(root, clean_rel, st)
 
     return {
         "path": clean_rel,
@@ -7913,17 +8591,19 @@ def read_binary_slice(
     }
 
 
-def _batch_file_magic(file_bin: str, paths: list[Path]) -> list[str | None]:
+def _batch_file_magic(file_bin: str, paths: list[Path], *, cancel: Event | None = None) -> list[str | None]:
     """Use NUL-framed magic descriptions; only complete records survive the output cap."""
     results: list[str | None] = [None] * len(paths)
     if not paths:
         return results
-    common_root = Path(os.path.commonpath([str(p.resolve().parent) for p in paths]))
+    resolved = [path.resolve() for path in paths]
+    common_root = Path(os.path.commonpath([path.parent for path in resolved]))
     batch_size = 128
     for start in range(0, len(paths), batch_size):
         stop = min(start + batch_size, len(paths))
-        args = [file_bin, "-b", "-0", "-0", "--", *(str(paths[i].resolve()) for i in range(start, stop))]
-        streams = _probe_streams(args, timeout_sec=15.0, ro_bind_dirs=(common_root,))
+        args = [file_bin, "-b", "-0", "-0", "--", *map(str, resolved[start:stop])]
+        # Extraction has already successfully used bwrap; no separate capability probe is needed.
+        streams = _probe_streams(args, timeout_sec=15.0, ro_bind_dirs=(common_root,), sandbox_ready=True, cancel=cancel)
         if streams is None:
             continue
         stdout, _ = streams
@@ -7937,48 +8617,114 @@ def _batch_file_magic(file_bin: str, paths: list[Path]) -> list[str | None]:
     return results
 
 
-def _verify_reused_extraction(destination: Path, saved: list[dict[str, Any]]) -> None:
+def _verify_reused_extraction(
+    cache_fd: int,
+    generation: str,
+    saved: list[dict[str, Any]],
+    *,
+    checkpoint: Callable[[], None] | None = None,
+) -> None:
     remaining = {item["rel_path"]: item for item in saved}
-    directories = {parent for name in remaining for parent in Path(name).parents}
+    directories: set[str] = set()
+    for name in remaining:
+        parent = name.rpartition("/")[0]
+        while parent and parent not in directories:
+            directories.add(parent)
+            parent = parent.rpartition("/")[0]
 
-    def walk_error(exc: OSError) -> None:
-        raise WorkspaceViolation("cannot verify cached extraction directory") from exc
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
-    for root, dirs, files in os.walk(destination, onerror=walk_error, followlinks=False):
-        parent = Path(root).relative_to(destination)
-        for dirname in dirs:
-            if parent / dirname not in directories:
-                raise WorkspaceViolation(f"unexpected cached extraction directory {(parent / dirname).as_posix()!r}")
-        for basename in files:
-            name = (parent / basename).as_posix()
-            item = remaining.pop(name, None)
-            if item is None:
-                raise WorkspaceViolation(f"unexpected cached extraction file {name!r}")
-            error = f"cached extraction file {name!r} does not match the staged output"
+    def stamp(st: os.stat_result) -> tuple[int, int, int, int, int, int, int]:
+        return st.st_dev, st.st_ino, st.st_mode, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    observed: dict[str, tuple[int, ...]] = {}
+
+    def verify_file(dir_fd: int, name: str, relative: str, st: os.stat_result) -> None:
+        item = remaining.pop(relative, None)
+        if item is None:
+            raise WorkspaceViolation(f"unexpected cached extraction file {relative!r}")
+        error = f"cached extraction file {relative!r} does not match the staged output"
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != item["size_bytes"]:
+            raise WorkspaceViolation(error)
+        try:
+            fd = os.open(name, file_flags, dir_fd=dir_fd)
             try:
-                with open_workspace_ro(destination, name, max_bytes=item["size_bytes"]) as (fh, st, rel):
-                    matches = (
-                        st.st_nlink == 1
-                        and st.st_size == item["size_bytes"]
-                        and _hash_open_file(fh, st, rel) == item["sha256"]
-                    )
-            except (OSError, WorkspaceViolation) as exc:
-                raise WorkspaceViolation(error) from exc
-            if not matches:
-                raise WorkspaceViolation(error)
-    if remaining:
-        missing = next(iter(remaining))
-        raise WorkspaceViolation(f"cached extraction file {missing!r} does not match the staged output (missing)")
+                if stamp(os.fstat(fd)) != stamp(st):
+                    raise WorkspaceViolation(error)
+                with os.fdopen(fd, "rb", buffering=0, closefd=False) as handle:
+                    if _hash_open_file(handle, st, relative, checkpoint=checkpoint) != item["sha256"]:
+                        raise WorkspaceViolation(error)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise WorkspaceViolation(error) from exc
+
+    def walk(dir_fd: int, prefix: str, *, recheck: bool) -> None:
+        with os.scandir(dir_fd) as entries:
+            for entry in entries:
+                if checkpoint is not None:
+                    checkpoint()
+                relative = prefix + entry.name
+                st = entry.stat(follow_symlinks=False)
+                current = stamp(st)
+                is_dir = stat.S_ISDIR(st.st_mode)
+                if recheck:
+                    if observed.pop(relative, None) != current:
+                        raise WorkspaceViolation(f"cached extraction entry {relative!r} changed during verification")
+                else:
+                    if is_dir:
+                        if relative not in directories:
+                            raise WorkspaceViolation(f"unexpected cached extraction directory {relative!r}")
+                    else:
+                        verify_file(dir_fd, entry.name, relative, st)
+                    observed[relative] = current
+                if is_dir:
+                    child_fd = os.open(entry.name, dir_flags, dir_fd=dir_fd)
+                    try:
+                        if stamp(os.fstat(child_fd)) != current:
+                            raise WorkspaceViolation(
+                                f"cached extraction directory {relative!r} changed during verification"
+                            )
+                        walk(child_fd, relative + "/", recheck=recheck)
+                    finally:
+                        os.close(child_fd)
+
+    try:
+        root_fd = os.open(generation, dir_flags, dir_fd=cache_fd)
+        try:
+            root = stamp(os.fstat(root_fd))
+            walk(root_fd, "", recheck=False)
+            if remaining:
+                missing = next(iter(remaining))
+                raise WorkspaceViolation(
+                    f"cached extraction file {missing!r} does not match the staged output (missing)"
+                )
+            # Hashing one file cannot prove that earlier files are still
+            # current. Recheck cheap metadata for the whole pinned generation.
+            walk(root_fd, "", recheck=True)
+            current = os.stat(generation, dir_fd=cache_fd, follow_symlinks=False)
+            if observed or stamp(current) != root:
+                raise WorkspaceViolation("cached extraction directory changed during verification")
+        finally:
+            os.close(root_fd)
+    except OSError as exc:
+        raise WorkspaceViolation("cannot verify cached extraction directory") from exc
 
 
 def _publish_extraction(
-    workspace: Path, cache_root: Path, staged_dir: Path, saved: list[dict[str, Any]]
+    workspace: Path, pending: _PendingOutput, saved: list[dict[str, Any]], *, cancel: Event | None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Describe a complete private generation and publish it without replacing earlier results."""
+    _check_cancelled(cancel)
+    checkpoint = partial(_check_cancelled, cancel) if cancel is not None else None
     saved.sort(key=itemgetter("rel_path"))
     fingerprint = hashlib.sha256()
     file_bin = shutil.which("file") if saved else None
-    magics = _batch_file_magic(file_bin, [staged_dir / item["rel_path"] for item in saved]) if file_bin else ()
+    magics = (
+        _batch_file_magic(file_bin, [pending.path / item["rel_path"] for item in saved], cancel=cancel)
+        if file_bin else ()
+    )
     for index, item in enumerate(saved):
         name = item["rel_path"]
         fingerprint.update(name.encode("utf-8"))
@@ -7986,23 +8732,14 @@ def _publish_extraction(
         fingerprint.update(bytes.fromhex(item["sha256"]))
         item["magic"] = magics[index] if magics else None
 
-    dest_dir = cache_root / fingerprint.hexdigest()
+    name = fingerprint.hexdigest()
     try:
-        existing = dest_dir.lstat()
-    except FileNotFoundError:
-        try:
-            staged_dir.rename(dest_dir)
-        except OSError as exc:
-            # Another extraction can publish the same generation between lstat and rename.
-            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
-                raise
-            existing = dest_dir.lstat()
-        else:
-            existing = None
-    if existing is not None:
-        if not stat.S_ISDIR(existing.st_mode):
-            raise WorkspaceViolation("cached extraction is not a directory")
-        _verify_reused_extraction(dest_dir, saved)
+        dest_dir = pending.publish(name, before_rename=checkpoint)
+    except FileExistsError:
+        with pending.existing_generation(name) as (cache_fd, dest_dir):
+            _verify_reused_extraction(cache_fd, name, saved, checkpoint=checkpoint)
+    except OSError as exc:
+        raise WorkspaceViolation(f"cannot publish extraction cache: {exc}") from exc
 
     extracted_dir = dest_dir.relative_to(workspace).as_posix()
     for item in saved:
@@ -8015,22 +8752,25 @@ def unpack_firmware_signatures(
     path: str,
     *,
     max_extract_mb: int = 64,
+    cancel: Event | None = None,
 ) -> dict[str, Any]:
     """Sandbox binwalk extraction and publish its results under content-addressed paths."""
+    _check_cancelled(cancel)
     if type(max_extract_mb) is not int or not 1 <= max_extract_mb <= 128:
         raise ToolInputError("max_extract_mb must be an integer in 1..128")
 
-    ws_resolved = canonical_workspace(workspace)
-    with tempfile.TemporaryDirectory(prefix="bench_bw_in_") as staging:
-        snapshot, source = snapshot_workspace_file(ws_resolved, path, Path(staging))
-        cache_root = ensure_cache_dir(ws_resolved, "extracted", source.sha256)
-        with _pending_output_dir(cache_root) as staged_dir:
+    checkpoint = partial(_check_cancelled, cancel) if cancel is not None else None
+    with _pin_workspace_root(workspace) as root, tempfile.TemporaryDirectory(prefix="bench_bw_in_") as staging:
+        snapshot, source = snapshot_workspace_file(root, path, Path(staging), checkpoint=checkpoint)
+        _check_cancelled(cancel)
+        with _pending_output_dir(root, "extracted", source.sha256) as pending:
             saved, stdout_text, stderr_text = run_binwalk_extract_sandboxed(
                 snapshot,
-                staged_dir,
+                pending.path,
                 max_extract_mb=max_extract_mb,
+                cancel=cancel,
             )
-            extracted_dir, manifest = _publish_extraction(ws_resolved, cache_root, staged_dir, saved)
+            extracted_dir, manifest = _publish_extraction(root.path, pending, saved, cancel=cancel)
 
     return {
         "source_path": source.rel_path,

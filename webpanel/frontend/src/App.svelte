@@ -19,6 +19,7 @@
 
   let tokenInput = $state('');
   let loginError = $state<string | null>(null);
+  let loggingIn = $state(false);
   let visitedTabs = $state<Record<TabId, boolean>>({
     live: true,
     uart: false,
@@ -39,23 +40,38 @@
 
   onMount(() => {
     void bench.init();
-    return () => bench.disconnectSse();
+    return () => bench.dispose();
   });
 
   async function submitLogin(): Promise<void> {
+    if (loggingIn) return;
+    const gen = bench.authSessionGen;
+    loggingIn = true;
     loginError = null;
     try {
       await api.login(tokenInput);
-      bench.authenticated = true;
+      if (gen !== bench.authSessionGen) return;
       tokenInput = '';
-      await bench.connect();
+      await bench.completeLogin();
     } catch (e) {
       loginError = e instanceof Error ? e.message : 'Authentication failed';
+    } finally {
+      loggingIn = false;
     }
   }
 </script>
 
-{#if bench.authRequired && !bench.authenticated}
+{#if bench.startupError && !bench.status}
+  <main class="auth-screen">
+    <section class="card auth-card" role="alert">
+      <h1 class="card-title">Cannot connect to the bench panel</h1>
+      <p class="auth-sub">{bench.startupError.message}</p>
+      {#if bench.startupError.error_code === 'untrusted_host'}
+        <p class="auth-sub">Open the panel using its configured trusted host.</p>
+      {/if}
+    </section>
+  </main>
+{:else if bench.authRequired && !bench.authenticated}
   <main class="auth-screen">
     <form
       class="card auth-card"
@@ -66,11 +82,13 @@
     >
       <div class="card-title">WAVESHARE BENCH PANEL · AUTH REQUIRED</div>
       <p class="auth-sub">Enter the operator <code>--auth-token</code> configured at panel startup.</p>
-      <input type="password" bind:value={tokenInput} placeholder="Bench auth token" required />
+      <input type="password" bind:value={tokenInput} placeholder="Bench auth token" disabled={loggingIn} required />
       {#if loginError}
         <div class="notice crimson">{loginError}</div>
       {/if}
-      <button class="primary" type="submit">Unlock Panel</button>
+      <button class="primary" type="submit" disabled={loggingIn}>
+        {loggingIn ? 'Unlocking…' : 'Unlock Panel'}
+      </button>
     </form>
   </main>
 {:else}

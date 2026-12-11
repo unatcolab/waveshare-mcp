@@ -1,5 +1,5 @@
 import { MediaQuery } from 'svelte/reactivity';
-import { api, toWorkspaceRelative } from './api';
+import { api, httpStatus, toWorkspaceRelative } from './api';
 import type {
   ActiveOperation,
   ActivityEntry,
@@ -46,9 +46,20 @@ function dedupeActivity(entries: ActivityEntry[], maxItems = 120): ActivityEntry
   return out;
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function errorCode(error: unknown, fallback: string): string {
+  if (typeof error === 'object' && error !== null && 'error_code' in error &&
+    typeof error.error_code === 'string' && error.error_code) return error.error_code;
+  return fallback;
+}
+
 class BenchStore {
   status = $state<Omit<PanelStatus, 'audit_summary'> | null>(null);
   artifacts = $state.raw<ArtifactsResponse | null>(null);
+  artifactsError = $state<string | null>(null);
   auditSummary = $state.raw<AuditSummary | null>(null);
   audit = $state.raw<AuditSnapshot | null>(null);
   auditLoading = $state(false);
@@ -57,6 +68,7 @@ class BenchStore {
   sseConnected = $state(false);
   authRequired = $state(false);
   authenticated = $state(true);
+  startupError = $state<{ error_code: string; message: string } | null>(null);
 
   activeTab = $state<TabId>('live');
   railCollapsed = $state(narrowRail.current);
@@ -65,6 +77,8 @@ class BenchStore {
   spectatorLocked = $state(false);
 
   selectedHexFile = $state<string | null>(null);
+  hexOpenSeq = $state(0);
+  pendingBinaryDiff = $state<{ pathA: string; pathB: string; padByte: number | null } | null>(null);
   selectedCanLogFile = $state<string | null>(null);
   selectedAnalysisFile = $state<string | null>(null);
   highlightAuditId = $state<string | null>(null);
@@ -72,6 +86,7 @@ class BenchStore {
   selectedLiveOpId = $state<string | null>(null);
   followLive = $state(true);
   preferredUartAlias = $state<string>('isolated_multibus');
+  preferredCanAlias = $state('');
 
   bannerError = $state<BenchErrorState | null>(null);
   refreshingHardware = $state(false);
@@ -79,17 +94,25 @@ class BenchStore {
   reconnectingAnalysis = $state(false);
   nowTick = $state(Date.now());
 
+  private sessionGen = 0;
   private eventSource: EventSource | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private sseAuthProbe: { controller: AbortController; timer: ReturnType<typeof setTimeout> } | null = null;
   private elapsedTimer: ReturnType<typeof setInterval> | null = null;
   private sseBackoffMs = 2000;
+  private connectSeq = 0;
 
   // Coalescing state for high-frequency SSE artifact/audit notifications
   private artifactsInFlight: Promise<void> | null = null;
   private artifactsDirty = false;
   private auditInFlight: Promise<void> | null = null;
-  private auditDirty = false;
+  private auditPending: 'none' | 'visible' | 'force' = 'none';
+  private auditQuery = { offset: 0, phase: '', q: '' };
+  private loadedAuditQuery: typeof this.auditQuery | null = null;
 
+  get authSessionGen(): number {
+    return this.sessionGen;
+  }
   get inventory(): HardwareInventory | null {
     return this.status?.inventory ?? null;
   }
@@ -127,6 +150,15 @@ class BenchStore {
     return this.status?.pending_approvals ?? [];
   }
 
+  removePendingApproval(approvalId: string): void {
+    const status = this.status;
+    if (!status) return;
+    const pending = status.pending_approvals;
+    if (pending?.some((item) => item.approval_id === approvalId)) {
+      status.pending_approvals = pending.filter((item) => item.approval_id !== approvalId);
+    }
+  }
+
   get canInvokeRead(): boolean {
     return this.isBridge && !this.spectatorLocked;
   }
@@ -146,6 +178,7 @@ class BenchStore {
 
   get auditHistoryCurrent(): boolean {
     return this.audit !== null &&
+      this.loadedAuditQuery === this.auditQuery &&
       this.audit.epoch === this.auditSummary?.epoch &&
       this.audit.revision === this.auditSummary.revision;
   }
@@ -200,8 +233,7 @@ class BenchStore {
 
   private refreshVisibleAudit(): void {
     if (this.activeTab !== 'audit' || this.auditHistoryCurrent) return;
-    if (this.auditInFlight) this.auditDirty = true;
-    else void this.refreshAudit();
+    void this.refreshAudit('visible');
   }
 
   private applyStatusSnapshot(
@@ -213,9 +245,7 @@ class BenchStore {
     const prev = this.status;
     this.status = {
       ...next,
-      devices_map_preview: next.devices_map_preview ?? prev?.devices_map_preview,
       analysis: next.analysis ?? prev?.analysis,
-      resources: next.resources ?? prev?.resources,
       active_operations: anchorOperations(next.active_operations ?? [], prev?.active_operations ?? []),
       recent_activity: dedupeActivity(next.recent_activity ?? []),
     };
@@ -223,44 +253,111 @@ class BenchStore {
     if (accepted) this.refreshVisibleAudit();
   }
 
+  private advanceSession(): void {
+    this.sessionGen++;
+    this.artifactsInFlight = null;
+    this.artifactsDirty = false;
+    this.auditInFlight = null;
+    this.auditPending = 'none';
+    this.auditLoading = false;
+    this.refreshingHardware = false;
+    this.reconnecting = false;
+    this.reconnectingAnalysis = false;
+    this.disconnectSse();
+  }
+
+  private requireLogin(): void {
+    this.advanceSession();
+    this.authRequired = true;
+    this.authenticated = false;
+    this.startupError = null;
+    this.status = null;
+    this.artifacts = null;
+    this.artifactsError = null;
+    this.audit = null;
+    this.auditSummary = null;
+    this.auditError = null;
+    this.loadedAuditQuery = null;
+    this.bannerError = null;
+    this.syncElapsedTicker();
+  }
+
+  handleUnauthorized(err: unknown, expectedSessionGen?: number): boolean {
+    if (httpStatus(err) !== 401) return false;
+    if (expectedSessionGen === undefined || expectedSessionGen === this.sessionGen) {
+      this.requireLogin();
+    }
+    return true;
+  }
+
+  private recordStartupError(err: unknown): boolean {
+    if (httpStatus(err) !== 403) return false;
+    const error_code = errorCode(err, 'untrusted_host');
+    const message = errorMessage(err);
+    this.startupError = { error_code, message };
+    this.reportError(error_code, message);
+    this.disconnectSse();
+    return true;
+  }
+
   async init(): Promise<void> {
+    const gen = this.sessionGen;
+    const seq = ++this.connectSeq;
     try {
       const auth = await api.authStatus();
+      if (gen !== this.sessionGen || seq !== this.connectSeq) return;
       this.authRequired = auth.auth_required;
       this.authenticated = auth.authenticated;
       if (!this.authenticated) return;
-    } catch {
-      // Proceed to hydrate; status call will reveal details
+    } catch (err) {
+      if (gen !== this.sessionGen || seq !== this.connectSeq) return;
+      if (this.handleUnauthorized(err, gen) || this.recordStartupError(err)) return;
+      // Proceed to hydrate; status call will reveal details.
     }
+    await this.connect(seq);
+  }
+
+  async completeLogin(): Promise<void> {
+    this.advanceSession();
+    this.startupError = null;
+    this.bannerError = null;
+    this.authenticated = true;
     await this.connect();
   }
 
-  async connect(): Promise<void> {
+  async connect(expectedSeq?: number): Promise<void> {
+    const gen = this.sessionGen;
+    const seq = expectedSeq ?? ++this.connectSeq;
     const epoch = this.auditSummary?.epoch ?? null;
     try {
-      this.applyStatusSnapshot(await api.getStatus(), epoch);
-    } catch {
+      const next = await api.getStatus();
+      if (gen !== this.sessionGen || seq !== this.connectSeq) return;
+      this.applyStatusSnapshot(next, epoch);
+    } catch (err) {
+      if (gen !== this.sessionGen || seq !== this.connectSeq) return;
+      if (this.handleUnauthorized(err, gen) || this.recordStartupError(err)) return;
       // The stream's initial status frame can still hydrate the panel.
     }
-    this.connectSse();
+    if (gen !== this.sessionGen || seq !== this.connectSeq) return;
+    this.connectSse(seq);
   }
 
-  private connectSse(): void {
-    this.disconnectSse();
+  private connectSse(seq = this.connectSeq): void {
+    this.closeSseResources();
+    if (seq !== this.connectSeq) return;
     const es = new EventSource('/api/events', { withCredentials: true });
     this.eventSource = es;
-
+    const gen = this.sessionGen;
+    let gotStatus = false;
     es.onopen = () => {
       if (this.eventSource !== es) return;
-      this.sseConnected = true;
-      this.sseBackoffMs = 2000;
       // The server subscribes before sending headers. Snapshot artifacts after
       // that point so a change cannot fall between the initial fetch and the stream.
       void this.refreshArtifacts();
     };
 
-    es.onerror = () => {
-      if (this.eventSource !== es) return;
+    es.onerror = async () => {
+      if (this.eventSource !== es || this.sseAuthProbe || this.reconnectTimer) return;
       es.close();
       this.sseConnected = false;
       const delay = this.sseBackoffMs;
@@ -272,23 +369,44 @@ class BenchStore {
         if (!this.artifacts && !this.artifactsInFlight) void this.refreshArtifacts();
         this.reconnectTimer = setTimeout(() => {
           this.reconnectTimer = null;
-          this.connectSse();
+          this.connectSse(seq);
         }, delay);
       };
-      void api.authStatus().then((auth) => {
-        if (this.eventSource !== es) return;
-        this.authRequired = auth.auth_required;
-        this.authenticated = auth.authenticated;
-        if (auth.authenticated) retry();
-        else this.disconnectSse();
-      }, retry);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const probe = { controller, timer };
+      this.sseAuthProbe = probe;
+      try {
+        const auth = await api.authStatus(controller.signal);
+        if (this.eventSource !== es || gen !== this.sessionGen) return;
+        if (auth.authenticated) {
+          this.authRequired = auth.auth_required;
+          retry();
+        } else {
+          this.requireLogin();
+        }
+      } catch (err) {
+        if (this.eventSource !== es || gen !== this.sessionGen ||
+          this.handleUnauthorized(err, gen) || this.recordStartupError(err)) return;
+        retry();
+      } finally {
+        clearTimeout(timer);
+        if (this.sseAuthProbe === probe) this.sseAuthProbe = null;
+      }
     };
 
     es.addEventListener('status', (ev) => {
       if (this.eventSource !== es) return;
       try {
         const next = JSON.parse((ev as MessageEvent).data) as PanelStatus;
+        if (typeof next?.audit_summary?.epoch !== 'string' ||
+          !Number.isInteger(next.audit_summary.revision)) return;
         this.applyStatusSnapshot(next);
+        if (!gotStatus) {
+          gotStatus = true;
+          this.sseConnected = true;
+          this.sseBackoffMs = 2000;
+        }
       } catch {
         // ignore malformed frame
       }
@@ -415,28 +533,22 @@ class BenchStore {
       if (this.eventSource !== es) return;
       try {
         const payload = JSON.parse((ev as MessageEvent).data) as { approval_id: string };
-        if (this.status && payload.approval_id) {
-          this.status = {
-            ...this.status,
-            pending_approvals: (this.status.pending_approvals ?? []).filter(
-              (item) => item.approval_id !== payload.approval_id,
-            ),
-          };
-        }
+        if (payload.approval_id) this.removePendingApproval(payload.approval_id);
       } catch {
         // ignore
       }
     });
   }
 
-  disconnectSse(): void {
+  private closeSseResources(): void {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.elapsedTimer) {
-      clearInterval(this.elapsedTimer);
-      this.elapsedTimer = null;
+    if (this.sseAuthProbe) {
+      clearTimeout(this.sseAuthProbe.timer);
+      this.sseAuthProbe.controller.abort();
+      this.sseAuthProbe = null;
     }
     if (this.eventSource) {
       this.eventSource.close();
@@ -445,8 +557,17 @@ class BenchStore {
     this.sseConnected = false;
   }
 
-  private syncElapsedTicker(): void {
-    const hasOps = (this.status?.active_operations?.length ?? 0) > 0;
+  disconnectSse(): void {
+    this.connectSeq++;
+    this.closeSseResources();
+  }
+
+  dispose(): void {
+    this.advanceSession();
+    this.syncElapsedTicker(false);
+  }
+
+  private syncElapsedTicker(hasOps = this.activeOps.length > 0): void {
     if (hasOps && !this.elapsedTimer) {
       this.nowTick = Date.now();
       this.elapsedTimer = setInterval(() => {
@@ -459,6 +580,7 @@ class BenchStore {
   }
 
   async refreshHardware(): Promise<void> {
+    const gen = this.sessionGen;
     if (!this.isBridge || this.refreshingHardware) return;
     if (this.spectatorLocked) {
       this.reportError(
@@ -471,94 +593,141 @@ class BenchStore {
     this.refreshingHardware = true;
     try {
       const res = await api.refreshHardware();
+      if (gen !== this.sessionGen) return;
       if (!res.ok) {
         this.reportError(res.error_code || 'bench_error', res.message || 'Hardware refresh failed', 'list_hardware', res.audit_id);
       } else {
         this.clearError();
       }
     } catch (e) {
-      this.reportException(e, 'list_hardware');
+      this.reportException(e, 'list_hardware', gen);
     } finally {
-      this.refreshingHardware = false;
+      if (gen === this.sessionGen) this.refreshingHardware = false;
     }
   }
 
   async reconnectBridge(): Promise<void> {
+    const gen = this.sessionGen;
     if (this.reconnecting || !this.canReconnectHardware) return;
     this.reconnecting = true;
     const epoch = this.auditSummary?.epoch ?? null;
     try {
       const res = await api.reconnectBridge();
-      this.applyStatusSnapshot(res.status, epoch);
+      if (gen !== this.sessionGen) return;
+      // Once hydrated, SSE keeps the snapshot ordered with approval and operation deltas.
+      if (!this.sseConnected || !this.status) this.applyStatusSnapshot(res.status, epoch);
       await this.refreshArtifacts();
-      if (res.ok) this.clearError();
+      if (gen === this.sessionGen && res.ok) this.clearError();
     } catch (e) {
-      this.reportException(e, 'reconnect');
+      this.reportException(e, 'reconnect', gen);
     } finally {
-      this.reconnecting = false;
+      if (gen === this.sessionGen) this.reconnecting = false;
     }
   }
 
   async reconnectAnalysis(): Promise<void> {
+    const gen = this.sessionGen;
     if (this.reconnectingAnalysis || !this.canReconnectAnalysis) return;
     this.reconnectingAnalysis = true;
     try {
       const res = await api.reconnectAnalysis();
-      if (this.status) {
+      if (gen !== this.sessionGen) return;
+      if (this.status && (!this.sseConnected || !this.status.analysis)) {
         this.status = { ...this.status, analysis: res.analysis };
       }
       if (res.ok) this.clearError();
     } catch (e) {
-      this.reportException(e, 'reconnect_analysis');
+      this.reportException(e, 'reconnect_analysis', gen);
     } finally {
-      this.reconnectingAnalysis = false;
+      if (gen === this.sessionGen) this.reconnectingAnalysis = false;
     }
   }
 
   async refreshArtifacts(): Promise<void> {
+    const gen = this.sessionGen;
     if (this.artifactsInFlight) {
       this.artifactsDirty = true;
       return this.artifactsInFlight;
     }
     const run = async () => {
+      let conflictRetried = false;
       do {
         this.artifactsDirty = false;
         try {
-          this.artifacts = await api.getArtifacts();
-        } catch {
-          // ignore transient error
+          const artifacts = await api.getArtifacts();
+          if (gen !== this.sessionGen) return;
+          this.artifacts = artifacts;
+          this.artifactsError = null;
+          conflictRetried = false;
+        } catch (err) {
+          if (gen !== this.sessionGen || this.handleUnauthorized(err, gen)) return;
+          if (httpStatus(err) === 409 && !conflictRetried) {
+            conflictRetried = true;
+            this.artifactsDirty = true;
+          } else {
+            this.artifactsError = errorMessage(err);
+          }
         }
       } while (this.artifactsDirty);
     };
     this.artifactsInFlight = run().finally(() => {
-      this.artifactsInFlight = null;
+      if (gen === this.sessionGen) this.artifactsInFlight = null;
     });
     return this.artifactsInFlight;
   }
 
-  async refreshAudit(): Promise<void> {
-    if (this.auditInFlight) return this.auditInFlight;
+  browseAudit(phase: string, q: string, offset?: number): void {
+    const current = this.auditQuery;
+    const sameFilter = phase === current.phase && q === current.q;
+    if (sameFilter && (offset === undefined || offset === current.offset)) {
+      this.refreshVisibleAudit();
+      return;
+    }
+    this.auditQuery = { offset: sameFilter ? offset ?? 0 : 0, phase, q };
+    this.refreshVisibleAudit();
+  }
+
+  private shouldRefreshAudit(): boolean {
+    return this.auditPending === 'force' ||
+      (this.auditPending === 'visible' && this.activeTab === 'audit' && !this.auditHistoryCurrent);
+  }
+
+  async refreshAudit(request: 'visible' | 'force' = 'force'): Promise<void> {
+    const gen = this.sessionGen;
+    if (this.auditInFlight) {
+      if (this.auditPending !== 'force') this.auditPending = request;
+      return this.auditInFlight;
+    }
     this.auditLoading = true;
     this.auditError = null;
     const run = async () => {
       do {
-        this.auditDirty = false;
+        this.auditPending = 'none';
         const epoch = this.auditSummary?.epoch ?? null;
+        const query = this.auditQuery;
         try {
-          const snap = await api.getAudit();
-          const { transactions, outstanding_markers, ledger_path, total_records, ...summary } = snap;
+          const snap = await api.getAudit(query.offset, query.phase, query.q);
+          if (gen !== this.sessionGen) return;
+          if (query !== this.auditQuery) continue;
+          const {
+            transactions, outstanding_markers, ledger_path, total_records, offset, limit, total_matched, ...summary
+          } = snap;
           if (this.acceptAuditSummary(summary, epoch)) {
+            query.offset = snap.offset;
+            this.loadedAuditQuery = query;
             this.audit = snap;
             this.auditError = null;
           }
         } catch (error) {
-          if ((this.auditSummary?.epoch ?? null) === epoch) {
-            this.auditError = error instanceof Error ? error.message : String(error);
+          if (gen !== this.sessionGen || this.handleUnauthorized(error, gen)) return;
+          if (query === this.auditQuery && (this.auditSummary?.epoch ?? null) === epoch) {
+            this.auditError = errorMessage(error);
           }
         }
-      } while (this.auditDirty && this.activeTab === 'audit' && !this.auditHistoryCurrent);
+      } while (this.shouldRefreshAudit());
     };
     this.auditInFlight = run().finally(() => {
+      if (gen !== this.sessionGen) return;
       this.auditInFlight = null;
       this.auditLoading = false;
     });
@@ -569,6 +738,7 @@ class BenchStore {
     toolName: string,
     args: Record<string, unknown>,
   ): Promise<ToolCallResponse<T>> {
+    const gen = this.sessionGen;
     if (this.spectatorLocked) {
       const message = 'Spectator Lock is active — unlock it to run tools from the web UI.';
       this.reportError('spectator_locked', message, toolName);
@@ -576,34 +746,36 @@ class BenchStore {
     }
     try {
       const res = await api.callTool<T>(toolName, args);
-      if (!res.ok) {
-        this.reportError(
-          res.error_code || 'bench_error',
-          res.message || 'Tool execution failed',
-          toolName,
-          res.audit_id,
-        );
-      } else {
-        this.clearError();
+      if (gen === this.sessionGen) {
+        if (!res.ok) {
+          this.reportError(
+            res.error_code || 'bench_error',
+            res.message || 'Tool execution failed',
+            toolName,
+            res.audit_id,
+          );
+        } else {
+          this.clearError();
+        }
+        return res;
       }
-      return res;
     } catch (e) {
-      this.reportException(e, toolName);
-      return {
-        ok: false,
-        error_code: 'http_error',
-        message: e instanceof Error ? e.message : String(e),
-      };
+      this.reportException(e, toolName, gen);
+      if (gen === this.sessionGen) {
+        return { ok: false, error_code: 'http_error', message: errorMessage(e) };
+      }
     }
+    return { ok: false, error_code: 'session_changed', message: 'Session changed before the tool response arrived.' };
   }
 
   reportError(error_code: string, message: string, tool?: string, audit_id?: string | null): void {
-    this.bannerError = { error_code, message, tool, audit_id, ts: Date.now() };
+    this.bannerError = { error_code, message, tool, audit_id };
   }
 
-  reportException(err: unknown, tool?: string): void {
-    const e = err as Error & { error_code?: string };
-    this.reportError(e.error_code || 'http_error', e.message || String(err), tool, null);
+  reportException(err: unknown, tool?: string, expectedSessionGen?: number): void {
+    if (this.handleUnauthorized(err, expectedSessionGen)) return;
+    if (expectedSessionGen !== undefined && expectedSessionGen !== this.sessionGen) return;
+    this.reportError(errorCode(err, 'http_error'), errorMessage(err), tool, null);
   }
 
   clearError(): void {
@@ -614,7 +786,21 @@ class BenchStore {
     const ws = this.status?.workspace_dir || '';
     const rel = ws ? toWorkspaceRelative(pathOrAbs, ws) : pathOrAbs;
     this.selectedHexFile = rel;
+    this.hexOpenSeq++;
     this.activeTab = 'artifacts';
+  }
+
+  openBinaryDiff(pathA: string, pathB: string, padByte: number | null = null): void {
+    const ws = this.status?.workspace_dir || '';
+    const relA = ws ? toWorkspaceRelative(pathA, ws) : pathA;
+    const relB = ws ? toWorkspaceRelative(pathB, ws) : pathB;
+    this.pendingBinaryDiff = { pathA: relA, pathB: relB, padByte };
+    this.activeTab = 'artifacts';
+  }
+
+  openCanForDevice(alias: string): void {
+    this.preferredCanAlias = alias;
+    this.activeTab = 'can';
   }
 
   openCanLog(pathOrAbs: string): void {
@@ -634,7 +820,6 @@ class BenchStore {
   jumpToAudit(auditId: string | null | undefined): void {
     this.highlightAuditId = auditId || null;
     this.activeTab = 'audit';
-    if (!this.auditHistoryCurrent) void this.refreshAudit();
   }
 
   jumpToLiveOp(opId?: string | null): void {
@@ -652,7 +837,6 @@ class BenchStore {
 
   selectLiveOp(opId: string): void {
     this.selectedLiveOpId = opId;
-    this.highlightOpId = opId;
     this.followLive = false;
   }
 

@@ -9,7 +9,8 @@ import os
 import re
 import sys
 import time
-from collections.abc import Iterator
+from collections import deque
+from collections.abc import Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,9 +43,12 @@ from ..models import (
 )
 from ..safety import (
     MAX_CAPTURE_SECONDS,
+    PinnedArtifact,
     artifact_tag,
-    open_new_workspace_file,
     open_workspace_input,
+    pin_private_directory,
+    publish_artifact_files,
+    publish_workspace_file,
     require_bounded_seconds,
 )
 from ..settings import Settings
@@ -68,6 +72,7 @@ MAX_SEND_FRAMES = 16
 MIN_INTER_FRAME_GAP_MS = 1
 MAX_INTER_FRAME_GAP_MS = 1000
 MAX_DBC_BYTES = 1024 * 1024
+_MAX_SAFE_JSON_INTEGER = (1 << 53) - 1
 MAX_UDS_PAYLOAD_BYTES = 4095
 MIN_UDS_TIMEOUT_SECONDS = 0.1
 MAX_UDS_TIMEOUT_SECONDS = 10.0
@@ -282,7 +287,7 @@ def load_dbc(workspace: Path, dbc_path: str | Path) -> database.Database:
     return dbc
 
 
-def _decode_with_dbc(dbc: database.Database | None, frame: CanFrame) -> dict | None:
+def _decode_with_dbc(dbc: database.Database | None, frame: CanFrame) -> dict[str, int | float | str | None] | None:
     if dbc is None or frame.rtr:
         return None
     try:
@@ -293,24 +298,17 @@ def _decode_with_dbc(dbc: database.Database | None, frame: CanFrame) -> dict | N
     if message.is_fd or len(frame.data) != message.length:
         return None
     try:
-        decoded = message.decode(frame.data, decode_choices=False)
+        decoded = cast("dict[str, int | float | str | None]", message.decode_simple(frame.data, decode_choices=False))
     except (database.DecodeError, OverflowError, ValueError):
         # Scaling or converting a multiplex selector can fail on numeric input.
         return None
-    return {key: _jsonable(value) for key, value in decoded.items()}
-
-
-def _jsonable(value: object) -> object:
-    if isinstance(value, (bytes, bytearray)):
-        return bytes(value).hex()
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, int):
-        # Compare without coercion so retained integers keep their exact value.
-        return value if -sys.float_info.max <= value <= sys.float_info.max else None
-    if isinstance(value, str) or value is None:
-        return value
-    return str(value)
+    # Normalize the new decode in place before any JSON consumer can round it.
+    for key, value in decoded.items():
+        if type(value) is int and not -_MAX_SAFE_JSON_INTEGER <= value <= _MAX_SAFE_JSON_INTEGER:
+            decoded[key] = str(value) if -sys.float_info.max <= value <= sys.float_info.max else None
+        elif type(value) is float and not math.isfinite(value):
+            decoded[key] = None
+    return decoded
 
 
 def capture(
@@ -333,7 +331,7 @@ def capture(
     command = build_config(bitrate=bitrate, frame_mode=frame_mode, mode=mode)
     parser = _parser(frame_mode)
     ser = open_port(endpoint, host_baudrate)
-    batches: list[tuple[float, list[CanFrame]]] = []
+    batches: deque[tuple[float, list[CanFrame]]] = deque()
     total_frames = 0
     capture_truncated = False
     try:
@@ -343,14 +341,18 @@ def capture(
                     "silent-mode configuration did not drain; refusing to capture because "
                     "the adapter may still be in normal mode"
                 )
-            deadline = time.monotonic() + duration_sec
+            started_at = time.monotonic()
+            epoch_at_start = time.time()
+            deadline = started_at + duration_sec
             while (time_left := deadline - time.monotonic()) > 0:
                 data = _read_within(ser, 4096, time_left)
                 if not data:
                     if (time_left := deadline - time.monotonic()) > 0:
                         time.sleep(min(0.002, time_left))
                     continue
-                now = time.time()
+                # Keep Unix timestamps without importing wall-clock steps into
+                # elapsed times. A read supplies one timestamp for its batch.
+                now = epoch_at_start + (time.monotonic() - started_at)
                 batch = parser.feed(data)
                 if not batch:
                     continue
@@ -375,52 +377,55 @@ def capture(
     ids_truncated = False
     preview_entries: list[tuple[float, CanFrame, str]] = []
     try:
-        with open_new_workspace_file(workspace, name, binary=True) as handle:
-            for ts, batch in batches:
-                timestamp = json.dumps(ts, allow_nan=False)
-                prefix = f'{{"ts": {timestamp}, "id": "'
-                lines: list[str] = []
-                append = lines.append
-                # Write JSON directly; the string fields are ASCII hex.
-                for frame in batch:
-                    # Arbitration IDs use at most 29 bits; tag extended IDs above them.
-                    key = frame.arbitration_id | 0x20000000 if frame.extended else frame.arbitration_id
-                    frame_id = id_cache.get(key)
-                    if frame_id is None:
-                        frame_id = frame.id_hex
-                        if not ids_truncated:
-                            if len(id_cache) < MAX_UNIQUE_IDS:
-                                id_cache[key] = frame_id
-                                has_data = not frame.rtr
-                                id_stats[key] = _IdStats(
-                                    arbitration_id=frame_id,
-                                    extended=frame.extended,
-                                    count=1,
-                                    first_ts=ts,
-                                    last_ts=ts,
-                                    dlc_mask=1 << frame.dlc,
-                                    sample_data=frame.data if has_data else b"",
-                                    has_data_baseline=has_data,
-                                    baseline_data=frame.data if has_data else b"",
-                                )
-                            else:
-                                ids_truncated = True
-                    else:
-                        id_stats[key].update(ts, frame)
-                    append(
-                        f'{prefix}{frame_id}", '
-                        f'"extended": {"true" if frame.extended else "false"}, '
-                        f'"rtr": {"true" if frame.rtr else "false"}, '
-                        f'"dlc": {frame.dlc}, "data": "{frame.data.hex()}"}}\n'
-                    )
-                    if len(preview_entries) < max_preview_frames:
-                        preview_entries.append((ts, frame, frame_id))
-                block = "".join(lines).encode("ascii")
-                handle.write(block)
-                digest.update(block)
-            # Finish the raw log before decoding, but verify its identity at
-            # context exit after all preview work.
-            handle.flush()
+        with (
+            pin_private_directory(workspace) as directory,
+            PinnedArtifact(directory, "can_capture", publishable=True) as staged,
+        ):
+            with os.fdopen(staged.fd, "wb", closefd=False) as handle:
+                while batches:
+                    ts, batch = batches.popleft()
+                    timestamp = json.dumps(ts, allow_nan=False)
+                    prefix = f'{{"ts": {timestamp}, "id": "'
+                    lines: list[str] = []
+                    append = lines.append
+                    # Write JSON directly; the string fields are ASCII hex.
+                    for frame in batch:
+                        # Arbitration IDs use at most 29 bits; tag extended IDs above them.
+                        key = frame.arbitration_id | 0x20000000 if frame.extended else frame.arbitration_id
+                        frame_id = id_cache.get(key)
+                        if frame_id is None:
+                            frame_id = frame.id_hex
+                            if not ids_truncated:
+                                if len(id_cache) < MAX_UNIQUE_IDS:
+                                    id_cache[key] = frame_id
+                                    has_data = not frame.rtr
+                                    id_stats[key] = _IdStats(
+                                        arbitration_id=frame_id,
+                                        extended=frame.extended,
+                                        count=1,
+                                        first_ts=ts,
+                                        last_ts=ts,
+                                        dlc_mask=1 << frame.dlc,
+                                        sample_data=frame.data if has_data else b"",
+                                        has_data_baseline=has_data,
+                                        baseline_data=frame.data if has_data else b"",
+                                    )
+                                else:
+                                    ids_truncated = True
+                        else:
+                            id_stats[key].update(ts, frame)
+                        append(
+                            f'{prefix}{frame_id}", '
+                            f'"extended": {"true" if frame.extended else "false"}, '
+                            f'"rtr": {"true" if frame.rtr else "false"}, '
+                            f'"dlc": {frame.dlc}, "data": "{frame.data.hex()}"}}\n'
+                        )
+                        if len(preview_entries) < max_preview_frames:
+                            preview_entries.append((ts, frame, frame_id))
+                    block = "".join(lines).encode("ascii")
+                    handle.write(block)
+                    digest.update(block)
+                log_size = handle.tell()
             # At most one cache entry per bounded preview frame, including failed decodes.
             decode_cache: dict[CanFrame, dict | None] | None = {} if dbc is not None else None
             preview = []
@@ -443,6 +448,10 @@ def capture(
                         decoded=decoded.copy() if decoded is not None else None,
                     )
                 )
+            log_sha256, verified = staged.sha256(log_size)
+            if log_sha256 != digest.hexdigest():
+                raise WorkspaceViolation("staged CAN log does not match the captured bytes")
+            publish_artifact_files(directory, (name, staged, verified))
     except (OSError, WorkspaceViolation) as exc:
         raise WorkspaceViolation(f"cannot save CAN capture {log_path}: {exc}") from exc
 
@@ -455,7 +464,7 @@ def capture(
         ids_truncated=ids_truncated,
         id_summaries=[stats.to_summary() for stats in id_stats.values()],
         log_path=str(log_path),
-        log_sha256=digest.hexdigest(),
+        log_sha256=log_sha256,
         decoded_preview=preview,
         capture_truncated=capture_truncated,
         trailing_candidate_bytes=parser.pending_bytes,
@@ -476,6 +485,18 @@ def require_tx_permission(settings: Settings) -> None:
             "must start the server with HWBENCH_ALLOW_UNCONFIRMED_CAN_TX=1 "
             "to permit transmit; the tool cannot set this itself."
         )
+
+
+def _publish_can_jsonl(workspace: Path, name: str, records: Iterable[dict[str, object]]) -> None:
+    publish_workspace_file(workspace, name, ((json.dumps(record) + "\n").encode("ascii") for record in records))
+
+
+def _uds_records(transcript: Iterable[tuple[float, str, CanFrame]]) -> Iterator[dict[str, object]]:
+    for ts, direction, frame in transcript:
+        yield {
+            "ts": ts, "dir": direction, "id": frame.id_hex,
+            "extended": frame.extended, "dlc": frame.dlc, "data": frame.data.hex(),
+        }
 
 
 def send(
@@ -557,21 +578,17 @@ def send(
 
     log_error: OSError | WorkspaceViolation | None = None
     try:
-        with open_new_workspace_file(settings.workspace, name) as handle:
-            for index, frame in enumerate(frames):
-                handle.write(
-                    json.dumps(
-                        {
-                            "id": frame.id_hex,
-                            "extended": frame.extended,
-                            "rtr": frame.rtr,
-                            "data": frame.data.hex(),
-                            "submitted": index < submitted,
-                            "submission_indeterminate": submitted <= index < attempted,
-                        }
-                    )
-                    + "\n"
-                )
+        _publish_can_jsonl(settings.workspace, name, (
+            {
+                "id": frame.id_hex,
+                "extended": frame.extended,
+                "rtr": frame.rtr,
+                "data": frame.data.hex(),
+                "submitted": index < submitted,
+                "submission_indeterminate": submitted <= index < attempted,
+            }
+            for index, frame in enumerate(frames)
+        ))
     except (OSError, WorkspaceViolation) as exc:
         log_error = exc
 
@@ -593,12 +610,14 @@ def send(
 
     submission = f"{submitted}/{len(frames)} CAN frame(s) accepted in full by the host serial link"
 
-    outcome = {
+    outcome: dict[str, object] = {
         "frames_submitted": submitted,
         "host_submission_complete": failure is None,
         "remote_delivery_confirmed": False,
         "adapter_restored_silent": restore_needed and restore_error is None,
     }
+    if log_error is None:
+        outcome["log_path"] = str(log_path)
     if restore_error is not None:
         message = (
             f"CAN transmit failed ({failure}) and silent-mode restore also failed ({restore_error})"
@@ -617,12 +636,14 @@ def send(
                 f"reached the bus{followup}. Do not retry until investigated.",
                 outcome=outcome,
             ) from failure
+        if isinstance(failure, BenchError):
+            failure.outcome = outcome
         if followup:
             if not restore_needed and isinstance(failure, AdapterIdentityError):
                 failure.message += followup
                 raise failure
             raise CanProtocolError(
-                f"CAN transmit failed before submitting any frame ({failure}){followup}"
+                f"CAN transmit failed before submitting any frame ({failure}){followup}", outcome=outcome
             ) from failure
         raise failure
     raise PostTransmitError(
@@ -819,7 +840,7 @@ def uds_exchange(
             raise CanProtocolError("UDS exchange deadline elapsed before CAN frame transmission")
         tx_indeterminate = True
         try:
-            written = record_serial_write(ser, encoded, operation=operation)
+            written = record_serial_write(ser, encoded, operation=operation, deadline=overall_deadline)
         except AdapterIdentityError:
             # The bound serial write only raises this type before accepting bytes.
             tx_indeterminate = False
@@ -1090,12 +1111,7 @@ def uds_exchange(
 
     log_error: OSError | WorkspaceViolation | None = None
     try:
-        with open_new_workspace_file(settings.workspace, name) as handle:
-            for ts, direction, frame in transcript:
-                handle.write(json.dumps({
-                    "ts": ts, "dir": direction, "id": frame.id_hex,
-                    "extended": frame.extended, "dlc": frame.dlc, "data": frame.data.hex(),
-                }) + "\n")
+        _publish_can_jsonl(settings.workspace, name, _uds_records(transcript))
     except (OSError, WorkspaceViolation) as exc:
         log_error = exc
 
@@ -1299,6 +1315,7 @@ def uds_sweep_dids(
     log_path = settings.workspace.absolute() / name
     transcript: list[tuple[float, str, CanFrame]] = []
     entries: list[UdsDidSweepEntry] = []
+    dids_attempted = 0
     frames_tx = 0
     frames_rx = 0
     ignored_rx = 0
@@ -1319,15 +1336,20 @@ def uds_sweep_dids(
             transcript.append((time.time() if ts is None else ts, direction, frame))
 
     def _send_can_frame(arb_id: int, data: bytes, *, operation: str, overall_deadline: float) -> None:
-        nonlocal frames_tx, tx_indeterminate
+        nonlocal dids_attempted, frames_tx, tx_indeterminate
         frame = CanFrame(arbitration_id=arb_id, extended=extended, rtr=False, data=data)
         encoded = encode_frame(frame, frame_mode)
         if time.monotonic() >= overall_deadline:
             raise CanProtocolError("UDS sweep wall-clock budget elapsed before CAN frame transmission")
+        # Count requests that may have reached the adapter, even without a
+        # response or a drain receipt. Flow-control frames aren't DID requests.
+        is_did_request = operation == "uds_sweep_tx"
+        dids_attempted += is_did_request
         tx_indeterminate = True
         try:
-            written = record_serial_write(ser, encoded, operation=operation)
+            written = record_serial_write(ser, encoded, operation=operation, deadline=overall_deadline)
         except AdapterIdentityError:
+            dids_attempted -= is_did_request
             tx_indeterminate = False
             raise
         except Exception as exc:
@@ -1448,7 +1470,8 @@ def uds_sweep_dids(
                     abort_reason = f"Reached {MAX_CAPTURE_SECONDS:g}s wall-clock sweep budget"
                     break
                 time.sleep(gap)
-                # Flush late frames (e.g. DID-less 0x7F NRCs) from a previous DID before transmitting the next.
+                # Discard queued frames and partial candidates along with the serial RX buffer.
+                parser = _parser(frame_mode)
                 pending_frames = iter(())
                 if callable(reset_in):
                     reset_in()
@@ -1459,7 +1482,6 @@ def uds_sweep_dids(
 
             pending_count = 0
             step_deadline = min(time.monotonic() + timeout_sec, overall_deadline)
-            entry: UdsDidSweepEntry | None = None
             lockout_nrc: int | None = None
             while True:
                 rx = _receive_did_pdu(step_deadline, overall_deadline, did_bytes)
@@ -1496,7 +1518,6 @@ def uds_sweep_dids(
                     )
                     break
 
-            assert entry is not None
             entries.append(entry)
             if lockout_nrc is not None:
                 aborted_early = True
@@ -1507,6 +1528,8 @@ def uds_sweep_dids(
                 break
     except Exception as exc:
         failure = exc
+        aborted_early = True
+        abort_reason = "DID sweep interrupted before all requests had a result"
     finally:
         try:
             if restore_needed and not _configure(ser, silent_command, operation="can_restore"):
@@ -1521,21 +1544,7 @@ def uds_sweep_dids(
 
     log_error: OSError | WorkspaceViolation | None = None
     try:
-        with open_new_workspace_file(settings.workspace, name) as handle:
-            for ts, direction, frame in transcript:
-                handle.write(
-                    json.dumps(
-                        {
-                            "ts": ts,
-                            "dir": direction,
-                            "id": frame.id_hex,
-                            "extended": frame.extended,
-                            "dlc": frame.dlc,
-                            "data": frame.data.hex(),
-                        }
-                    )
-                    + "\n"
-                )
+        _publish_can_jsonl(settings.workspace, name, _uds_records(transcript))
     except (OSError, WorkspaceViolation) as exc:
         log_error = exc
 
@@ -1546,15 +1555,18 @@ def uds_sweep_dids(
         followup += f"; writing UDS sweep log {log_path} failed: {log_error}"
 
     transcript_truncated = len(transcript) < frames_tx + frames_rx
+    positive_count = sum(e.status == "positive" for e in entries)
+    nrc_count = sum(e.status == "nrc" for e in entries)
+    timeout_count = sum(e.status == "timeout" for e in entries)
     if failure is None and restore_error is None and not followup:
         return UdsDidSweepResult(
             tx_id=_format_can_id(tx_id, extended),
             rx_ids=[_format_can_id(i, extended) for i in rx_ids],
             dids_requested=len(dids),
-            dids_attempted=len(entries),
-            positive_count=sum(1 for e in entries if e.status == "positive"),
-            nrc_count=sum(1 for e in entries if e.status == "nrc"),
-            timeout_count=sum(1 for e in entries if e.status == "timeout"),
+            dids_attempted=dids_attempted,
+            positive_count=positive_count,
+            nrc_count=nrc_count,
+            timeout_count=timeout_count,
             aborted_early=aborted_early,
             abort_reason=abort_reason,
             entries=entries,
@@ -1567,7 +1579,12 @@ def uds_sweep_dids(
         )
 
     outcome: dict[str, object] = {
-        "dids_attempted": len(entries),
+        "dids_attempted": dids_attempted,
+        "positive_count": positive_count,
+        "nrc_count": nrc_count,
+        "timeout_count": timeout_count,
+        "aborted_early": aborted_early,
+        "abort_reason": abort_reason,
         "frames_tx": frames_tx,
         "frames_rx": frames_rx,
         "adapter_restored_silent": restore_needed and restore_error is None,

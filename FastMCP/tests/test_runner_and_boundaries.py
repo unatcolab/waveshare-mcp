@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import fcntl
 import os
 import signal
 import stat
@@ -79,6 +80,7 @@ def test_timeout_drains_buffered_stderr_without_waiting_for_retained_writer(
         kwargs["stderr"] = stderr_write
         child = popen(*args, **kwargs)
         child.stderr = stderr
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
         return child
 
     def read_stderr_with_error(fd, size):
@@ -101,7 +103,7 @@ def test_timeout_drains_buffered_stderr_without_waiting_for_retained_writer(
             monkeypatch.setattr(runner.subprocess, "Popen", launch)
             if fail_read:
                 monkeypatch.setattr(runner.os, "read", read_stderr_with_error)
-            argv = [sys.executable, "-c", "import time; time.sleep(30)"]
+            argv = [sys.executable, "-c", "raise SystemExit(37)"]
             with audit.capture_invocations() as trace:
                 result = runner.run(argv, timeout=0)
     finally:
@@ -119,9 +121,61 @@ def test_timeout_drains_buffered_stderr_without_waiting_for_retained_writer(
     )
     assert child is not None
     assert result.returncode == child.returncode
-    assert result.returncode in (-signal.SIGTERM, -signal.SIGKILL)
+    assert result.returncode == 37
     assert trace == [{"argv": argv, "exit_code": result.returncode, "timed_out": True}]
     assert result.duration_sec == 0.0
+
+
+@pytest.mark.parametrize(
+    ("limit", "overflow_before_term"),
+    [(128 * 1024, False), (8 * 1024, False), (8 * 1024, True)],
+    ids=["capture-all", "discard-over-limit", "overflow-before-timeout"],
+)
+def test_runner_drains_pipes_while_backend_handles_sigterm(monkeypatch, limit, overflow_before_term) -> None:
+    """Even a full pipe must not turn graceful backend cleanup into SIGKILL."""
+    popen = subprocess.Popen
+
+    def launch(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        try:
+            fcntl.fcntl(child.stderr.fileno(), fcntl.F_SETPIPE_SZ, 4096)
+            with runner.selectors.PollSelector() as selector:
+                selector.register(child.stdout, runner.selectors.EVENT_READ)
+                assert selector.select(3)
+            assert os.read(child.stdout.fileno(), 1) == b"!"
+        except BaseException:
+            child.kill()
+            child.wait(timeout=3)
+            raise
+        return child
+
+    monkeypatch.setattr(runner.subprocess, "Popen", launch)
+    monkeypatch.setattr(runner, "_MAX_OUTPUT_BYTES", limit)
+    backend = """
+import os, signal, sys
+def cleanup(signum, frame):
+    sys.stderr.buffer.write(b'e' * (64 * 1024))
+    sys.stderr.buffer.flush()
+    os._exit(37)
+signal.signal(signal.SIGTERM, cleanup)
+os.write(1, b'!')
+if sys.argv[1] == '1':
+    os.write(1, b'o' * (64 * 1024))
+signal.pause()
+"""
+    argv = [sys.executable, "-c", backend, str(int(overflow_before_term))]
+    with audit.capture_invocations() as trace:
+        if overflow_before_term:
+            with pytest.raises(runner.BackendSupervisionError, match="combined stdout/stderr exceeded"):
+                runner.run(argv, timeout=3)
+        else:
+            result = runner.run(argv, timeout=0)
+            diagnostics, _, notice = result.stderr.partition("\n[runner]")
+            assert diagnostics == "e" * min(limit, 64 * 1024)
+            assert ("diagnostics truncated" in notice) is (limit < 64 * 1024)
+            assert "timed out after 0s" in notice
+            assert result.timed_out and not result.ok and result.returncode == 37
+    assert trace == [{"argv": argv, "exit_code": 37, "timed_out": not overflow_before_term}]
 
 
 @pytest.mark.parametrize("elapsed", [0.019, 0.02, 0.021], ids=["on-time", "at-deadline", "late"])
@@ -709,7 +763,7 @@ def test_interrupted_timeout_escalates_only_for_the_original_waitable_child(
             os.waitpid(proc.pid, 0)
         raise interrupted
 
-    def wait_for_leader(pidfd):
+    def wait_for_leader(child, pidfd, output):
         if boundary == "grace":
             interrupt_child()
 

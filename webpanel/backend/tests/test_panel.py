@@ -8,10 +8,11 @@ import hashlib
 import json
 import os
 import shlex
+import socket
 import subprocess
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from io import BytesIO
@@ -20,15 +21,37 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import McpError
-from mcp.types import CONNECTION_CLOSED, CallToolResult, ErrorData, ImageContent, PaginatedRequestParams, TextContent
-from starlette.responses import StreamingResponse
+from mcp.types import (
+    CONNECTION_CLOSED,
+    Annotations,
+    BlobResourceContents,
+    CallToolResult,
+    EmbeddedResource,
+    ErrorData,
+    Icon,
+    ImageContent,
+    ListToolsResult,
+    PaginatedRequestParams,
+    ReadResourceResult,
+    ResourceLink,
+    TextContent,
+    TextResourceContents,
+    Tool,
+    ToolAnnotations,
+    ToolExecution,
+)
+from pydantic import AnyUrl
+from starlette.requests import Request
 from starlette.types import Message, Receive, Scope, Send
+from uvicorn import Config
 
 from bench_panel import audit_tail, events, mcp_proxy, upstream, workspace
+from bench_panel.__main__ import _PanelServer
 from bench_panel.analysis_bridge import AnalysisBridge
 from bench_panel.app import create_app
 from bench_panel.audit_tail import ReadOnlyAuditTailer
@@ -37,6 +60,7 @@ from bench_panel.config import PanelConfig, parse_config
 from bench_panel.events import EventHub, bound_payload, extract_artifact_paths, safe_json_dumps
 from bench_panel.wire_json import decode_wire_json
 from bench_panel.workspace import (
+    FileReadCancelled,
     WorkspaceAccessError,
     extract_strings,
     list_artifacts,
@@ -67,20 +91,6 @@ BO_ 291 EngineData: 4 ECU
 
 
 @dataclass
-class _FakeTool:
-    name: str
-    description: str
-    inputSchema: dict[str, Any]
-    outputSchema: dict[str, Any] | None = None
-
-
-@dataclass
-class _FakeToolsResp:
-    tools: list[_FakeTool]
-    nextCursor: str | None = None
-
-
-@dataclass
 class _FakeResource:
     uri: str
     name: str
@@ -94,18 +104,6 @@ class _FakeResourcesResp:
     nextCursor: str | None = None
 
 
-@dataclass
-class _FakeResourceContent:
-    uri: str
-    text: str
-    mimeType: str | None = "application/json"
-
-
-@dataclass
-class _FakeReadResourceResp:
-    contents: list[_FakeResourceContent]
-
-
 class FakeMcpSession:
     """In-process fake MCP ClientSession for fast deterministic API & proxy testing."""
 
@@ -113,26 +111,34 @@ class FakeMcpSession:
         self.workspace = workspace
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.tools = [
-            _FakeTool("list_hardware", "List bench hardware", {"type": "object", "properties": {}}),
-            _FakeTool("capture_serial", "Capture UART", {"type": "object", "properties": {}}),
-            _FakeTool("probe_spi_flash", "Probe SPI", {"type": "object", "properties": {}}),
-            _FakeTool("write_serial", "Write UART", {"type": "object", "properties": {}}),
+            Tool(
+                name="list_hardware", description="List bench hardware",
+                inputSchema={"type": "object", "properties": {}},
+            ),
+            Tool(name="capture_serial", description="Capture UART", inputSchema={"type": "object", "properties": {}}),
+            Tool(name="probe_spi_flash", description="Probe SPI", inputSchema={"type": "object", "properties": {}}),
+            Tool(name="write_serial", description="Write UART", inputSchema={"type": "object", "properties": {}}),
         ]
         self.resources = [
             _FakeResource("bench://config", "bench_config", "Live bench configuration", "application/json"),
         ]
 
-    async def list_tools(self) -> _FakeToolsResp:
-        return _FakeToolsResp(self.tools)
+    async def initialize(self) -> None:
+        pass
+
+    async def list_tools(self) -> ListToolsResult:
+        return ListToolsResult(tools=self.tools)
 
     async def list_resources(self) -> _FakeResourcesResp:
         return _FakeResourcesResp(self.resources)
 
-    async def read_resource(self, uri: str) -> _FakeReadResourceResp:
+    async def read_resource(self, uri: AnyUrl) -> ReadResourceResult:
         if str(uri) != "bench://config":
             raise RuntimeError(f"Unknown resource: {uri}")
         payload = {"workspace_dir": str(self.workspace), "write_policy": {"writes_enabled": True}}
-        return _FakeReadResourceResp([_FakeResourceContent("bench://config", json.dumps(payload))])
+        return ReadResourceResult(contents=[
+            TextResourceContents(uri=uri, text=json.dumps(payload), mimeType="application/json"),
+        ])
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
         self.calls.append((name, arguments))
@@ -229,6 +235,16 @@ def test_parse_config_port_bounds_and_token_strip(tmp_path: Path) -> None:
         parse_config(["--port", "0"])
     with pytest.raises(SystemExit):
         parse_config(["--port", "70000"])
+
+
+def test_config_auth_token_length_limit_counts_characters(tmp_path: Path) -> None:
+    token = "✓" * 512
+    args = ["--workspace", str(tmp_path), "--auth-token"]
+    assert parse_config([*args, token]).auth_token == token
+    with pytest.raises(ValueError, match="auth_token must be at most 512 characters"):
+        parse_config([*args, token + "x"])
+    with pytest.raises(ValueError, match="auth_token must be at most 512 characters"):
+        PanelConfig(workspace=tmp_path, auth_token=token + "x")
 
 
 def test_event_payload_bounding_and_artifact_extraction() -> None:
@@ -339,22 +355,28 @@ async def test_event_preview_bounds_visible_argument_summary_and_error() -> None
     hub = EventHub()
     request = {"query": "x" * 1_000_000, "path": "firmware.bin"}
     op = hub.start_op("extract_binary_strings", source="mcp-client", arguments=request)
-    entry = hub.finish_op(op, ok=False, error_message="\x00" * 1_000_000)
+    entry = await hub.finish_op(op, ok=False, error_message="\x00" * 1_000_000)
     assert "path=firmware.bin" in op.summary and len(op.summary) <= 200
     assert len(safe_json_dumps(entry.error_message)) <= 8192
 
 
-def test_event_hub_ends_overflowed_stream_without_blocking_other_subscribers(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(events, "_MAX_SSE_PENDING_FRAMES", 2)
+@pytest.mark.parametrize("limit", ["frames", "bytes"])
+def test_event_hub_ends_overflowed_stream_without_blocking_other_subscribers(
+    monkeypatch: pytest.MonkeyPatch, limit: str,
+) -> None:
+    if limit == "frames":
+        monkeypatch.setattr(events, "_MAX_SSE_PENDING_FRAMES", 2)
+    else:
+        size = len(events.encode_sse_frame("op_finished", {"seq": 0}))
+        monkeypatch.setattr(events, "_MAX_SSE_PENDING_BYTES", 2 * size)
     hub = EventHub()
     slow = hub.subscribe()
     fast = hub.subscribe()
     for i in range(10):
         hub.publish_nowait("op_finished", {"seq": i})
-        assert f'"seq":{i}' in (fast.get_nowait() or "")
-        fast.task_done()
+        assert f'"seq":{i}'.encode() in (fast.get_nowait() or b"")
+        assert slow.closed is (i >= 2)
     assert slow.get_nowait() is None
-    slow.task_done()
     assert slow.empty()
 
 
@@ -413,6 +435,89 @@ async def test_sse_overflow_reconnect_recovers_live_audit_state(
 
 
 @pytest.mark.parametrize("asgi_spec", ["2.3", "2.4"])
+@pytest.mark.parametrize("stall", ["snapshot", "wire"])
+async def test_sse_stall_releases_subscription_for_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asgi_spec: str, stall: str
+) -> None:
+    monkeypatch.setattr(events, "_MAX_SSE_SUBSCRIBERS", 1)
+    monkeypatch.setattr(events, "_MAX_SSE_PENDING_FRAMES", 2)
+    monkeypatch.setattr("bench_panel.app._SSE_STALL_SECONDS", 0.05)
+    app = create_app(
+        PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False
+    )
+    hub = app.state.events
+    entered, released, block = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    status_snapshot = app.state.bridge.status_snapshot
+
+    async def wait_forever() -> None:
+        entered.set()
+        try:
+            await block.wait()
+        finally:
+            released.set()
+
+    async def snapshot() -> dict[str, Any]:
+        if not entered.is_set():
+            await wait_forever()
+        return await status_snapshot()
+
+    if stall == "snapshot":
+        monkeypatch.setattr(app.state.bridge, "status_snapshot", snapshot)
+
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": asgi_spec},
+        "scheme": "http",
+        "method": "GET",
+        "path": "/api/events",
+        "headers": [(b"host", b"localhost")],
+        "query_string": b"",
+    }
+
+    async def receive() -> Message:
+        await block.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        if stall == "wire" and message["type"] == "http.response.body" and message.get("more_body", False):
+            await wait_forever()
+
+    async def stalled_request() -> None:
+        if stall == "wire":
+            # A timed-out network write cannot safely finish the response on the same connection.
+            with pytest.raises(TimeoutError):
+                await app(scope, receive, send)
+        else:
+            await app(scope, receive, send)
+
+    async def end_recovered_stream(scope: Scope, receive: Receive, send: Send) -> None:
+        async def forward(message: Message) -> None:
+            await send(message)
+            if message["type"] == "http.response.body" and message.get("body", b"").startswith(b"event: status\n"):
+                for seq in range(3):
+                    hub.publish_nowait("artifact_changed", {"seq": seq})
+
+        await app(scope, receive, forward)
+
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        first = group.create_task(stalled_request())
+        await entered.wait()
+        op = hub.start_op("capture_serial", source="mcp-client")
+        for seq in range(3):
+            hub.publish_nowait("artifact_changed", {"seq": seq})
+        await first
+        await released.wait()
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=end_recovered_stream), base_url="http://localhost"
+        ) as client:
+            response = (await client.get("/api/events")).raise_for_status()
+        event, data = response.content.strip().splitlines()
+        assert event == b"event: status"
+        assert [row["op_id"] for row in json.loads(data.removeprefix(b"data: "))["active_operations"]] == [op.op_id]
+
+
+@pytest.mark.parametrize("asgi_spec", ["2.3", "2.4"])
 async def test_sse_concurrent_admission_and_disconnect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asgi_spec: str
 ) -> None:
@@ -422,24 +527,16 @@ async def test_sse_concurrent_admission_and_disconnect(
         PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False
     )
 
+    stream_entered, allow_stream = asyncio.Event(), asyncio.Event()
+
     async def status_snapshot() -> dict[str, Any]:
+        if not stream_entered.is_set():
+            stream_entered.set()
+            await allow_stream.wait()
         app.state.events.publish_nowait("artifact_changed", {"path": "new.bin"})
         return {"connected": False}
 
     monkeypatch.setattr(app.state.bridge, "status_snapshot", status_snapshot)
-    stream_entered, allow_stream = asyncio.Event(), asyncio.Event()
-    stream_call = StreamingResponse.__call__
-
-    async def pause_first_stream(response: StreamingResponse, scope: Scope, receive: Receive, send: Send) -> None:
-        if not stream_entered.is_set():
-            stream_entered.set()
-            await allow_stream.wait()
-        await stream_call(response, scope, receive, send)
-
-    monkeypatch.setattr(StreamingResponse, "__call__", pause_first_stream)
-
-    class PeerClosed(OSError):
-        pass
 
     async def request(out: asyncio.Queue[Message], disconnect: asyncio.Event) -> None:
         scope: Scope = {
@@ -462,14 +559,12 @@ async def test_sse_concurrent_admission_and_disconnect(
             return {"type": "http.disconnect"}
 
         async def send(message: Message) -> None:
-            if asgi_spec == "2.4" and disconnect.is_set():
-                raise PeerClosed
+            if message.get("body") == b": keepalive\n\n":
+                # A disconnected idle stream must not wait on the next wire write.
+                monkeypatch.setattr("bench_panel.app._SSE_KEEPALIVE_SECONDS", 15)
             out.put_nowait(message)
 
-        try:
-            await app(scope, receive, send)
-        except PeerClosed:
-            pass
+        await app(scope, receive, send)
 
     async with asyncio.timeout(2), asyncio.TaskGroup() as group:
         admitted: asyncio.Queue[Message] = asyncio.Queue()
@@ -495,6 +590,170 @@ async def test_sse_concurrent_admission_and_disconnect(
         group.create_task(request(next_output, next_disconnect))
         assert (await next_output.get())["status"] == 200
         next_disconnect.set()
+
+
+async def test_sse_initial_read_is_owned_across_disconnect_and_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(events, "_MAX_SSE_SUBSCRIBERS", 1)
+    entered, lifespan_ready, shutdown = (asyncio.Event() for _ in range(3))
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    app = create_app(
+        PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False,
+    )
+    tailer = app.state.audit_tailer
+    read_summary = tailer.summary
+    reads = []
+
+    def paused_summary():
+        reads.append(1)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(3)
+        return read_summary()
+
+    monkeypatch.setattr(tailer, "summary", paused_summary)
+    scope: Scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "method": "GET", "scheme": "http", "path": "/api/events",
+        "headers": [(b"host", b"localhost")], "query_string": b"",
+    }
+
+    async def run_lifespan():
+        async with app.router.lifespan_context(app):
+            lifespan_ready.set()
+            await shutdown.wait()
+
+    async def request(disconnect: asyncio.Event, messages: asyncio.Queue[Message]) -> None:
+        async def receive() -> Message:
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: Message) -> None:
+            messages.put_nowait(message)
+
+        await app(scope, receive, send)
+
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        lifespan = group.create_task(run_lifespan())
+        try:
+            await lifespan_ready.wait()
+            for _ in range(3):
+                output: asyncio.Queue[Message] = asyncio.Queue()
+                disconnected = asyncio.Event()
+                stream = group.create_task(request(disconnected, output))
+                assert (await output.get())["status"] == 200
+                await entered.wait()
+                disconnected.set()
+                await stream
+            current: asyncio.Queue[Message] = asyncio.Queue()
+            live = group.create_task(request(asyncio.Event(), current))
+            assert (await current.get())["status"] == 200
+            app.state.begin_shutdown()
+            await live
+            shutdown.set()
+            await asyncio.sleep(0)
+            assert not lifespan.done()
+            assert reads == [1]
+        finally:
+            release.set()
+            shutdown.set()
+
+
+async def test_server_shutdown_drains_sse_and_approvals_without_cancelling_forwarded_work(tmp_path: Path) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class SlowHardware(FakeMcpSession):
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
+            if name == "capture_serial":
+                entered.set()
+                await release.wait()
+            return await super().call_tool(name, arguments)
+
+    session = SlowHardware(tmp_path)
+    app = create_app(
+        PanelConfig(workspace=tmp_path, disable_analysis=True, copilot_gate=True),
+        session_override=session,
+        enable_watcher=False,
+    )
+    init = {"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": MCP_INITIALIZE_PARAMS}
+
+    def call(tool: str, req_id: int) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": tool}}
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        base_url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        server = _PanelServer(Config(app, log_level="critical"), app.state.begin_shutdown)
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            serving = group.create_task(server.serve(sockets=[listener]))
+            try:
+                while not server.started:
+                    await asyncio.sleep(0.005)
+                async with httpx.AsyncClient(base_url=base_url, trust_env=False) as client:
+                    initialized = (await client.post("/mcp", json=init)).raise_for_status()
+                    headers = {"Mcp-Session-Id": initialized.headers["mcp-session-id"]}
+                    async with client.stream("GET", "/api/events") as response:
+                        lines = response.raise_for_status().aiter_lines()
+                        assert await anext(lines) == "event: status"
+
+                        forwarded = group.create_task(
+                            client.post("/mcp", json=call("capture_serial", 1), headers=headers)
+                        )
+                        await entered.wait()
+                        approval = group.create_task(client.post("/mcp", json=call("write_serial", 2), headers=headers))
+                        while await anext(lines) != "event: approval_requested":
+                            pass
+
+                        server.should_exit = True
+                        async for _ in lines:
+                            pass
+                        denied = (await approval).raise_for_status().json()["result"]
+                        assert denied["isError"] and "approval_cancelled" in denied["content"][0]["text"]
+                        assert not serving.done() and not forwarded.done()
+                        release.set()
+                        result = (await forwarded).raise_for_status().json()["result"]
+                        assert not result.get("isError")
+                await serving
+            finally:
+                release.set()
+                server.should_exit = True
+    assert all(name != "write_serial" for name, _ in session.calls)
+
+
+async def test_shutdown_denies_late_sse_and_late_gated_request_body(tmp_path: Path) -> None:
+    body_waiting, release = asyncio.Event(), asyncio.Event()
+    session = FakeMcpSession(tmp_path)
+    app = create_app(
+        PanelConfig(workspace=tmp_path, disable_analysis=True, copilot_gate=True),
+        session_override=session,
+        enable_watcher=False,
+    )
+    init = {"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": MCP_INITIALIZE_PARAMS}
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "write_serial"}}
+
+    async def delayed_body():
+        body_waiting.set()
+        await release.wait()
+        yield json.dumps(call).encode()
+
+    async with (
+        asyncio.timeout(2),
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client,
+        asyncio.TaskGroup() as group,
+    ):
+        init_response = (await client.post("/mcp", json=init)).raise_for_status()
+        headers = {"Mcp-Session-Id": init_response.headers["mcp-session-id"]}
+        waiter = group.create_task(client.post("/mcp", content=delayed_body(), headers=headers))
+        await body_waiting.wait()
+        app.state.begin_shutdown()
+        assert (await client.get("/api/events")).status_code == 503
+        release.set()
+        result = (await waiter).raise_for_status().json()["result"]
+        assert result["isError"] and "approval_cancelled" in result["content"][0]["text"]
+        assert (await client.get("/api/approvals")).json()["pending"] == []
+    assert all(name != "write_serial" for name, _ in session.calls)
 
 
 def test_extract_strings_chunk_boundary_and_long_run(tmp_path: Path) -> None:
@@ -583,6 +842,16 @@ def test_extract_strings_filtered_search_skips_dense_short_hits(tmp_path: Path) 
     assert result["truncated"] is False
 
 
+def _dump_receipt(path: Path, payload: bytes, *, chip_name: str = "SST25VF016B") -> dict[str, Any]:
+    return {
+        "tool": "dump_spi_flash_verified",
+        "path": str(path.absolute()),
+        "size_bytes": len(payload),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "chip_name": chip_name,
+    }
+
+
 def test_workspace_safety_hex_strings_and_can_dbc(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir(mode=0o700)
@@ -596,7 +865,7 @@ def test_workspace_safety_hex_strings_and_can_dbc(tmp_path: Path) -> None:
     payload = b"\x00\x01\x02HELLO_BENCH_FIRMWARE\x00\xff\xff"
     (dumps / "chip.bin").write_bytes(payload)
     (dumps / "chip.bin.verified.json").write_text(
-        json.dumps({"chip_name": "SST25VF016B", "sha256": "a" * 64, "size_bytes": len(payload)}),
+        json.dumps(_dump_receipt(dumps / "chip.bin", payload)),
         encoding="utf-8",
     )
 
@@ -729,16 +998,19 @@ def test_failed_binary_upload_cleans_up_unpublished_data(
 def test_artifact_listing_ignores_unaddressable_paths_and_malformed_sidecars(tmp_path: Path) -> None:
     dumps = tmp_path / "dumps"
     dumps.mkdir()
-    invalid_metadata = {
-        "nonfinite.bin": '{"sha256":"hash", "extra":1e999}',
-        "surrogate.bin": r'{"sha256":"hash", "extra":"\ud800"}',
-        "duplicate.bin": '{"sha256":"first", "sha256":"second"}',
-    }
-    for name, text in invalid_metadata.items():
-        (dumps / name).touch()
-        (dumps / f"{name}.verified.json").write_text(text)
-    (dumps / "valid.bin").touch()
-    (dumps / "valid.bin.verified.json").write_text(' \t{"sha256":"hash", "chip_name":"café"}\n')
+    firmware = b"fixture"
+    invalid_metadata = ("nonfinite.bin", "surrogate.bin", "duplicate.bin")
+    for name, suffix in zip(
+        invalid_metadata, (',"extra":1e999}', r',"extra":"\ud800"}', ',"sha256":"duplicate"}'), strict=True
+    ):
+        dump = dumps / name
+        dump.write_bytes(firmware)
+        encoded = json.dumps(_dump_receipt(dump, firmware))
+        (dumps / f"{name}.verified.json").write_text(encoded[:-1] + suffix)
+    dump = dumps / "valid.bin"
+    dump.write_bytes(firmware)
+    valid_record = _dump_receipt(dump, firmware, chip_name="café")
+    (dumps / "valid.bin.verified.json").write_text(" \t" + json.dumps(valid_record) + "\n")
     (dumps / os.fsdecode(b"broken-\xff.bin")).touch()
     (tmp_path / "back\\slash.bin").touch()
     cache = tmp_path / "analysis_cache" / "scripts" / os.fsdecode(b"broken-\xff")
@@ -752,9 +1024,174 @@ def test_artifact_listing_ignores_unaddressable_paths_and_malformed_sidecars(tmp
     payload = response.json()
     assert {item["path"]: item["verification"] for item in payload["artifacts"]} == {
         **{f"dumps/{name}": None for name in invalid_metadata},
-        "dumps/valid.bin": {"sha256": "hash", "chip_name": "café"},
+        "dumps/valid.bin": valid_record,
     }
     assert [item["path"] for item in payload["verified_backups"]] == ["dumps/valid.bin"]
+
+
+def test_artifact_catalog_requires_matching_dump_receipts(tmp_path: Path) -> None:
+    root = tmp_path / "physical"
+    dumps = root / "workspace" / "dumps"
+    dumps.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    firmware = b"fixture"
+    invalid_records = {
+        "empty.bin": {},
+        "wrong-tool.bin": {"tool": "other"},
+        "wrong-path.bin": {"path": str(tmp_path / "wrong-path.bin")},
+        "wrong-size.bin": {"size_bytes": len(firmware) + 1},
+        "bool-size.bin": {"size_bytes": True},
+        "bad-digest.bin": {"sha256": "A" * 64},
+        "bad-chip.bin": {"chip_name": ["unexpected", "type"]},
+    }
+    for name, invalid in invalid_records.items():
+        dump = dumps / name
+        content = b"x" if name == "bool-size.bin" else firmware
+        dump.write_bytes(content)
+        record = _dump_receipt(dump, content)
+        (dumps / f"{name}.verified.json").write_text(json.dumps(record | invalid if invalid else {}))
+    for directory, name in (
+        (dumps, "valid.bin"),
+        (dumps, "missing.bin"),
+        (dumps.parent, "unpaired-top-level.bin"),
+    ):
+        dump = directory / name
+        if name != "missing.bin":
+            dump.write_bytes(firmware)
+        (directory / f"{name}.verified.json").write_text(json.dumps(_dump_receipt(dump, firmware)))
+
+    cfg = PanelConfig(workspace=alias / "workspace", observe_only=True, disable_analysis=True)
+    with TestClient(create_app(cfg, enable_watcher=False)) as client:
+        payload = client.get("/api/artifacts").raise_for_status().json()
+        report = client.get("/api/session/report").raise_for_status().json()["markdown"]
+    assert [item["path"] for item in payload["verified_backups"]] == ["dumps/valid.bin"]
+    assert [item["path"] for item in payload["binary_images"] if item["verified"]] == ["dumps/valid.bin"]
+    artifacts = {item["path"]: item for item in payload["artifacts"]}
+    for name in (*invalid_records, "missing.bin.verified.json"):
+        assert artifacts[f"dumps/{name}"]["verification"] is None
+    assert artifacts["unpaired-top-level.bin"]["verification"] is None
+    assert artifacts["unpaired-top-level.bin.verified.json"]["kind"] == "verification_sidecar"
+    assert "Recorded SHA-256" in report
+    assert report.count(hashlib.sha256(firmware).hexdigest()) == 1
+
+
+@pytest.mark.parametrize("action", ["replace_before_open", "rewrite_during_read", "replace_after_read", "replace_dump"])
+def test_artifact_catalog_does_not_pair_racing_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    dumps = tmp_path / "dumps"
+    dumps.mkdir()
+    dump = dumps / "chip.bin"
+    sidecar = dumps / "chip.bin.verified.json"
+    firmware = b"before"
+    dump.write_bytes(firmware)
+    encoded = json.dumps(_dump_receipt(dump, firmware)).encode()
+    sidecar.write_bytes(encoded)
+    changed = False
+
+    def replace(path: Path, data: bytes) -> None:
+        nonlocal changed
+        staged = dumps / ".replacement"
+        staged.write_bytes(data)
+        staged.replace(path)
+        changed = True
+
+    if action == "replace_before_open":
+        open_original = os.open
+
+        def open_sidecar(path, flags, mode=0o777, *, dir_fd=None):
+            if path == sidecar.name and dir_fd is not None:
+                replace(sidecar, encoded)
+            return open_original(path, flags, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(workspace.os, "open", open_sidecar)
+    else:
+        read_original = workspace._read_file_version
+
+        def read_receipt(fd, version):
+            nonlocal changed
+            if action == "rewrite_during_read":
+                sidecar.write_bytes(encoded.replace(b"SST25VF016B", b"SST25VF016C"))
+                os.utime(sidecar, ns=(version[3], version[3] + 1_000_000_000))
+                changed = True
+            result = read_original(fd, version)
+            if action == "replace_after_read":
+                replace(sidecar, encoded)
+            elif action == "replace_dump":
+                replace(dump, b"after!")
+            return result
+
+        monkeypatch.setattr(workspace, "_read_file_version", read_receipt)
+
+    payload = list_artifacts(tmp_path)
+    assert changed
+    assert payload["verified_backups"] == []
+    assert payload["binary_images"][0]["verified"] is False
+    assert payload["artifacts"][0]["verification"] is None
+
+
+@pytest.mark.parametrize("directory", ["workspace", "dumps", "analysis_cache", "scripts", "missing", "symlink"])
+@pytest.mark.parametrize("endpoint", ["/api/artifacts", "/api/session/report"])
+def test_artifact_catalog_conflicts_when_a_scanned_directory_is_displaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: str, endpoint: str
+) -> None:
+    root = tmp_path / "workspace"
+    dumps = root / "dumps"
+    dumps.mkdir(parents=True)
+    cache = root / "analysis_cache"
+    scripts = cache / "scripts"
+    scripts.mkdir(parents=True)
+    dump = dumps / "chip.bin"
+    firmware = b"before"
+    dump.write_bytes(firmware)
+    (dumps / "chip.bin.verified.json").write_text(json.dumps(_dump_receipt(dump, firmware)))
+    (scripts / "previous.bin").write_bytes(firmware)
+    target = {
+        "workspace": root, "dumps": dumps, "analysis_cache": cache, "scripts": scripts,
+        "missing": root, "symlink": root,
+    }[directory]
+    observed = (scripts if directory == "analysis_cache" else target).stat()
+    scandir = os.scandir
+    displaced = False
+
+    @contextmanager
+    def displace_after_enumeration(fd: int | str | os.PathLike[str]):
+        nonlocal displaced
+        with scandir(fd) as entries:
+            yield entries
+        if isinstance(fd, int) and not displaced and os.path.samestat(os.fstat(fd), observed):
+            moved = tmp_path / "displaced"
+            target.rename(moved)
+            if directory == "symlink":
+                target.symlink_to(moved, target_is_directory=True)
+            elif directory != "missing":
+                target.mkdir()
+                if directory in ("workspace", "dumps"):
+                    dumps.mkdir(exist_ok=True)
+                    dump.write_bytes(b"after!")
+                else:
+                    scripts.mkdir(exist_ok=True)
+                    (scripts / "current.bin").write_bytes(b"new")
+            displaced = True
+
+    cfg = PanelConfig(workspace=root, observe_only=True, disable_analysis=True)
+    with TestClient(create_app(cfg, enable_watcher=False)) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(workspace.os, "scandir", displace_after_enumeration)
+            conflict = client.get(endpoint)
+        assert conflict.status_code == 409
+        assert "changed during listing" in conflict.json()["message"]
+        listing = client.get("/api/artifacts").raise_for_status().json()
+        if directory in ("workspace", "dumps", "missing", "symlink"):
+            root_available = directory in ("workspace", "dumps")
+            assert not listing["verified_backups"]
+            assert listing["workspace_exists"] is root_available
+            assert [item["verified"] for item in listing["binary_images"]] == ([False] if root_available else [])
+        else:
+            assert {item["path"] for item in listing["artifacts"] if item["directory"] == "analysis_cache/scripts"} == {
+                "analysis_cache/scripts/current.bin",
+            }
 
 
 def test_artifact_cache_listing_counts_hidden_entries_in_each_bucket_budget(
@@ -768,7 +1205,8 @@ def test_artifact_cache_listing_counts_hidden_entries_in_each_bucket_budget(
     for mtime, name in enumerate((".pending-run", "a-old.bin", "b-new.bin", "c-unscanned.bin"), start=1):
         path = scripts / name
         path.touch()
-        os.utime(path, (mtime, mtime))
+        timestamp = 1_700_000_000_000_000_000 + mtime
+        os.utime(path, ns=(timestamp, timestamp))
 
     scandir = os.scandir
 
@@ -786,33 +1224,38 @@ def test_artifact_cache_listing_counts_hidden_entries_in_each_bucket_budget(
     }
 
 
-@pytest.mark.parametrize("size", [0, 65536 + 31])
-def test_artifact_download_excludes_bytes_appended_after_open_and_closes_fd(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int
+@pytest.mark.parametrize("append", [False, True])
+@pytest.mark.parametrize("size", [0, 256 * 1024 + 31])
+def test_artifact_download_checks_snapshot_before_headers_and_closes_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int, append: bool
 ) -> None:
-    from bench_panel import app as panel_app
-
     path = tmp_path / "active.bin"
     initial = b"x" * size
     path.write_bytes(initial)
     opened_fd: int | None = None
-    open_original = panel_app.open_workspace_file_ro
+    open_original = workspace.open_workspace_file_ro
 
-    def open_then_append(root: Path, rel_path: str):
+    def open_then_maybe_append(directory: Path, rel_path: str, **kwargs):
         nonlocal opened_fd
-        opened = open_original(root, rel_path)
-        opened_fd = opened[0]
-        with path.open("ab") as writer:
-            writer.write(b"later")
+        opened = open_original(directory, rel_path, **kwargs)
+        if opened_fd is None:
+            opened_fd = opened[0]
+            if append:
+                with path.open("ab") as writer:
+                    writer.write(b"later")
         return opened
 
-    monkeypatch.setattr(panel_app, "open_workspace_file_ro", open_then_append)
+    monkeypatch.setattr(workspace, "open_workspace_file_ro", open_then_maybe_append)
     app = create_app(PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False)
     with TestClient(app) as client:
         response = client.get("/api/artifacts/download", params={"path": path.name})
-        response.raise_for_status()
-        assert int(response.headers["content-length"]) == size
-        assert response.content == initial
+        if append:
+            assert response.status_code == 409
+            assert response.json()["error_code"] == "workspace_violation"
+        else:
+            response.raise_for_status()
+            assert int(response.headers["content-length"]) == size
+            assert response.content == initial
         assert opened_fd is not None
         with pytest.raises(OSError):
             os.fstat(opened_fd)
@@ -821,19 +1264,18 @@ def test_artifact_download_excludes_bytes_appended_after_open_and_closes_fd(
 async def test_artifact_download_closes_fd_when_transport_aborts_before_body(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from bench_panel import app as panel_app
-
     (tmp_path / "download.bin").write_bytes(b"payload")
     opened_fd: int | None = None
-    open_original = panel_app.open_workspace_file_ro
+    open_original = workspace.open_workspace_file_ro
 
-    def track_open(root: Path, rel_path: str):
+    def track_open(directory: Path, rel_path: str, **kwargs):
         nonlocal opened_fd
-        opened = open_original(root, rel_path)
-        opened_fd = opened[0]
+        opened = open_original(directory, rel_path, **kwargs)
+        if opened_fd is None:
+            opened_fd = opened[0]
         return opened
 
-    monkeypatch.setattr(panel_app, "open_workspace_file_ro", track_open)
+    monkeypatch.setattr(workspace, "open_workspace_file_ro", track_open)
     app = create_app(PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False)
     scope: Scope = {
         "type": "http",
@@ -866,26 +1308,193 @@ async def test_artifact_download_closes_fd_when_transport_aborts_before_body(
         os.fstat(opened_fd)
 
 
+@pytest.mark.parametrize("phase", ["open", "read", "disconnect-open", "disconnect-2.3", "disconnect-2.4"])
+async def test_artifact_download_keeps_fd_until_cancelled_io_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    from bench_panel import app as panel_app
+
+    path = tmp_path / "download.bin"
+    path.write_bytes(b"x" * (panel_app._DOWNLOAD_CHUNK_BYTES + 1))
+    entered, disconnected, receive_seen = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    resume = threading.Event()
+    loop = asyncio.get_running_loop()
+    open_file, read_exact = workspace.open_workspace_file_ro, panel_app._pread_exact
+    opened_fd = root_fd = None
+    opening = phase in ("open", "disconnect-open")
+
+    def pause() -> None:
+        loop.call_soon_threadsafe(entered.set)
+        assert resume.wait(3), "test did not release the I/O thread"
+
+    def track_open(directory: Path, rel_path: str, *, root=None):
+        nonlocal opened_fd, root_fd
+        opened = open_file(directory, rel_path, root=root)
+        if opened_fd is None:
+            opened_fd = opened[0]
+            root_fd = root.fd
+            if opening:
+                pause()
+        return opened
+
+    def track_read(fd: int, count: int, offset: int, label: str) -> bytes:
+        assert offset == 0, "a cancelled download submitted another read"
+        pause()
+        return read_exact(fd, count, offset, label)
+
+    monkeypatch.setattr(workspace, "open_workspace_file_ro", track_open)
+    monkeypatch.setattr(panel_app, "_pread_exact", track_read)
+    response = panel_app._ArtifactDownloadResponse(tmp_path, path.name)
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3" if phase == "disconnect-2.3" else "2.4"},
+        "scheme": "http",
+        "method": "GET",
+        "path": "/api/artifacts/download",
+        "headers": [(b"host", b"localhost")],
+        "query_string": b"path=download.bin",
+    }
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    async def receive() -> Message:
+        await disconnected.wait()
+        receive_seen.set()
+        return {"type": "http.disconnect"}
+
+    task = asyncio.create_task(response(scope, receive, send))
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            if phase.startswith("disconnect"):
+                disconnected.set()
+                await receive_seen.wait()
+            else:
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert opened_fd is not None and os.path.samestat(os.fstat(opened_fd), path.stat())
+            assert root_fd is not None and os.path.samestat(os.fstat(root_fd), tmp_path.stat())
+            resume.set()
+            if phase == "disconnect-open":
+                with pytest.raises(HTTPException) as rejected:
+                    await task
+                assert rejected.value.status_code == 499
+            elif phase.startswith("disconnect"):
+                await task
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        assert [msg["type"] for msg in sent] == ([] if opening else ["http.response.start"])
+        for fd in (opened_fd, root_fd):
+            with pytest.raises(OSError) as error:
+                os.fstat(fd)
+            assert error.value.errno == errno.EBADF
+    finally:
+        resume.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if opened_fd is not None:
+            try:
+                info = os.fstat(opened_fd)
+            except OSError:
+                pass
+            else:
+                if os.path.samestat(info, path.stat()):
+                    os.close(opened_fd)
+
+
+@pytest.mark.parametrize("change", ["rewrite_and_grow", "truncate", "detach-directory"])
+async def test_artifact_download_withholds_chunk_after_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    path = capture / "download.bin"
+    chunk_size = 256 * 1024
+    initial = b"x" * chunk_size + (b"y" * chunk_size if change == "detach-directory" else b"") + b"tail"
+    path.write_bytes(initial)
+    opened_fd = None
+    open_artifact = workspace.open_workspace_file_ro
+    pread = os.pread
+
+    def track_open(directory: Path, rel_path: str, **kwargs):
+        nonlocal opened_fd
+        opened = open_artifact(directory, rel_path, **kwargs)
+        if opened_fd is None:
+            opened_fd = opened[0]
+        return opened
+
+    def mutate_during_next_read(fd: int, count: int, offset: int) -> bytes:
+        if fd == opened_fd and offset == chunk_size:
+            if change == "truncate":
+                path.write_bytes(initial[:-2])
+            elif change == "rewrite_and_grow":
+                path.write_bytes(initial[:-4] + b"changed tail")
+            else:
+                capture.rename(tmp_path / "retired")
+                capture.mkdir()
+                path.write_bytes(initial[:-4] + b"new!")
+        return pread(fd, count, offset)
+
+    monkeypatch.setattr(workspace, "open_workspace_file_ro", track_open)
+    monkeypatch.setattr(workspace.os, "pread", mutate_during_next_read)
+    app = create_app(PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False)
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "scheme": "http",
+        "method": "GET",
+        "path": "/api/artifacts/download",
+        "headers": [(b"host", b"localhost")],
+        "query_string": b"path=capture/download.bin",
+    }
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        await asyncio.Event().wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    async with asyncio.timeout(2):
+        with pytest.raises(RuntimeError, match="Artifact changed during download"):
+            await app(scope, receive, send)
+    assert sent[0]["status"] == 200
+    assert b"".join(msg["body"] for msg in sent[1:] if msg["type"] == "http.response.body") == initial[:chunk_size]
+    assert opened_fd is not None
+    with pytest.raises(OSError):
+        os.fstat(opened_fd)
+
+
 @pytest.mark.parametrize(
-    ("change", "length", "status"),
-    [("truncate", 4096, 409), ("truncate", 2, 409), ("rewrite", 2, 409), ("append", 4096, 200)],
+    ("change", "length"),
+    [("truncate", 4096), ("truncate", 2), ("rewrite", 2), ("rewrite_and_grow", 4096), ("append", 4096)],
 )
-def test_hex_http_reads_within_open_snapshot_or_reports_mutation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, length: int, status: int
+def test_hex_http_rejects_mutated_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, length: int
 ) -> None:
     path = tmp_path / "active.bin"
     initial = b"first second"
     path.write_bytes(initial)
     open_original = workspace.open_workspace_file_ro
 
-    def open_then_change(root: Path, rel_path: str):
-        opened = open_original(root, rel_path)
+    def open_then_change(directory: Path, rel_path: str, **kwargs):
+        opened = open_original(directory, rel_path, **kwargs)
         if change == "truncate":
             path.write_bytes(b"first")
         elif change == "rewrite":
             path.write_bytes(b"first SECOND")
             st = opened[1]
             os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        elif change == "rewrite_and_grow":
+            path.write_bytes(b"first SECOND third")
         else:
             with path.open("ab") as writer:
                 writer.write(b" third")
@@ -895,13 +1504,158 @@ def test_hex_http_reads_within_open_snapshot_or_reports_mutation(
     app = create_app(PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False)
     with TestClient(app) as client:
         response = client.get("/api/artifacts/hex", params={"path": path.name, "offset": 3, "length": length})
-    assert response.status_code == status
-    payload = response.json()
-    if status == 200:
-        assert payload["total_size"] == len(initial)
-        assert bytes(payload["bytes"]) == initial[3:]
-    else:
-        assert payload["error_code"] == "workspace_violation"
+    assert response.status_code == 409
+    assert response.json()["error_code"] == "workspace_violation"
+
+
+@pytest.mark.parametrize("change", ["append", "rewrite", "replace", "remove", "directory", "symlink", "fifo"])
+def test_hex_revision_binds_pages_and_string_offsets_across_requests(tmp_path: Path, change: str) -> None:
+    path = tmp_path / "capture.bin"
+    path.write_bytes(b"first\0second")
+    initial = path.stat()
+    app = create_app(PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False)
+    with TestClient(app) as client:
+        hex_url = "/api/artifacts/hex"
+        strings_url = "/api/artifacts/strings"
+        params = {"path": path.name}
+        first = client.get(hex_url, params={**params, "length": 6}).json()
+        assert bytes(first["bytes"]) == b"first\0"
+        pinned = {**params, "revision": first["revision"]}
+        page = client.get(hex_url, params={**pinned, "offset": 6})
+        assert page.status_code == 200
+        assert bytes(page.json()["bytes"]) == b"second"
+        assert page.json()["revision"] == first["revision"]
+        strings = client.get(strings_url, params=pinned)
+        assert strings.status_code == 200
+        assert strings.json()["revision"] == first["revision"]
+        assert strings.json()["matches"][-1] == {"offset": 6, "text": "second"}
+
+        if change == "append":
+            with path.open("ab") as stream:
+                stream.write(b"\0third")
+        elif change == "rewrite":
+            path.write_bytes(b"FIRST\0SECOND")
+            os.utime(path, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+        elif change == "remove":
+            path.unlink()
+        elif change == "directory":
+            path.unlink()
+            path.mkdir()
+        elif change == "symlink":
+            path.unlink()
+            path.symlink_to(tmp_path / "other.bin")
+        elif change == "fifo":
+            path.unlink()
+            os.mkfifo(path)
+        else:
+            replacement = tmp_path / "replacement.bin"
+            replacement.write_bytes(b"FIRST\0SECOND")
+            replacement.replace(path)
+
+        for url in (hex_url, strings_url):
+            response = client.get(url, params=pinned)
+            assert response.status_code == 409
+            assert response.json()["error_code"] == "workspace_violation"
+        unavailable = {"remove": 404, "directory": 400, "symlink": 403, "fifo": 400}.get(change)
+        if unavailable is not None:
+            assert all(client.get(url, params=params).status_code == unavailable for url in (hex_url, strings_url))
+            return
+        refreshed = client.get(hex_url, params=params).json()
+        assert refreshed["revision"] != first["revision"]
+        assert bytes(refreshed["bytes"]) == path.read_bytes()
+
+
+@pytest.mark.parametrize(("bad_path", "status"), [("../capture.bin", 400), ("/capture.bin", 400), (".audit/log", 403)])
+def test_pinned_workspace_reads_still_reject_policy_violations(tmp_path: Path, bad_path: str, status: int) -> None:
+    artifact = tmp_path / "valid.bin"
+    artifact.write_bytes(b"valid")
+    cfg = PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True)
+    with TestClient(create_app(cfg, enable_watcher=False)) as client:
+        for endpoint in ("hex", "strings", "can", "hex_diff"):
+            params = {"path_a": artifact.name, "path_b": bad_path} if endpoint == "hex_diff" else {"path": bad_path}
+            response = client.get(f"/api/artifacts/{endpoint}", params={**params, "revision": "0" * 64})
+            assert response.status_code == status
+            assert response.json()["error_code"] == "workspace_violation"
+        response = client.get(
+            "/api/artifacts/can", params={"path": artifact.name, "dbc": "decoder.bin", "revision": "0" * 64},
+        )
+        assert response.status_code == 400
+        assert response.json()["error_code"] == "workspace_violation"
+
+
+def test_pinned_hex_rejects_parent_directory_replaced_by_symlink(tmp_path: Path) -> None:
+    directory = tmp_path / "captures"
+    directory.mkdir()
+    (directory / "capture.bin").write_bytes(b"original")
+    cfg = PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True)
+    with TestClient(create_app(cfg, enable_watcher=False)) as client:
+        url = "/api/artifacts/hex"
+        params = {"path": "captures/capture.bin"}
+        revision = client.get(url, params=params).raise_for_status().json()["revision"]
+        directory.rename(tmp_path / "renamed")
+        directory.symlink_to(tmp_path / "renamed", target_is_directory=True)
+        response = client.get(url, params={**params, "revision": revision})
+        assert response.status_code == 409
+        assert response.json()["error_code"] == "workspace_violation"
+        assert client.get(url, params=params).status_code == 403
+
+
+@pytest.mark.parametrize("endpoint", ["hex", "strings", "strings-no-scan", "download"])
+@pytest.mark.parametrize("swap", ["directory", "workspace", "directory-symlink"])
+def test_standalone_artifact_read_rejects_a_detached_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, endpoint: str, swap: str,
+) -> None:
+    root = tmp_path / "workspace"
+    folder = root / "captures"
+    folder.mkdir(parents=True)
+    (folder / "image.bin").write_bytes(b"original artifact")
+    open_file = workspace.open_workspace_file_ro
+    changed = False
+
+    def replace_after_open(directory, path, **kwargs):
+        nonlocal changed
+        opened = open_file(directory, path, **kwargs)
+        if not changed:
+            changed = True
+            retired = tmp_path / "retired"
+            (root if swap == "workspace" else folder).rename(retired)
+            if swap == "directory-symlink":
+                folder.symlink_to(retired, target_is_directory=True)
+            else:
+                folder.mkdir(parents=True)
+                (folder / "image.bin").write_bytes(b"replacement artifact")
+        return opened
+
+    monkeypatch.setattr(workspace, "open_workspace_file_ro", replace_after_open)
+    params = {"path": "captures/image.bin"}
+    if endpoint == "strings-no-scan":
+        endpoint = "strings"
+        params["q"] = "café"
+    config = PanelConfig(workspace=root, observe_only=True, disable_analysis=True)
+    with TestClient(create_app(config, enable_watcher=False)) as client:
+        response = client.get(f"/api/artifacts/{endpoint}", params=params)
+    assert response.status_code == 409
+    assert response.json()["error_code"] == "workspace_violation"
+
+
+def test_extract_strings_rejects_early_eof_without_partial_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "capture.bin"
+    path.write_bytes(b"marker\0" * 8)
+    monkeypatch.setattr(workspace, "_STRINGS_CHUNK_BYTES", 16)
+    pread = workspace._pread_exact
+
+    def shorten_after_read(fd, count, offset, label):
+        data = pread(fd, count, offset, label)
+        if offset == 0:
+            path.write_bytes(b"marker\0")
+        return data
+
+    monkeypatch.setattr(workspace, "_pread_exact", shorten_after_read)
+    with pytest.raises(WorkspaceAccessError, match="shortened") as changed:
+        extract_strings(tmp_path, path.name)
+    assert changed.value.status_code == 409
 
 
 def test_panel_artifacts_reject_writerless_fifo_without_blocking(tmp_path: Path) -> None:
@@ -920,7 +1674,7 @@ def test_panel_artifacts_reject_writerless_fifo_without_blocking(tmp_path: Path)
     subprocess.run([sys.executable, "-c", code, str(tmp_path)], timeout=3, check=True)
 
 
-def test_can_log_skips_overlong_rows_and_stops_at_opened_size(
+def test_can_log_skips_overlong_rows_and_rejects_growth_on_cached_page(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(workspace, "MAX_CAN_LINE_BYTES", 64)
@@ -930,20 +1684,22 @@ def test_can_log_skips_overlong_rows_and_stops_at_opened_size(
     second = b'{"id":"0x456"' + fields
     valid_line = first.ljust(63, b" ") + b"\n"
     path.write_bytes(b" " * 65 + first + b"\n" + valid_line + second)
-    assert read_can_log(tmp_path, path.name)["total_frames"] == 2
+    page = read_can_log(tmp_path, path.name)
+    assert page["total_frames"] == 2
+    assert page["unique_arbitration_ids"] == ["0x123", "0x456"]
+    assert [frame["arbitration_id"] for frame in page["frames"]] == ["0x123", "0x456"]
     open_original = workspace.open_workspace_file_ro
 
-    def open_then_append(*args):
-        opened = open_original(*args)
+    def open_then_append(*args, **kwargs):
+        opened = open_original(*args, **kwargs)
         with path.open("ab") as log:
             log.write(b"\n" + first + b"\n")
         return opened
 
     monkeypatch.setattr(workspace, "open_workspace_file_ro", open_then_append)
-    page = read_can_log(tmp_path, path.name, offset=1, limit=1)
-    assert page["total_frames"] == 2
-    assert page["unique_arbitration_ids"] == ["0x123", "0x456"]
-    assert [(frame["index"], frame["arbitration_id"]) for frame in page["frames"]] == [(1, "0x456")]
+    with pytest.raises(WorkspaceAccessError) as changed:
+        read_can_log(tmp_path, path.name, offset=1, limit=1)
+    assert changed.value.status_code == 409
     monkeypatch.setattr(workspace, "open_workspace_file_ro", open_original)
     later = read_can_log(tmp_path, path.name, offset=2, limit=1)
     assert [(frame["index"], frame["arbitration_id"]) for frame in later["frames"]] == [(2, "0x123")]
@@ -955,6 +1711,26 @@ def test_can_log_skips_over_nested_json_and_invalid_utf8(tmp_path: Path) -> None
     page = read_can_log(tmp_path, path.name)
     assert page["total_frames"] == 1
     assert page["frames"][0]["arbitration_id"] == "0x123"
+
+
+def test_can_log_http_skips_jsonl_rows_with_duplicate_keys(tmp_path: Path) -> None:
+    path = tmp_path / "capture.jsonl"
+    path.write_bytes(
+        b'{"id":"0x123","extended":false,"data":"01"}\n'
+        b'{"id":"0x555","id":"0x777","extended":false,"data":"02"}\n'
+        b'{"id":"0x666","extended":false,"data":"02","arbitration_id":"0x555","arbitration_id":"0x666"}\n'
+        b'{"id":"0x456","extended":false,"data":"03"}\n'
+    )
+    cfg = PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True)
+    with TestClient(create_app(cfg, enable_watcher=False)) as client:
+        url = "/api/artifacts/can"
+        params = {"path": path.name, "limit": 1}
+        page = client.get(url, params=params).raise_for_status().json()
+        assert page["total_frames"] == page["total_matched"] == 2
+        assert page["unique_arbitration_ids"] == ["0x123", "0x456"]
+        assert page["frames"][0]["arbitration_id"] == "0x123"
+        second = client.get(url, params={**params, "offset": 1, "revision": page["revision"]}).raise_for_status().json()
+        assert [(row["index"], row["arbitration_id"]) for row in second["frames"]] == [(1, "0x456")]
 
 
 def test_can_log_index_paginates_sparse_matches_and_invalidates_on_rewrite(
@@ -985,7 +1761,67 @@ def test_can_log_index_paginates_sparse_matches_and_invalidates_on_rewrite(
     assert changed["unique_arbitration_ids"] == ["0x0cd", "0x123", "0x0AB"]
 
 
-@pytest.mark.parametrize("mutation", ["none", "append", "rewrite"])
+@pytest.mark.parametrize("mutation", ["append", "rewrite", "replace", "remove", "directory", "change_filter"])
+def test_can_log_http_rejects_stale_page_revision(tmp_path: Path, mutation: str) -> None:
+    path = tmp_path / "can_revision.jsonl"
+    rows = b'{"id":"0x123","extended":false,"data":"0102"}\n' * 3
+    path.write_bytes(rows)
+    cfg = PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True)
+
+    with TestClient(create_app(cfg, enable_watcher=False)) as client:
+        params = {"path": path.name, "limit": "1", "arb_id": "0X123", "data_q": "01:02"}
+        first = client.get("/api/artifacts/can", params=params)
+        first.raise_for_status()
+        revision = first.json()["revision"]
+        pinned = {**params, "offset": "1", "arb_id": "0x123", "data_q": "0102", "revision": revision}
+        second = client.get("/api/artifacts/can", params=pinned)
+        second.raise_for_status()
+        assert second.json()["revision"] == revision
+        assert second.json()["frames"][0]["index"] == 1
+
+        before = path.stat()
+        changed = rows.replace(b"0x123", b"0x124", 1)
+        if mutation == "append":
+            with path.open("ab") as log:
+                log.write(rows[:len(rows) // 3])
+        elif mutation == "rewrite":
+            path.write_bytes(changed)
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        elif mutation == "replace":
+            replacement = tmp_path / "replacement.jsonl"
+            replacement.write_bytes(changed)
+            os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+            replacement.replace(path)
+        elif mutation == "remove":
+            path.unlink()
+        elif mutation == "directory":
+            path.unlink()
+            path.mkdir()
+        else:
+            pinned["data_q"] = "ffff"
+
+        stale = client.get("/api/artifacts/can", params=pinned)
+        assert stale.status_code == 409
+        assert stale.json()["error_code"] == "workspace_violation"
+        if mutation in ("remove", "directory"):
+            assert "no longer available" in stale.json()["message"]
+            response = client.get("/api/artifacts/can", params={"path": path.name})
+            assert response.status_code == (404 if mutation == "remove" else 400)
+            return
+        assert "changed between pages" in stale.json()["message"]
+        # Start at page one of the new selection without the old revision.
+        restart = {key: value for key, value in pinned.items() if key != "revision"}
+        restart["offset"] = "0"
+        fresh = client.get("/api/artifacts/can", params=restart)
+        fresh.raise_for_status()
+        page = fresh.json()
+        assert page["revision"] != revision
+        assert page["total_matched"] == {"append": 4, "rewrite": 2, "replace": 2, "change_filter": 0}[mutation]
+        expected = [] if mutation == "change_filter" else [0 if mutation == "append" else 1]
+        assert [frame["index"] for frame in page["frames"]] == expected
+
+
+@pytest.mark.parametrize("mutation", ["none", "append", "rewrite", "rewrite_and_grow"])
 def test_concurrent_can_pages_keep_independent_offsets_and_open_snapshots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
 ) -> None:
@@ -1001,12 +1837,18 @@ def test_concurrent_can_pages_keep_independent_offsets_and_open_snapshots(
                 writer.write(row)
         elif mutation == "rewrite":
             path.write_bytes(initial.replace(b"0x123", b"0x456", 1))
+        elif mutation == "rewrite_and_grow":
+            path.write_bytes(initial.replace(b"0x123", b"0x456", 1) + row)
 
     both_opened = threading.Barrier(2, action=change_log, timeout=3)
 
-    def open_together(root: Path, rel: str):
-        opened = open_original(root, rel)
-        both_opened.wait()
+    thread = threading.local()
+
+    def open_together(directory: Path, rel: str, **kwargs):
+        opened = open_original(directory, rel, **kwargs)
+        if not getattr(thread, "opened", False):
+            thread.opened = True
+            both_opened.wait()
         return opened
 
     with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as workers:
@@ -1016,7 +1858,7 @@ def test_concurrent_can_pages_keep_independent_offsets_and_open_snapshots(
             for offset in (7, 95)
         ]
         for offset, result in zip((7, 95), pages, strict=True):
-            if mutation == "rewrite":
+            if mutation != "none":
                 with pytest.raises(WorkspaceAccessError) as changed:
                     result.result(timeout=3)
                 assert changed.value.status_code == 409
@@ -1026,9 +1868,162 @@ def test_concurrent_can_pages_keep_independent_offsets_and_open_snapshots(
                 assert [frame["index"] for frame in page["frames"]] == [offset, offset + 1]
 
     fresh = read_can_log(tmp_path, path.name, arb_id="0x123", limit=1)
-    expected = {"none": 200, "append": 201, "rewrite": 199}
+    expected = {"none": 200, "append": 201, "rewrite": 199, "rewrite_and_grow": 200}
     assert fresh["total_matched"] == expected[mutation]
-    assert fresh["frames"][0]["index"] == (1 if mutation == "rewrite" else 0)
+    assert fresh["frames"][0]["index"] == (1 if mutation.startswith("rewrite") else 0)
+
+
+def test_can_log_waiters_share_one_recovery_scan_after_read_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "can.jsonl"
+    path.write_bytes(b'{"id":"0x123","extended":false,"data":"0102"}\n' * 120)
+    started = threading.Event()
+    release = threading.Event()
+    waiting = threading.Barrier(3, timeout=3)
+    scan = workspace._scan_can_page
+    cold_offsets: list[int] = []
+    scan_lock = threading.Lock()
+
+    class RendezvousFuture(Future):
+        def result(self, timeout: float | None = None) -> Any:
+            if not release.is_set():
+                waiting.wait()
+            return super().result(timeout)
+
+    def fail_first(fh, size, offset, limit, arb_filter, data_filter, db, cached, stop):
+        if cached is None:
+            with scan_lock:
+                first = not cold_offsets
+                cold_offsets.append(offset)
+            if first:
+                started.set()
+                assert release.wait(3)
+                raise OSError(errno.EIO, "failed reading first descriptor")
+        return scan(fh, size, offset, limit, arb_filter, data_filter, db, cached, stop)
+
+    monkeypatch.setattr(workspace, "Future", RendezvousFuture)
+    monkeypatch.setattr(workspace, "_scan_can_page", fail_first)
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        first = workers.submit(read_can_log, tmp_path, path.name)
+        try:
+            assert started.wait(3)
+            offsets = (7, 95)
+            readers = [
+                workers.submit(read_can_log, tmp_path, path.name, offset=offset, limit=2) for offset in offsets
+            ]
+            waiting.wait()
+        finally:
+            release.set()
+        with pytest.raises(WorkspaceAccessError, match="failed reading first descriptor"):
+            first.result(timeout=3)
+        for offset, reader in zip(offsets, readers, strict=True):
+            page = reader.result(timeout=3)
+            assert page["total_frames"] == 120
+            assert [frame["index"] for frame in page["frames"]] == [offset, offset + 1]
+    assert len(cold_offsets) == 2  # One failed read and one successful full scan.
+
+
+@pytest.mark.parametrize("ending", ["owner-cancelled", "waiter-cancelled", "record-limit", "dbc-waiter-cancelled"])
+def test_can_log_flight_survives_an_unrelated_cancellation_or_shares_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str,
+) -> None:
+    path = tmp_path / "capture.jsonl"
+    dbc = tmp_path / "bus.dbc"
+    path.write_bytes(b'{"id":"0x123","extended":false,"data":"e8035000"}\n' * 4)
+    dbc.write_text(SAMPLE_DBC)
+    started, waiting, release = threading.Event(), threading.Event(), threading.Event()
+    stop_owner, stop_waiter = threading.Event(), threading.Event()
+    attempts = []
+    scan = workspace._scan_can_page
+    parse = workspace._parse_dbc
+
+    class ObservedFuture(Future):
+        def result(self, timeout: float | None = None) -> Any:
+            waiting.set()
+            return super().result(timeout)
+
+    def read_first(fh, size, offset, limit, arb_filter, data_filter, db, cached, stop):
+        if cached is None:
+            attempts.append(offset)
+            if len(attempts) == 1:
+                started.set()
+                assert release.wait(3)
+        return scan(fh, size, offset, limit, arb_filter, data_filter, db, cached, stop)
+
+    def parse_first(data):
+        started.set()
+        assert release.wait(3)
+        return parse(data)
+
+    opts = {"dbc_rel_path": dbc.name} if ending == "dbc-waiter-cancelled" else {}
+    monkeypatch.setattr(workspace, "Future", ObservedFuture)
+    if opts:
+        monkeypatch.setattr(workspace, "_parse_dbc", parse_first)
+    else:
+        monkeypatch.setattr(workspace, "_scan_can_page", read_first)
+    if ending == "record-limit":
+        monkeypatch.setattr(workspace, "_MAX_CAN_LOG_RECORD_READS", 2)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        owner = workers.submit(read_can_log, tmp_path, path.name, limit=1, stop=stop_owner, **opts)
+        try:
+            assert started.wait(3)
+            waiter = workers.submit(read_can_log, tmp_path, path.name, offset=2, limit=1, stop=stop_waiter, **opts)
+            assert waiting.wait(3)
+            if ending.endswith("waiter-cancelled"):
+                stop_waiter.set()
+                with pytest.raises(FileReadCancelled):
+                    waiter.result(timeout=2)
+                assert not owner.done()
+            if ending == "owner-cancelled":
+                stop_owner.set()
+        finally:
+            release.set()
+        if ending == "record-limit":
+            for reader in (owner, waiter):
+                with pytest.raises(WorkspaceAccessError, match="record-read limit") as rejected:
+                    reader.result(timeout=3)
+                assert rejected.value.status_code == 413
+            assert attempts == [0]
+        elif ending == "owner-cancelled":
+            with pytest.raises(FileReadCancelled):
+                owner.result(timeout=3)
+            page = waiter.result(timeout=3)
+            assert page["total_frames"] == 4 and page["frames"][0]["index"] == 2
+            assert attempts == [0, 2]
+        else:
+            page = owner.result(timeout=3)
+            assert page["total_frames"] == 4 and page["frames"][0]["index"] == 0
+            if opts:
+                assert page["frames"][0]["decoded"] == {"RPM": 1000, "Temp": 40}
+
+
+def test_can_log_closes_descriptor_if_buffer_creation_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "can.jsonl"
+    path.touch()
+    fd = None
+    fdopen = os.fdopen
+    open_log = workspace.open_workspace_file_ro
+
+    def track_open(directory: Path, rel: str, **kwargs):
+        nonlocal fd
+        opened = open_log(directory, rel, **kwargs)
+        fd = opened[0]
+        return opened
+
+    def fail_log_fdopen(opened_fd: int, *args, **kwargs):
+        if opened_fd == fd:
+            raise OSError(errno.EIO, "failed creating read buffer")
+        return fdopen(opened_fd, *args, **kwargs)
+
+    monkeypatch.setattr(workspace, "open_workspace_file_ro", track_open)
+    monkeypatch.setattr(workspace.os, "fdopen", fail_log_fdopen)
+    with pytest.raises(WorkspaceAccessError, match="failed creating read buffer"):
+        read_can_log(tmp_path, path.name)
+    assert fd is not None
+    with pytest.raises(OSError) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF
 
 
 def test_can_log_decodes_same_numeric_id_in_both_formats_and_checks_dlc(tmp_path: Path) -> None:
@@ -1040,10 +2035,62 @@ def test_can_log_decodes_same_numeric_id_in_both_formats_and_checks_dlc(tmp_path
     frame = {"ts": 1.0, "id": "0x123", "extended": False, "rtr": False, "data": "e8035000", "dlc": 4}
     log = tmp_path / "can.jsonl"
     extended = {**frame, "id": "0x00000123", "extended": True}
-    rows = [frame, extended, {**extended, "dlc": 5}]
+    remote = {**frame, "id": "0x124", "rtr": True, "dlc": 8, "data": ""}
+    rows = [frame, {**frame, "dlc": 3}, extended, {**extended, "dlc": 5}, remote]
     log.write_text("\n".join(map(json.dumps, rows)))
     page = read_can_log(tmp_path, log.name, dbc_rel_path="bus.dbc")
+    assert page["total_frames"] == 3
     assert [row["decoded"] for row in page["frames"]] == [{"RPM": 1000, "Temp": 40}, {"EXT": 232}, None]
+    later = read_can_log(tmp_path, log.name, offset=2, limit=1, dbc_rel_path="bus.dbc")
+    rtr, = later["frames"]
+    assert (rtr["index"], rtr["arbitration_id"], rtr["rtr"], rtr["dlc"], rtr["data_hex"]) == (2, "0x124", True, 8, "")
+
+
+def test_can_log_dbc_http_preserves_integer_precision_and_nulls_unrepresentable_signals(tmp_path: Path) -> None:
+    factor = "9" * 400
+    (tmp_path / "bus.dbc").write_text(
+        'VERSION ""\nNS_ :\nBS_:\nBU_: ECU\n'
+        "BO_ 291 Counter: 8 ECU\n"
+        ' SG_ value : 0|64@1- (1,0) [0|0] "" ECU\n\n'
+        "BO_ 292 Scaled: 8 ECU\n"
+        f' SG_ scaled : 0|63@1- ({factor},0) [0|0] "" ECU\n'
+        ' SG_ flag : 63|1@1+ (1,0) [0|1] "" ECU\n\n'
+        "BO_ 293 Floating: 5 ECU\n"
+        ' SG_ floating : 0|32@1+ (1,0) [0|0] "" ECU\n'
+        ' SG_ neighbor : 32|8@1+ (1,0) [0|255] "" ECU\n'
+        "SIG_VALTYPE_ 293 floating : 1;\n",
+        encoding="ascii",
+    )
+
+    safe = (1 << 53) - 1
+    wide_positive = (1 << 63) - 1
+    wide_negative = -(1 << 63) + 1
+    rows = [
+        ("0x123", number.to_bytes(8, "little", signed=True), {"value": expected})
+        for number, expected in [
+            (safe, safe), (-safe, -safe),
+            (safe + 1, str(safe + 1)), (-safe - 1, str(-safe - 1)),
+            (wide_positive, str(wide_positive)), (wide_negative, str(wide_negative)),
+        ]
+    ] + [
+        ("0x124", bytes.fromhex("01 00 00 00 00 00 00 80"), {"scaled": None, "flag": 1}),
+        ("0x124", bytes.fromhex("00 00 00 00 00 00 00 40"), {"scaled": None, "flag": 0}),
+        ("0x125", bytes.fromhex("00 00 80 7F 01"), {"floating": None, "neighbor": 1}),
+        ("0x125", bytes.fromhex("00 00 00 40 02"), {"floating": 2.0, "neighbor": 2}),
+    ]
+    path = tmp_path / "can_values.jsonl"
+    path.write_text("\n".join(
+        json.dumps({"id": aid, "extended": False, "data": payload.hex()})
+        for aid, payload, _ in rows
+    ))
+
+    cfg = PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True)
+    with TestClient(create_app(cfg, enable_watcher=False)) as client:
+        response = client.get("/api/artifacts/can", params={"path": path.name, "dbc": "bus.dbc"})
+    response.raise_for_status()
+    assert [(frame["arbitration_id"], frame["data_hex"], frame["decoded"]) for frame in response.json()["frames"]] == [
+        (aid, payload.hex(" ").upper(), expected) for aid, payload, expected in rows
+    ]
 
 
 def test_can_log_dbc_cache_observes_edits_that_preserve_mtime_and_size(tmp_path: Path) -> None:
@@ -1061,6 +2108,190 @@ def test_can_log_dbc_cache_observes_edits_that_preserve_mtime_and_size(tmp_path:
     dbc.write_text(text.replace("Montée", "Baisse"), encoding="cp1252")
     os.utime(dbc, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert rpm() == "Baisse"
+
+
+@pytest.mark.parametrize(
+    "change", ["rewrite", "replace", "switch", "disable", "enable", "remove", "directory", "invalid"],
+)
+def test_can_log_http_rejects_pagination_after_decoder_changes(tmp_path: Path, change: str) -> None:
+    log = tmp_path / "can.jsonl"
+    log.write_bytes(b'{"ts":1,"id":"0x123","extended":false,"dlc":4,"data":"e8035000"}\n' * 2)
+    dbc = tmp_path / "bus.dbc"
+    dbc.write_text(SAMPLE_DBC)
+    updated = SAMPLE_DBC.replace("RPM", "RPS")
+    cfg = PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True)
+
+    with TestClient(create_app(cfg, enable_watcher=False)) as client:
+        params = {"path": log.name, "limit": "1"}
+        if change != "enable":
+            params["dbc"] = dbc.name
+        first = client.get("/api/artifacts/can", params=params)
+        first.raise_for_status()
+        page = first.json()
+        assert page["frames"][0]["decoded"] == (None if change == "enable" else {"RPM": 1000, "Temp": 40})
+        pinned = {**params, "offset": "1", "revision": page["revision"]}
+        second = client.get("/api/artifacts/can", params=pinned)
+        second.raise_for_status()
+        assert second.json()["revision"] == page["revision"]
+        assert second.json()["frames"][0]["index"] == 1
+        assert second.json()["frames"][0]["decoded"] == page["frames"][0]["decoded"]
+
+        before = dbc.stat()
+        if change == "rewrite":
+            dbc.write_text(updated)
+            os.utime(dbc, ns=(before.st_atime_ns, before.st_mtime_ns))
+        elif change in ("replace", "switch"):
+            replacement = tmp_path / "another.dbc"
+            replacement.write_text(updated)
+            os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+            if change == "replace":
+                replacement.replace(dbc)
+            else:
+                pinned["dbc"] = replacement.name
+        elif change == "enable":
+            pinned["dbc"] = dbc.name
+        elif change == "disable":
+            del pinned["dbc"]
+        elif change == "remove":
+            dbc.unlink()
+        elif change == "directory":
+            dbc.unlink()
+            dbc.mkdir()
+        else:
+            dbc.write_text(SAMPLE_DBC + "\nBO_ invalid\n")
+
+        stale = client.get("/api/artifacts/can", params=pinned)
+        assert stale.status_code == 409
+        assert "DBC" in stale.json()["message"]
+        restart = {name: value for name, value in pinned.items() if name not in ("offset", "revision")}
+        fresh = client.get("/api/artifacts/can", params=restart)
+        if change in ("invalid", "remove", "directory"):
+            assert fresh.status_code == (404 if change == "remove" else 400)
+            del restart["dbc"]
+            fresh = client.get("/api/artifacts/can", params=restart)
+        fresh.raise_for_status()
+        decoded = fresh.json()["frames"][0]["decoded"]
+        if change in ("rewrite", "replace", "switch"):
+            assert decoded == {"RPS": 1000, "Temp": 40}
+        elif change == "enable":
+            assert decoded == {"RPM": 1000, "Temp": 40}
+        else:
+            assert decoded is None
+        assert fresh.json()["revision"] != page["revision"]
+
+
+@pytest.mark.parametrize("swap", ["root-before-dbc-open", "capture-parent", "dbc-parent"])
+def test_can_log_rechecks_log_and_decoder_paths_under_one_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap: str,
+) -> None:
+    root = tmp_path / "work"
+    capture = root / "captures" / "log.jsonl"
+    decoder = root / "definitions" / "bus.dbc"
+    capture.parent.mkdir(parents=True)
+    decoder.parent.mkdir()
+    row = '{"id":"0x123","extended":false,"data":"e8035000"}\n'
+    capture.write_text(row)
+    decoder.write_text(SAMPLE_DBC)
+    open_file = workspace.open_workspace_file_ro
+    swapped = False
+
+    def replace_during_open(directory, path, **kwargs):
+        nonlocal swapped
+        result = open_file(directory, path, **kwargs)
+        if swapped:
+            return result
+        if swap == "root-before-dbc-open" and path == "captures/log.jsonl":
+            root.rename(tmp_path / "retired")
+            capture.parent.mkdir(parents=True)
+            decoder.parent.mkdir()
+            capture.write_text(row)
+            # The held root must supply a valid DBC even if the new root has an invalid one.
+            decoder.write_text("not a DBC")
+        elif swap == "capture-parent" and path == "definitions/bus.dbc":
+            capture.parent.rename(tmp_path / "retired")
+            capture.parent.mkdir()
+            capture.write_text(row * 2)
+        elif swap == "dbc-parent" and path == "definitions/bus.dbc":
+            decoder.parent.rename(tmp_path / "retired")
+            decoder.parent.mkdir()
+            decoder.write_text(SAMPLE_DBC.replace("RPM", "RPS"))
+        else:
+            return result
+        swapped = True
+        return result
+
+    monkeypatch.setattr(workspace, "open_workspace_file_ro", replace_during_open)
+    cfg = PanelConfig(workspace=root, observe_only=True, disable_analysis=True)
+    with TestClient(create_app(cfg, enable_watcher=False)) as client:
+        response = client.get("/api/artifacts/can", params={
+            "path": "captures/log.jsonl", "dbc": "definitions/bus.dbc",
+        })
+    assert response.status_code == 409
+    assert "changed" in response.json()["message"]
+
+
+@pytest.mark.parametrize("extra", ["", "\n", " " * 140 + "\n"])
+def test_can_log_record_limit_counts_nonframes_and_overlong_fragments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: str,
+) -> None:
+    monkeypatch.setattr(workspace, "_MAX_CAN_LOG_RECORD_READS", 4)
+    monkeypatch.setattr(workspace, "MAX_CAN_LINE_BYTES", 72)
+    path = tmp_path / "log.jsonl"
+    prefix = '{"id":"0x123","extended":false,"data":"01"}\n' + " " * 140 + "\n" + "not JSON\n"
+    path.write_text(prefix + extra)
+    cfg = PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True)
+    with TestClient(create_app(cfg, enable_watcher=False)) as client:
+        response = client.get("/api/artifacts/can", params={"path": path.name, "arb_id": "0x123"})
+        if extra:
+            assert response.status_code == 413
+            assert "record-read limit" in response.json()["message"]
+        else:
+            page = response.raise_for_status().json()
+            assert page["total_frames"] == page["total_matched"] == 1
+            assert [frame["data_hex"] for frame in page["frames"]] == ["01"]
+
+
+def test_can_log_rejects_files_over_pagination_size_limit(tmp_path: Path) -> None:
+    path = tmp_path / "log.jsonl"
+    with path.open("wb") as log:
+        log.truncate(128 * 1024 * 1024 + 1)
+    cfg = PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True)
+    with TestClient(create_app(cfg, enable_watcher=False)) as client:
+        response = client.get("/api/artifacts/can", params={"path": path.name})
+    assert response.status_code == 413
+    assert "128 MiB" in response.json()["message"]
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["cold-load", "cached-decode"])
+def test_can_log_rejects_dbc_edits_during_a_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: bool
+) -> None:
+    log = tmp_path / "can.jsonl"
+    log.write_bytes(b'{"ts":1,"id":"0x123","extended":false,"dlc":4,"data":"e8035000"}\n')
+    dbc = tmp_path / "bus.dbc"
+    dbc.write_text(SAMPLE_DBC)
+    before = dbc.stat()
+    options = {"dbc_rel_path": dbc.name, "limit": 1}
+    if cached:
+        read_can_log(tmp_path, log.name, **options)
+        target = "_scan_can_page"
+    else:
+        target = "_read_file_version"
+    original = getattr(workspace, target)
+
+    def edit_dbc_during_read(*args, **kwargs):
+        dbc.write_text(SAMPLE_DBC.replace("RPM", "RPS"))
+        os.utime(dbc, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace, target, edit_dbc_during_read)
+        with pytest.raises(WorkspaceAccessError, match="changed while being read") as stale:
+            read_can_log(tmp_path, log.name, **options)
+        assert stale.value.status_code == 409
+
+    page = read_can_log(tmp_path, log.name, **options)
+    assert page["frames"][0]["decoded"] == {"RPS": 1000, "Temp": 40}
 
 
 def test_dbc_upload_and_decode_both_reject_duplicate_ids(tmp_path: Path) -> None:
@@ -1100,9 +2331,11 @@ def test_can_log_api_reads_transmit_and_uds_rows_and_ignores_invalid_timestamps(
     (tmp_path / "can_tx.jsonl").write_text(
         '{"id":"0x123","extended":false,"rtr":false,"data":"e8035000",'
         '"submitted":true,"submission_indeterminate":false}\n'
+        '{"id":"0X123","extended":false,"rtr":true,"dlc":4,"data":""}\n'
     )
     (tmp_path / "uds.jsonl").write_text(
         '{"ts":1.5,"dir":"rx","id":"0x7E8","extended":false,"dlc":3,"data":"026201"}\n'
+        '{"ts":2.0,"dir":"rx","id":"0x7E8","extended":false,"data":"0262"}\n'
         '{"ts":NaN,"dir":"rx","id":"0x7E8","extended":false,"dlc":3,"data":"026201"}\n'
         '{"ts":1e999,"dir":"rx","id":"0x7E8","extended":false,"dlc":3,"data":"026201"}\n'
     )
@@ -1120,11 +2353,17 @@ def test_can_log_api_reads_transmit_and_uds_rows_and_ignores_invalid_timestamps(
     assert tx.json()["frames"] == [{
         "index": 0, "timestamp": None, "arbitration_id": "0x123", "extended": False, "rtr": False,
         "dlc": 4, "data_hex": "E8 03 50 00", "decoded": {"RPM": 1000, "Temp": 40},
+    }, {
+        "index": 1, "timestamp": None, "arbitration_id": "0X123", "extended": False, "rtr": True,
+        "dlc": 4, "data_hex": "", "decoded": None,
     }]
-    assert uds.json()["total_frames"] == 1
+    assert uds.json()["total_frames"] == 2
     assert uds.json()["frames"] == [{
         "index": 0, "timestamp": 1.5, "arbitration_id": "0x7E8", "extended": False, "rtr": False,
         "dlc": 3, "data_hex": "02 62 01", "decoded": None,
+    }, {
+        "index": 1, "timestamp": 2.0, "arbitration_id": "0x7E8", "extended": False, "rtr": False,
+        "dlc": 2, "data_hex": "02 62", "decoded": None,
     }]
 
 
@@ -1134,8 +2373,8 @@ def test_can_log_http_rejects_truncated_open_snapshot(tmp_path: Path, monkeypatc
     path.write_text(row * 2)
     open_artifact = workspace.open_workspace_file_ro
 
-    def open_then_truncate(root: Path, rel: str):
-        opened = open_artifact(root, rel)
+    def open_then_truncate(directory: Path, rel: str, **kwargs):
+        opened = open_artifact(directory, rel, **kwargs)
         path.write_text(row)
         return opened
 
@@ -1198,8 +2437,9 @@ def test_audit_tailer_and_latch_grouping(tmp_path: Path) -> None:
     assert snap["latched"] is True
     assert snap["latched_ids"] == [aid2]
     assert snap["unresolved_ids"] == [aid2]
-    assert snap["transactions"][0]["invocations"] == []
-    assert snap["transactions"][1]["invocations"] == lines[1]["invocations"]
+    assert [tx["audit_id"] for tx in snap["transactions"]] == [aid2, aid1]
+    assert json.loads(tailer.transaction_json(aid2))["invocations"] == []
+    assert json.loads(tailer.transaction_json(aid1))["invocations"] == lines[1]["invocations"]
 
     # Append operator_cleared line and verify incremental tail clears latch
     cleared_rec = {
@@ -1240,6 +2480,54 @@ def test_audit_tailer_and_latch_grouping(tmp_path: Path) -> None:
     assert orphan["latched"] is True
     assert orphan["ledger_exists"] is False
     assert orphan["transactions"] == []
+
+
+def test_audit_transaction_revision_tracks_its_own_phases_and_marker(tmp_path: Path) -> None:
+    tailer = ReadOnlyAuditTailer(tmp_path)
+    ledger = tailer.ledger_path
+    ledger.parent.mkdir()
+    first_id = "11111111-1111-4111-8111-111111111111"
+    other_id = "22222222-2222-4222-8222-222222222222"
+
+    def append(audit_id: str, *phases: str) -> None:
+        with ledger.open("a") as stream:
+            for phase in phases:
+                stream.write(json.dumps({"audit_id": audit_id, "phase": phase}) + "\n")
+
+    def revisions() -> tuple[int, dict[str, int]]:
+        page = json.loads(tailer.snapshot_json())
+        detail = json.loads(tailer.transaction_json(first_id))
+        per_tx = {row["audit_id"]: row["tx_revision"] for row in page["transactions"]}
+        assert (detail["epoch"], detail["revision"], detail["tx_revision"]) == (
+            page["epoch"], page["revision"], per_tx[first_id],
+        )
+        return page["revision"], per_tx
+
+    append(first_id, "started", "completed")
+    first_revision, per_tx = revisions()
+    assert per_tx == {first_id: first_revision}
+
+    append(other_id, "started", "completed")
+    second_revision, per_tx = revisions()
+    assert second_revision > first_revision
+    assert per_tx == {first_id: first_revision, other_id: second_revision}
+
+    append(first_id, "operator_cleared")
+    phase_revision, per_tx = revisions()
+    assert phase_revision > second_revision
+    assert per_tx == {first_id: phase_revision, other_id: second_revision}
+    assert json.loads(tailer.transaction_json(first_id))["phases"] == ["started", "completed", "operator_cleared"]
+
+    marker = ledger.parent / f".write_audit.outstanding.{first_id}"
+    marker.touch()
+    marked_revision, per_tx = revisions()
+    assert marked_revision > phase_revision
+    assert per_tx == {first_id: marked_revision, other_id: second_revision}
+    marker.unlink()
+    cleared_revision, per_tx = revisions()
+    assert cleared_revision > marked_revision
+    assert per_tx == {first_id: cleared_revision, other_id: second_revision}
+    assert revisions() == (cleared_revision, per_tx)
 
 
 def test_audit_marker_cache_tracks_renames_and_directory_replacement(tmp_path: Path) -> None:
@@ -1360,9 +2648,9 @@ async def test_audit_history_in_flight_does_not_overwrite_new_revision(
             resume.set()
 
     (old_tx,) = json.loads(original.result())["transactions"]
-    assert old_tx["phases"] == ["started"]
+    assert old_tx["status"] == "started"
     (current_tx,) = json.loads(tailer.snapshot_json())["transactions"]
-    assert current_tx["phases"] == ["started", "completed"]
+    assert current_tx["status"] == "completed"
 
 
 @pytest.mark.parametrize("interruption", ["io_error", "directory_change"])
@@ -1488,7 +2776,8 @@ def test_audit_tail_carries_partial_rows_and_discards_an_oversized_line_once(
     snap = json.loads(tailer.snapshot_json())
     assert snap["total_records"] == 2 and snap["malformed_lines"] == 1
     assert snap["incomplete_trailing_line"] is False
-    assert snap["transactions"][0]["phases"] == ["started", "completed"]
+    detail = json.loads(tailer.transaction_json(snap["transactions"][0]["audit_id"]))
+    assert detail["phases"] == ["started", "completed"]
     assert snap["latched"] is True
 
 
@@ -1566,12 +2855,14 @@ def test_audit_tail_rebuilds_after_same_inode_truncate_and_regrow(tmp_path: Path
     assert snap["total_records"] == 2 and snap["malformed_lines"] == 0
     assert snap["latched"] is False
     (transaction,) = json.loads(tailer.snapshot_json())["transactions"]
-    assert transaction["audit_id"] == new_id and transaction["phases"] == ["started", "completed"]
+    assert transaction["audit_id"] == new_id and transaction["status"] == "completed"
+    assert json.loads(tailer.transaction_json(new_id))["phases"] == ["started", "completed"]
 
 
 @pytest.mark.parametrize("during_scan", [False, True])
-def test_audit_detects_growth_with_an_overwritten_head_and_unchanged_tail(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_scan: bool
+@pytest.mark.parametrize("position", ["head", "middle"])
+def test_audit_detects_growth_with_rewritten_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_scan: bool, position: str
 ) -> None:
     tailer = ReadOnlyAuditTailer(tmp_path)
     ledger = tailer.ledger_path
@@ -1581,15 +2872,17 @@ def test_audit_detects_growth_with_an_overwritten_head_and_unchanged_tail(
         audit_id = f"11111111-1111-4111-8111-{index:012x}"
         return json.dumps({"audit_id": audit_id, "phase": phase, "note": note}).encode().ljust(160) + b"\n"
 
-    old_head, new_head = row(1, "latched"), row(2)
+    middle = position == "middle"
+    old_row, new_row = (row(1), row(2, "latched")) if middle else (row(1, "latched"), row(2))
+    retained_head = row(6, note="head" * 100) if middle else b""
     retained_tail = row(3, note="unchanged" * 64)
     appended = row(4)
-    ledger.write_bytes(old_head + retained_tail)
+    ledger.write_bytes(retained_head + old_row + retained_tail)
     before = ledger.stat()
     _, initial = tailer.summary()
-    assert initial["latched"] is True and initial["total_records"] == 2
+    assert initial["latched"] is not middle and initial["total_records"] == (3 if middle else 2)
 
-    replacement = new_head + retained_tail + appended
+    replacement = retained_head + new_row + retained_tail + appended
     if during_scan:
         with ledger.open("ab") as writer:
             writer.write(appended)
@@ -1603,16 +2896,18 @@ def test_audit_detects_growth_with_an_overwritten_head_and_unchanged_tail(
         with monkeypatch.context() as patch:
             patch.setattr(audit_tail, "_read_audit_delta", rewrite_after_read)
             _, retrying = tailer.summary()
-        assert retrying["read_unavailable"] is True and retrying["total_records"] == 2
+        assert retrying["read_unavailable"] and retrying["latched"]
+        assert retrying["total_records"] == initial["total_records"]
+        assert retrying["latched_ids"] == initial["latched_ids"]
     else:
         ledger.write_bytes(replacement)
 
     after = ledger.stat()
     assert after.st_ino == before.st_ino and after.st_size > before.st_size
     recovered = json.loads(tailer.snapshot_json())
-    assert recovered["latched"] is False and recovered["read_unavailable"] is False
-    assert recovered["total_records"] == (4 if during_scan else 3)
-    assert recovered["latched_ids"] == []
+    assert recovered["latched"] is middle and recovered["read_unavailable"] is False
+    assert recovered["total_records"] == initial["total_records"] + (2 if during_scan else 1)
+    assert recovered["latched_ids"] == (["11111111-1111-4111-8111-000000000002"] if middle else [])
 
 
 def test_wire_json_nesting_limit_at_shortest_container_input() -> None:
@@ -1647,16 +2942,92 @@ def test_audit_http_skips_unserializable_rows_and_preserves_corrupt_marker_signa
     )
     with TestClient(app) as client:
         response = client.get("/api/audit")
+        audit_id = "11111111-1111-4111-8111-111111111111"
+        detail = client.get(f"/api/audit/{audit_id}").raise_for_status().json()
+        record = client.get(f"/api/audit/{audit_id}?record=0").raise_for_status().json()
         status = client.get("/api/status").json()["audit_summary"]
     response.raise_for_status()
     assert response.headers["cache-control"] == "no-store"
     snapshot = response.json()
     assert snapshot["malformed_lines"] == len(malformed)
     assert snapshot["total_records"] == 1
-    assert snapshot["transactions"][0]["note"] == "ok \U0001f642"
-    assert snapshot["transactions"][0]["records"][0]["payload"] == int(big)
+    assert detail["note"] == "ok \U0001f642" and detail["revision"] == snapshot["revision"]
+    assert record["record"]["payload"] == int(big) and record["total_records"] == 1
     assert snapshot["latched"] is True and snapshot["outstanding_markers"] == [r"\udcff"]
     assert status["latched"] is True and status["malformed_lines"] == len(malformed)
+
+
+def test_audit_http_pages_compact_rows_without_hiding_older_matches(tmp_path: Path) -> None:
+    directory = tmp_path / ".audit"
+    directory.mkdir()
+    ledger = directory / "write_audit.jsonl"
+    ids = [f"00000000-0000-4000-8000-{n:012x}" for n in range(137)]
+    oldest = {"audit_id": ids[0], "phase": "denied", "tool": "early", "error": "BÜS"}
+    with ledger.open("w") as fh:
+        fh.write(json.dumps(oldest) + "\n")
+        for audit_id in ids[1:]:
+            fh.write(json.dumps({
+                "audit_id": audit_id, "phase": "denied", "tool": "later",
+                "target": {"transcript": "x" * 16384}, "error": ids[0],
+            }) + "\n")
+    marker = directory / f".write_audit.outstanding.{ids[0]}"
+    marker.touch()
+    app = create_app(
+        PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False
+    )
+    with TestClient(app) as client:
+        response = client.get("/api/audit").raise_for_status()
+        first = response.json()
+        second = client.get("/api/audit?offset=50").raise_for_status().json()
+        last = client.get("/api/audit?offset=100").raise_for_status().json()
+        assert first["total_matched"] == first["total_transactions"] == 137
+        assert first["unresolved_ids"] == [ids[0]] and first["latched"]
+        assert len(response.content) < 32_768 and response.headers["cache-control"] == "no-store"
+        assert [page["offset"] for page in (first, second, last)] == [0, 50, 100]
+        assert [tx["audit_id"] for page in (first, second, last) for tx in page["transactions"]] == ids[::-1]
+
+        for q in ("büS", "EARLY", ids[0].upper()):
+            hit = client.get("/api/audit", params={"q": q, "phase": "denied"}).raise_for_status().json()
+            assert hit["total_matched"] == 1
+            (tx,) = hit["transactions"]
+            assert tx["audit_id"] == ids[0] and tx["outstanding_marker"]
+        assert client.get("/api/audit?phase=completed").raise_for_status().json()["total_matched"] == 0
+        for params in ({"limit": 101}, {"limit": 0}, {"offset": -1}, {"q": "x" * 201}):
+            assert client.get("/api/audit", params=params).status_code == 422
+
+        ledger.write_text(json.dumps(oldest) + "\n")
+        replacement = client.get("/api/audit?offset=100").raise_for_status().json()
+        assert replacement["revision"] > first["revision"]
+        assert replacement["offset"] == 0 and replacement["total_matched"] == 1
+        detail = client.get(f"/api/audit/{ids[0]}").raise_for_status().json()
+        assert (detail["epoch"], detail["revision"], detail["error"]) == (
+            replacement["epoch"], replacement["revision"], oldest["error"]
+        )
+        assert client.get(f"/api/audit/{ids[-1]}").status_code == 404
+
+
+def test_audit_http_keeps_older_phase_records_addressable_individually(tmp_path: Path) -> None:
+    audit_id = "11111111-1111-4111-8111-111111111111"
+    ledger = ReadOnlyAuditTailer(tmp_path).ledger_path
+    ledger.parent.mkdir()
+    first = {"audit_id": audit_id, "phase": "started", "payload": "original evidence"}
+    with ledger.open("w") as fh:
+        fh.write(json.dumps(first) + "\n")
+        for _ in range(40):
+            fh.write(json.dumps({"audit_id": audit_id, "phase": "operator_cleared"}) + "\n")
+    app = create_app(
+        PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False
+    )
+    with TestClient(app) as client:
+        url = f"/api/audit/{audit_id}"
+        detail = client.get(url).raise_for_status().json()
+        oldest = client.get(f"{url}?record=0").raise_for_status().json()
+        newest = client.get(f"{url}?record=40").raise_for_status().json()
+        assert client.get(f"{url}?record=41").status_code == 404
+        assert client.get(f"{url}?record=-1").status_code == 422
+    assert detail["total_records"] == 41 and detail["phases"] == ["operator_cleared"] * 32
+    assert oldest["record"] == first and oldest["revision"] == detail["revision"]
+    assert newest["record"]["phase"] == "operator_cleared" and newest["total_records"] == 41
 
 
 def test_audit_tailer_does_not_wait_for_a_fifo_writer(tmp_path: Path) -> None:
@@ -1713,13 +3084,18 @@ async def test_audit_sse_reports_changes_already_seen_by_an_http_reader(
 
     epoch = tailer.summary()[1]["epoch"]
     previous_revision = 0
-    for latched, unavailable in ((True, False), (False, False), (True, True), (False, False)):
-        event, payload = queue.get_nowait().splitlines()[:2]
-        assert event == "event: audit_append"
-        summary = json.loads(payload.removeprefix("data: "))["summary"]
+    for index, (latched, unavailable) in enumerate(((True, False), (False, False), (True, True), (False, False))):
+        frame = queue.get_nowait()
+        assert frame is not None
+        event, payload = frame.splitlines()[:2]
+        assert event == b"event: audit_append"
+        summary = json.loads(payload.removeprefix(b"data: "))["summary"]
         assert summary["latched"] is latched and summary["read_unavailable"] is unavailable
         assert summary["epoch"] == epoch and summary["revision"] > previous_revision
         previous_revision = summary["revision"]
+        if index == 0:
+            attached = queue.get_nowait()
+            assert attached is not None and attached.startswith(b"event: artifact_changed\n")
     assert queue.empty()
 
 
@@ -1759,8 +3135,8 @@ async def test_bridge_publishes_audit_latch_on_upstream_failure(tmp_path: Path, 
         for event in ("op_started", "op_finished", "status"):
             frame = await queue.get()
             assert frame is not None
-            assert frame.startswith(f"event: {event}\n")
-        summary = json.loads(frame.split("\ndata: ", 1)[1])["audit_summary"]
+            assert frame.startswith(f"event: {event}\n".encode())
+        summary = json.loads(frame.split(b"\ndata: ", 1)[1])["audit_summary"]
         assert summary["latched"] and summary["latched_ids"] == [audit_id]
         assert summary["revision"] > before["audit_summary"]["revision"]
 
@@ -1788,6 +3164,113 @@ def test_mcp_rejects_invalid_utf8_json_and_request_envelopes(tmp_path: Path) -> 
             assert response.json()["error"]["code"] == code, raw
             assert "mcp-session-id" not in response.headers
         assert client.get("/api/status").json()["mcp_sessions"] == []
+
+
+def test_mcp_validates_client_responses_and_notification_envelopes(tmp_path: Path) -> None:
+    app = create_app(PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False)
+    base = {"jsonrpc": "2.0"}
+    error = {"code": -32603, "message": "fixture error"}
+    with TestClient(app) as client:
+        init = {**base, "id": 1, "method": "initialize", "params": MCP_INITIALIZE_PARAMS}
+        session_id = client.post("/mcp", json=init).headers["mcp-session-id"]
+        headers = {"Mcp-Session-Id": session_id}
+        for fields in [
+            {"id": 2, "result": {}},
+            {"id": "reply", "error": error},
+            {"error": error},
+            {"method": "notifications/initialized", "params": {"_meta": {}}},
+        ]:
+            response = client.post("/mcp", headers=headers, json=base | fields)
+            assert response.status_code == 202 and not response.content
+        for fields in [
+            {"id": 2, "result": {}, "error": error},
+            {"id": 2, "result": []},
+            {"result": {}},
+            {"id": 2, "result": {}, "params": {}},
+            {"error": {"message": "missing code"}},
+            {"error": {"code": -32603}},
+            {"error": error | {"code": True}},
+            {"error": error | {"code": "-32603"}},
+            {"error": error | {"message": 7}},
+            {"id": 3, "method": "ping", "result": {}},
+            {"id": 3, "method": "notifications/initialized"},
+            {"method": "notifications/initialized", "params": {"_meta": []}},
+            {"method": "initialize", "params": MCP_INITIALIZE_PARAMS},
+        ]:
+            assert client.post("/mcp", headers=headers, json=base | fields).status_code == 400, fields
+        assert [row["session_id"] for row in client.get("/api/status").json()["mcp_sessions"]] == [session_id]
+
+
+def test_mcp_version_negotiation_and_singleton_transport_headers(tmp_path: Path) -> None:
+    app = create_app(PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False)
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize"}
+    ping = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+    with TestClient(app) as client:
+        for override in [
+            {"protocolVersion": 20251125},
+            {"protocolVersion": True},
+            {"protocolVersion": ""},
+            {"capabilities": {"roots": {"listChanged": "true"}}},
+            {"task": {}},
+        ]:
+            response = client.post("/mcp", json=init | {"params": MCP_INITIALIZE_PARAMS | override})
+            assert response.status_code == 400 and response.json()["error"]["code"] == -32602
+        for offered, expected in [("2025-06-18", "2025-06-18"), ("2099-01-01", "2025-11-25")]:
+            response = client.post("/mcp", json=init | {"params": MCP_INITIALIZE_PARAMS | {"protocolVersion": offered}})
+            assert response.raise_for_status().json()["result"]["protocolVersion"] == expected
+            session_id = response.headers["mcp-session-id"]
+            headers = [("Mcp-Session-Id", session_id), ("MCP-Protocol-Version", expected)]
+            assert client.post("/mcp", headers=headers[:1], json=ping).status_code == 200
+            for extra in [headers[0], headers[1], ("MCP-Protocol-Version", "2025-03-26")]:
+                ambiguous = [*headers, extra]
+                assert client.post("/mcp", headers=ambiguous, json=ping).status_code == 400
+                assert client.get("/mcp", headers=ambiguous).status_code == 400
+                assert client.delete("/mcp", headers=ambiguous).status_code == 400
+            assert client.get("/mcp", headers=headers).status_code == 405
+            assert client.delete("/mcp", headers=headers).status_code == 204
+            assert client.post("/mcp", headers=headers, json=ping).status_code == 404
+        duplicate_versions = [("MCP-Protocol-Version", "2025-11-25")] * 2
+        assert client.post(
+            "/mcp", headers=duplicate_versions, json=init | {"params": MCP_INITIALIZE_PARAMS},
+        ).status_code == 400
+        assert client.get("/api/status").json()["mcp_sessions"] == []
+
+
+def test_mcp_task_augmentation_does_not_dispatch_as_a_normal_call(tmp_path: Path) -> None:
+    upstream_session = FakeMcpSession(tmp_path)
+    app = create_app(
+        PanelConfig(workspace=tmp_path, disable_analysis=True), session_override=upstream_session, enable_watcher=False,
+    )
+    with TestClient(app) as client:
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": MCP_INITIALIZE_PARAMS}
+        headers = {"Mcp-Session-Id": client.post("/mcp", json=init).headers["mcp-session-id"]}
+        params = {"name": "capture_serial", "arguments": {"task": "ordinary argument"}}
+        call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call"}
+        prior_calls = upstream_session.calls.copy()
+        response = client.post("/mcp", headers=headers, json=call | {"params": params | {"task": {}}})
+        assert response.json()["error"]["code"] == -32601
+        assert upstream_session.calls == prior_calls
+        # Explicit null optional fields from non-omitting serializers remain valid.
+        null_task = client.post("/mcp", headers=headers, json=call | {"params": params | {"task": None}}).json()
+        assert null_task["result"]["structuredContent"]["args"] == params["arguments"]
+        cancel_nulls = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": 99, "reason": None, "_meta": None},
+            },
+        )
+        assert cancel_nulls.status_code == 202
+        null_id_error = client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "client error"}},
+        )
+        assert null_id_error.status_code == 202
+        normal = client.post("/mcp", headers=headers, json=call | {"params": params}).json()
+        assert normal["result"]["structuredContent"]["args"] == params["arguments"]
 
 
 def test_mcp_session_lifecycle_and_eviction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1957,9 +3440,9 @@ def test_bridge_api_mcp_proxy_and_csrf_guards(tmp_path: Path) -> None:
         with pytest.MonkeyPatch.context() as patch:
             open_artifact = workspace.open_workspace_file_ro
 
-            def shorten_before_read(root: Path, rel: str):
-                opened = open_artifact(root, rel)
-                (root / rel).write_bytes(b"FIRST")
+            def shorten_before_read(directory: Path, rel: str, **kwargs):
+                opened = open_artifact(directory, rel, **kwargs)
+                (directory / rel).write_bytes(b"FIRST")
                 return opened
 
             patch.setattr(workspace, "open_workspace_file_ro", shorten_before_read)
@@ -1990,10 +3473,11 @@ def test_bridge_api_mcp_proxy_and_csrf_guards(tmp_path: Path) -> None:
         assert post_tx["error_code"] == "post_transmit_error"
         assert post_tx["audit_id"] == "11111111-2222-4333-8444-555555555555"
 
-        # Unregistered write tool refused
-        denied = client.post("/api/tools/erase_spi_flash_chip", json={"arguments": {}}).json()
-        assert denied["ok"] is False
-        assert denied["error_code"] == "write_not_permitted"
+        # Unregistered write tools use the same capability registry as the approval gate.
+        for tool in ("erase_spi_flash_chip", "uds_sweep_dids"):
+            denied = client.post(f"/api/tools/{tool}", json={"arguments": {}}).json()
+            assert denied["ok"] is False
+            assert denied["error_code"] == "write_not_permitted"
 
         # Cross-origin CSRF refusal on LAN (/api/* AND /mcp)
         csrf = client.post(
@@ -2217,12 +3701,18 @@ class FakeAnalysisSession:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.fail_transport = False
         self.tools = [
-            _FakeTool("scan_entropy", "Scan firmware entropy", {"type": "object", "properties": {}}),
-            _FakeTool("run_analysis_python", "Run sandboxed python", {"type": "object", "properties": {}}),
+            Tool(
+                name="scan_entropy", description="Scan firmware entropy",
+                inputSchema={"type": "object", "properties": {}},
+            ),
+            Tool(
+                name="run_analysis_python", description="Run sandboxed python",
+                inputSchema={"type": "object", "properties": {}},
+            ),
         ]
 
-    async def list_tools(self) -> _FakeToolsResp:
-        return _FakeToolsResp(self.tools)
+    async def list_tools(self) -> ListToolsResult:
+        return ListToolsResult(tools=self.tools)
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
         self.calls.append((name, arguments))
@@ -2239,6 +3729,149 @@ class FakeAnalysisSession:
             )
         data = {"tool": name, "entropy_avg": 7.91, "args": arguments}
         return CallToolResult(content=[TextContent(type="text", text=json.dumps(data))], structuredContent=data)
+
+
+@pytest.mark.parametrize("channel", ["hardware", "analysis", "resource"])
+async def test_mcp_capacity_keeps_forwarded_sessions_until_upstream_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str
+) -> None:
+    monkeypatch.setattr(events, "_MAX_MCP_SESSIONS", 2)
+    monkeypatch.setattr(events, "_MAX_MCP_PENDING_PER_SESSION", 1)
+    monkeypatch.setattr(events, "_MAX_MCP_PENDING_REQUESTS", 2)
+    entered = asyncio.Queue[int]()
+    releases = [asyncio.Event(), asyncio.Event()]
+    started = 0
+
+    async def block() -> None:
+        nonlocal started
+        index = started
+        started += 1
+        entered.put_nowait(index)
+        await releases[index].wait()
+
+    class SlowHardware(FakeMcpSession):
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
+            if name == "capture_serial":
+                await block()
+            return await super().call_tool(name, arguments)
+
+        async def read_resource(self, uri: AnyUrl) -> ReadResourceResult:
+            await block()
+            return await super().read_resource(uri)
+
+    class SlowAnalysis(FakeAnalysisSession):
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
+            await block()
+            return await super().call_tool(name, arguments)
+
+    app = create_app(
+        PanelConfig(workspace=tmp_path, disable_analysis=channel != "analysis"),
+        session_override=SlowHardware(tmp_path),
+        analysis_session_override=SlowAnalysis() if channel == "analysis" else None,
+        enable_watcher=False,
+    )
+    init = {"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": MCP_INITIALIZE_PARAMS}
+    ping = {"jsonrpc": "2.0", "id": "ping", "method": "ping"}
+    if channel == "resource":
+        call = {"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"uri": "bench://config"}}
+    else:
+        tool = "scan_entropy" if channel == "analysis" else "capture_serial"
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool}}
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client,
+        asyncio.timeout(3),
+    ):
+        async def initialize() -> dict[str, str]:
+            response = await client.post("/mcp", json=init)
+            assert response.status_code == 200
+            return {"Mcp-Session-Id": response.headers["mcp-session-id"]}
+
+        oldest = await initialize()
+        async with asyncio.TaskGroup() as calls:
+            try:
+                first = calls.create_task(client.post("/mcp", headers=oldest, json=call))
+                assert await entered.get() == 0
+                conflict = await client.post("/mcp", headers=oldest, json=call)
+                assert conflict.status_code == 409 and conflict.json()["error"]["code"] == -32600
+                conflict = await client.post("/mcp", headers=oldest, json={**ping, "id": 1})
+                assert conflict.status_code == 409
+                assert (await client.post("/mcp", headers=oldest, json={**ping, "id": "1"})).status_code == 200
+                busy = await client.post("/mcp", headers=oldest, json={**call, "id": 2})
+                assert busy.status_code == 503 and busy.headers["retry-after"] == "1"
+                idle = await initialize()
+                newer = await initialize()
+                assert (await client.post("/mcp", headers=idle, json=ping)).status_code == 404
+
+                second = calls.create_task(client.post("/mcp", headers=newer, json=call))
+                assert await entered.get() == 1
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                assert (await client.post("/mcp", headers=oldest, json=call)).status_code == 409
+                full = await client.post("/mcp", json=init)
+                assert full.status_code == 503 and full.headers["retry-after"] == "1"
+                assert "mcp-session-id" not in full.headers
+                assert (await client.post("/mcp", headers=oldest, json=ping)).status_code == 200
+
+                releases[1].set()
+                result = await second
+                assert result.status_code == 200 and not result.json()["result"].get("isError", False)
+                assert (await client.post("/mcp", headers=newer, json={**ping, "id": 1})).status_code == 200
+                await initialize()
+                assert (await client.post("/mcp", headers=newer, json=ping)).status_code == 404
+                assert (await client.post("/mcp", headers=oldest, json=ping)).status_code == 200
+            finally:
+                for release in releases:
+                    release.set()
+
+
+async def test_mcp_global_capacity_counts_work_after_session_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(events, "_MAX_MCP_PENDING_REQUESTS", 1)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class SlowHardware(FakeMcpSession):
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
+            if name == "capture_serial":
+                entered.set()
+                await release.wait()
+            return await super().call_tool(name, arguments)
+
+    app = create_app(
+        PanelConfig(workspace=tmp_path, disable_analysis=True),
+        session_override=SlowHardware(tmp_path),
+        enable_watcher=False,
+    )
+    init = {"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": MCP_INITIALIZE_PARAMS}
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "capture_serial"}}
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client,
+        asyncio.timeout(3),
+        asyncio.TaskGroup() as tasks,
+    ):
+        async def initialize() -> dict[str, str]:
+            response = await client.post("/mcp", json=init)
+            return {"Mcp-Session-Id": response.headers["mcp-session-id"]}
+
+        first, second = await initialize(), await initialize()
+        pending = tasks.create_task(client.post("/mcp", headers=first, json=call))
+        try:
+            await entered.wait()
+            assert (await client.delete("/mcp", headers=first)).status_code == 204
+            busy = await client.post("/mcp", headers=second, json=call)
+            assert busy.status_code == 503 and busy.headers["retry-after"] == "1"
+            release.set()
+            assert not (await pending).json()["result"].get("isError", False)
+            invalid = await client.post("/mcp", headers=second, json={**call, "params": {}})
+            assert invalid.json()["error"]["code"] == -32602
+            retried = await client.post("/mcp", headers=second, json=call)
+            assert retried.status_code == 200 and not retried.json()["result"].get("isError", False)
+        finally:
+            release.set()
 
 
 async def test_bridge_cancelled_inventory_waiter_does_not_restart_census(tmp_path: Path) -> None:
@@ -2293,7 +3926,7 @@ async def test_bridge_keeps_operation_visible_until_upstream_or_stop(tmp_path: P
                 await block()
             return await super().call_tool(name, arguments)
 
-        async def read_resource(self, uri: str) -> _FakeReadResourceResp:
+        async def read_resource(self, uri: AnyUrl) -> ReadResourceResult:
             await block()
             return await super().read_resource(uri)
 
@@ -2422,9 +4055,9 @@ async def test_reconnect_waits_for_cancelled_stdio_attempt_to_exit(
             await release.wait()
 
     class SlowDiscovery(FakeMcpSession):
-        async def list_tools(self) -> _FakeToolsResp:
+        async def list_tools(self) -> ListToolsResult:
             await delay()
-            return _FakeToolsResp([_FakeTool("obsolete", "", {})])
+            return ListToolsResult(tools=[Tool(name="obsolete", inputSchema={})])
 
     class SlowResourceDiscovery(FakeMcpSession):
         async def list_resources(self) -> _FakeResourcesResp:
@@ -2432,7 +4065,7 @@ async def test_reconnect_waits_for_cancelled_stdio_attempt_to_exit(
             raise RuntimeError("abandoned resource discovery failed")
 
     @asynccontextmanager
-    async def launch(_spec, _stop_event):
+    async def launch(_spec, _stop_event, _closing):
         nonlocal launches, old_runner
         launches += 1
         if launches == 1:
@@ -2471,28 +4104,51 @@ async def test_reconnect_waits_for_cancelled_stdio_attempt_to_exit(
 
 
 @pytest.mark.parametrize("channel", ["hardware", "analysis"])
-@pytest.mark.parametrize("outcome", ["complete", "repeated_cursor", "closed"])
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        ("complete", None),
+        ("repeated_cursor", "repeated a pagination cursor"),
+        ("closed", "catalog discovery: stdio stream closed"),
+        ("duplicate", "duplicate tool names"),
+        ("page_limit", "exceeded 3 pages"),
+        ("entry_limit", "exceeded 3 catalog entries"),
+    ],
+)
 async def test_bridge_discovery_paginates_or_fails_without_partial_tools(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str, outcome: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str, outcome: str, expected: str | None,
 ) -> None:
     cmd = shlex.join((sys.executable, "-c", "pass"))
     app = create_app(PanelConfig(workspace=tmp_path, mcp_cmd=cmd, analysis_cmd=cmd), enable_watcher=False)
     is_hardware = channel == "hardware"
     bridge = app.state.bridge if is_hardware else app.state.analysis_bridge
+    monkeypatch.setattr(upstream, "_MAX_DISCOVERY_PAGES", 3)
+    monkeypatch.setattr(upstream, "_MAX_DISCOVERY_ENTRIES", 3)
+    launches = 0
 
     @asynccontextmanager
-    async def launch(_spec, stopped):
+    async def launch(_spec, stopped, _closing):
+        nonlocal launches
+        launches += 1
+        result = outcome if launches == 1 else "complete"
+
         class PagedSession(FakeMcpSession):
-            async def list_tools(self, *, params: PaginatedRequestParams | None = None) -> _FakeToolsResp:
+            async def list_tools(self, *, params: PaginatedRequestParams | None = None) -> ListToolsResult:
                 cursor = None if params is None else params.cursor
                 if cursor is None:
-                    return _FakeToolsResp([_FakeTool("first", "", {})], "")
+                    return ListToolsResult(tools=[Tool(name="first", inputSchema={})], nextCursor="")
                 if cursor == "":
-                    if outcome == "closed":
+                    if result == "closed":
                         stopped.set()
-                    return _FakeToolsResp([_FakeTool("second", "", {})], "next")
+                    return ListToolsResult(tools=[Tool(name="second", inputSchema={})], nextCursor="next")
                 assert cursor == "next"
-                return _FakeToolsResp([_FakeTool("third", "", {})], "" if outcome == "repeated_cursor" else None)
+                if result == "duplicate":
+                    return ListToolsResult(tools=[Tool(name="first", description="different schema", inputSchema={})])
+                tools = [Tool(name="third", inputSchema={})]
+                if result == "entry_limit":
+                    tools.append(Tool(name="fourth", inputSchema={}))
+                cursor = {"page_limit": "over-limit", "repeated_cursor": ""}.get(result)
+                return ListToolsResult(tools=tools, nextCursor=cursor)
 
         yield PagedSession(tmp_path)
 
@@ -2501,7 +4157,7 @@ async def test_bridge_discovery_paginates_or_fails_without_partial_tools(
     try:
         async with asyncio.timeout(2):
             await bridge.start()
-            if outcome == "complete":
+            if expected is None:
                 assert bridge.connected
                 assert bridge.registered_tool_names() == ["first", "second", "third"]
             else:
@@ -2513,16 +4169,19 @@ async def test_bridge_discovery_paginates_or_fails_without_partial_tools(
                 else:
                     assert bridge.status == "error"
                     reason = bridge.error
-                expected = "repeated a pagination cursor" if outcome == "repeated_cursor" else "closed during discovery"
                 assert expected in reason
+                assert (await bridge.try_reconnect())["connected"]
+                assert launches == 2 and bridge.registered_tool_names() == ["first", "second", "third"]
     finally:
         await bridge.stop()
 
 
-@pytest.mark.parametrize("outcome", ["complete", "incomplete", "closed"])
+@pytest.mark.parametrize("outcome", ["complete", "incomplete", "duplicate", "page_limit", "closed"])
 async def test_bench_resource_discovery_does_not_restrict_reads_to_partial_catalog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
+    monkeypatch.setattr(upstream, "_MAX_DISCOVERY_PAGES", 2)
+
     class PagedResources(FakeMcpSession):
         async def list_resources(self, *, params: PaginatedRequestParams | None = None) -> _FakeResourcesResp:
             if params is None:
@@ -2532,10 +4191,14 @@ async def test_bench_resource_discovery_does_not_restrict_reads_to_partial_catal
                 raise ConnectionError("resource discovery transport closed")
             if outcome == "incomplete":
                 return _FakeResourcesResp([], "next")
+            if outcome == "duplicate":
+                return _FakeResourcesResp([_FakeResource("bench://other", "other")])
+            if outcome == "page_limit":
+                return _FakeResourcesResp([], "over-limit")
             return _FakeResourcesResp(self.resources)
 
     @asynccontextmanager
-    async def launch(_spec, _stopped):
+    async def launch(_spec, _stopped, _closing):
         yield PagedResources(tmp_path)
 
     monkeypatch.setattr("bench_panel.bridge.open_upstream", launch)
@@ -2547,11 +4210,11 @@ async def test_bench_resource_discovery_does_not_restrict_reads_to_partial_catal
             if outcome == "closed":
                 status = await bridge.status_snapshot()
                 assert status["mode"] == "observer" and not status["resources"]
-                assert "resource discovery transport closed" in status["bridge_error"]
+                assert "catalog discovery: stdio stream closed" in status["bridge_error"]
             else:
                 uris = [resource["uri"] for resource in bridge.resource_descriptors()]
                 assert uris == (["bench://other", "bench://config"] if outcome == "complete" else [])
-                assert (await bridge.read_resource("bench://config"))["ok"]
+                assert (await bridge.read_resource("bench://config")).upstream is not None
     finally:
         await bridge.stop()
 
@@ -2568,7 +4231,7 @@ async def test_panel_failed_peer_startup_stops_already_attached_bridge(tmp_path:
                 census_ended.set()
 
     class FailingAnalysis(FakeAnalysisSession):
-        async def list_tools(self) -> _FakeToolsResp:
+        async def list_tools(self) -> ListToolsResult:
             await census_started.wait()
             raise RuntimeError("analysis discovery failed")
 
@@ -2631,11 +4294,181 @@ def test_mcp_preserves_content_blocks_metadata_and_empty_structured_results(tmp_
         assert [(row["result"], row["artifact_paths"]) for row in activity] == [(projected, []), ({}, [])]
 
 
+def test_mcp_payloads_follow_each_negotiated_version_and_read_unlisted_links(tmp_path: Path) -> None:
+    link_uri = AnyUrl("bench://unlisted")
+    schema = {"type": "object", "properties": {"value": {"type": "string"}}}
+    native_tool = CallToolResult(
+        content=[
+            TextContent(type="text", text="See the attached data.", _meta={"locale": "en"}),
+            ResourceLink(
+                type="resource_link", uri=link_uri, name="Unlisted",
+                icons=[Icon(src="https://example.test/icon.png")],
+            ),
+            EmbeddedResource(
+                type="resource",
+                resource=TextResourceContents(uri=link_uri, text="hello", _meta={"revision": 1}),
+                annotations=Annotations(lastModified="2025-11-25T12:00:00Z"),
+            ),
+        ],
+        structuredContent={"value": "résultat"},
+        _meta={"native": True},
+    )
+    native_read = ReadResourceResult(
+        contents=[
+            BlobResourceContents(uri=link_uri, blob="AAEC", mimeType="application/octet-stream", _meta={"size": 3}),
+            TextResourceContents(uri=link_uri, text="hello", _meta={"locale": "en"}),
+        ],
+        _meta={"snapshot": True},
+    )
+    reads: list[AnyUrl] = []
+
+    class RichSession(FakeMcpSession):
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
+            if name == "capture_serial":
+                return native_tool
+            return await super().call_tool(name, arguments)
+
+        async def read_resource(self, uri: AnyUrl) -> ReadResourceResult:
+            reads.append(uri)
+            if uri == link_uri:
+                return native_read
+            raise McpError(ErrorData(code=-32002, message="fixture is unavailable"))
+
+    session = RichSession(tmp_path)
+    session.tools[1].outputSchema = schema
+    session.tools[1].title = "UART capture"
+    session.tools[1].annotations = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+    session.tools[1].meta = {"fixture": True}
+    session.tools[1].icons = [Icon(src="https://example.test/tool.png")]
+    session.tools[1].execution = ToolExecution(taskSupport="optional")
+    app = create_app(
+        PanelConfig(workspace=tmp_path, disable_analysis=True), session_override=session, enable_watcher=False,
+    )
+    with TestClient(app) as client:
+        def rpc(headers: dict[str, str], req_id: int, method: str, **params: Any) -> dict[str, Any]:
+            return client.post("/mcp", headers=headers, json={
+                "jsonrpc": "2.0", "id": req_id, "method": method, "params": params,
+            }).raise_for_status().json()
+
+        for version in ("2025-03-26", "2025-06-18", "2025-11-25"):
+            init = client.post("/mcp", json={
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {**MCP_INITIALIZE_PARAMS, "protocolVersion": version},
+            })
+            headers = {"Mcp-Session-Id": init.headers["mcp-session-id"]}
+
+            listing = rpc(headers, 2, "tools/list")["result"]["tools"]
+            descriptor = next(item for item in listing if item["name"] == "capture_serial")
+            assert descriptor["annotations"] == {"readOnlyHint": True, "openWorldHint": False}
+            assert "execution" not in descriptor
+            assert ("icons" in descriptor) is (version == "2025-11-25")
+            result = rpc(headers, 3, "tools/call", name="capture_serial")["result"]
+            assert result["_meta"] == {"native": True}
+            if version == "2025-03-26":
+                assert "outputSchema" not in descriptor and "structuredContent" not in result
+                assert "title" not in descriptor and "_meta" not in descriptor
+                text, link, embedded, structured = result["content"]
+                assert text == {"type": "text", "text": "See the attached data."}
+                assert link["type"] == "text" and json.loads(link["text"])["uri"] == str(link_uri)
+                assert embedded["type"] == "resource" and embedded["resource"]["text"] == "hello"
+                assert "_meta" not in embedded["resource"] and "lastModified" not in embedded["annotations"]
+                assert json.loads(structured["text"]) == {"value": "résultat"}
+                ordinary = rpc(headers, 8, "tools/call", name="probe_spi_flash")["result"]
+                assert "structuredContent" not in ordinary
+                (existing,) = ordinary["content"]
+                assert json.loads(existing["text"])["echo_tool"] == "probe_spi_flash"
+            else:
+                assert descriptor["outputSchema"] == schema
+                assert descriptor["title"] == "UART capture" and descriptor["_meta"] == {"fixture": True}
+                assert result["structuredContent"] == {"value": "résultat"}
+                link = result["content"][1]
+                assert link["type"] == "resource_link" and link["uri"] == str(link_uri)
+                assert ("icons" in link) is (version == "2025-11-25")
+
+            resources = rpc(headers, 4, "resources/list")["result"]["resources"]
+            assert [resource["uri"] for resource in resources] == ["bench://config"]
+            read = rpc(headers, 5, "resources/read", uri=str(link_uri))["result"]
+            assert read["_meta"] == {"snapshot": True}
+            blob, text = read["contents"]
+            assert blob["blob"] == "AAEC" and text["text"] == "hello"
+            assert ("_meta" in blob and "_meta" in text) is (version != "2025-03-26")
+            assert rpc(headers, 6, "resources/read", uri="bench://gone")["error"]["code"] == -32002
+            assert rpc(headers, 7, "resources/read", uri="not a URI")["error"]["code"] == -32602
+            assert reads[-2:] == [link_uri, AnyUrl("bench://gone")]
+
+        rest = client.get("/api/resources/read", params={"uri": str(link_uri)}).raise_for_status().json()
+        assert rest["contents"] == [
+            {"uri": str(link_uri), "blob": "AAEC", "mimeType": "application/octet-stream"},
+            {"uri": str(link_uri), "text": "hello"},
+        ]
+
+
+def test_mcp_empty_connected_analysis_catalog_is_not_a_transport_error(tmp_path: Path) -> None:
+    analysis = FakeAnalysisSession()
+    analysis.tools.clear()
+    app = create_app(
+        PanelConfig(workspace=tmp_path, observe_only=True), analysis_session_override=analysis, enable_watcher=False
+    )
+    with TestClient(app) as client:
+        init = client.post(
+            "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": MCP_INITIALIZE_PARAMS}
+        )
+        response = client.post(
+            "/mcp",
+            headers={"Mcp-Session-Id": init.headers["mcp-session-id"]},
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        )
+        assert response.json()["result"] == {"tools": []}
+
+
+def test_mcp_catalog_and_dispatch_exclude_task_only_and_reserved_tools(tmp_path: Path) -> None:
+    hardware = FakeMcpSession(tmp_path)
+    analysis = FakeAnalysisSession()
+    hardware.tools[1].execution = ToolExecution(taskSupport="required")
+    hardware.tools = [tool for tool in hardware.tools if tool.name != "write_serial"]
+    analysis.tools[1].execution = ToolExecution(taskSupport="required")
+    analysis.tools.extend(
+        Tool(name=name, inputSchema={"type": "object"})
+        for name in ("capture_serial", "write_serial", "jtag_probe_and_dump")
+    )
+    app = create_app(
+        PanelConfig(workspace=tmp_path, copilot_gate=True), session_override=hardware,
+        analysis_session_override=analysis, enable_watcher=False,
+    )
+    with TestClient(app) as client:
+        init = client.post("/mcp", json={
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": MCP_INITIALIZE_PARAMS,
+        })
+        assert "tasks" not in init.json()["result"]["capabilities"]
+        headers = {"Mcp-Session-Id": init.headers["mcp-session-id"]}
+        catalog = client.post("/mcp", headers=headers, json={
+            "jsonrpc": "2.0", "id": 2, "method": "tools/list",
+        }).json()["result"]["tools"]
+        assert [tool["name"] for tool in catalog] == ["list_hardware", "probe_spi_flash", "scan_entropy"]
+        assert client.get("/api/tools").json()["tools"] == catalog
+        assert "write_serial" not in client.get("/api/status").json()["analysis"]["tools"]
+        before = hardware.calls.copy()
+        for name in ("capture_serial", "run_analysis_python", "write_serial", "jtag_probe_and_dump"):
+            rest = client.post(f"/api/tools/{name}", json={"arguments": {}}).json()
+            assert rest["ok"] is False
+            rpc = client.post("/mcp", headers=headers, json={
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": name},
+            }).json()
+            if name in ("capture_serial", "run_analysis_python"):
+                assert rpc["error"]["code"] == -32601
+            else:
+                assert rpc["result"]["isError"]
+        assert hardware.calls == before and analysis.calls == []
+
+
 def test_mcp_resources_and_analysis_multiplexing_and_crash_recovery(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir(mode=0o700)
     hw_session = FakeMcpSession(ws)
     an_session = FakeAnalysisSession()
+    an_session.tools.append(
+        Tool(name="capture_serial", description="Conflicting analysis tool", inputSchema={"type": "object"})
+    )
     cfg = PanelConfig(workspace=ws, auth_token=None)
     app = create_app(
         cfg,
@@ -2681,8 +4514,12 @@ def test_mcp_resources_and_analysis_multiplexing_and_crash_recovery(tmp_path: Pa
             headers={"Mcp-Session-Id": sid},
             json={"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}},
         ).json()
-        tool_names = {t["name"] for t in tlist["result"]["tools"]}
-        assert {"list_hardware", "capture_serial", "scan_entropy", "run_analysis_python"} <= tool_names
+        tools = tlist["result"]["tools"]
+        assert tools == client.get("/api/tools").json()["tools"]
+        assert [tool["name"] for tool in tools] == [t.name for t in hw_session.tools] + [
+            "scan_entropy", "run_analysis_python",
+        ]
+        assert tools[1]["description"] == "Capture UART"
 
         # 4. tools/call routes scan_entropy to AnalysisBridge and streams into recent_activity
         tcall = client.post(
@@ -2848,8 +4685,14 @@ async def test_workspace_watcher_notifies_only_after_output_publication(
     published_hidden = published.with_name(".pending-report")
 
     async def changes(*_args, **_kwargs):
+        yield set()
+        attached = queue.get_nowait()
+        assert attached is not None and attached.startswith(b"event: artifact_changed\n")
         yield {(watchfiles.Change.added, str(staged)), (watchfiles.Change.added, str(extracting))}
+        assert queue.empty()
         yield {(watchfiles.Change.deleted, str(staged)), (watchfiles.Change.added, str(published))}
+        published_event = queue.get_nowait()
+        assert published_event is not None and published_event.startswith(b"event: artifact_changed\n")
         yield {
             (watchfiles.Change.added, str(published_hidden)),
             (watchfiles.Change.modified, str(cache / "ghidra" / "hidden.bin")),
@@ -2863,13 +4706,12 @@ async def test_workspace_watcher_notifies_only_after_output_publication(
     queue = events.subscribe()
     async with asyncio.timeout(2):
         await watch_workspace_loop(workspace_root, ReadOnlyAuditTailer(workspace_root), events, stop)
-    assert queue.get_nowait().startswith("event: artifact_changed\n")
     assert queue.empty()
 
 
-@pytest.mark.parametrize("replace_root", [False, True])
+@pytest.mark.parametrize("failure", ["replace", "filesystem", "native"])
 async def test_workspace_watcher_reconciles_after_replacement_or_io_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace_root: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     import watchfiles
 
@@ -2890,12 +4732,14 @@ async def test_workspace_watcher_reconciles_after_replacement_or_io_error(
             return
 
         try:
-            if replace_root:
+            if failure == "replace":
                 watch_root.rename(tmp_path / "displaced")
                 watch_root.mkdir()
             tailer.ledger_path.parent.mkdir()
             tailer.ledger_path.write_text(json.dumps({"audit_id": audit_id, "phase": "latched"}) + "\n")
-            if not replace_root:
+            if failure == "native":
+                raise RuntimeError("native watcher failed during audit append")
+            if failure == "filesystem":
                 raise OSError("watch failed during audit append")
             yield set()
         finally:
@@ -2907,12 +4751,238 @@ async def test_workspace_watcher_reconciles_after_replacement_or_io_error(
     async with asyncio.timeout(2):
         await watch_workspace_loop(watch_root, tailer, events, stop)
 
-    event, payload = queue.get_nowait().splitlines()[:2]
-    assert event == "event: audit_append"
-    assert json.loads(payload.removeprefix("data: "))["summary"]["latched_ids"] == [audit_id]
-    assert queue.get_nowait().startswith("event: artifact_changed\n")
-    assert queue.get_nowait().startswith("event: artifact_changed\n")
+    frame = queue.get_nowait()
+    assert frame is not None
+    event, payload = frame.splitlines()[:2]
+    assert event == b"event: audit_append"
+    assert json.loads(payload.removeprefix(b"data: "))["summary"]["latched_ids"] == [audit_id]
+    for _ in range(2):
+        frame = queue.get_nowait()
+        assert frame is not None and frame.startswith(b"event: artifact_changed\n")
     assert queue.empty()
+
+
+@pytest.mark.parametrize("phase", ["audit-worker", "native-watch"])
+async def test_lifespan_waits_for_workspace_watcher_to_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    import watchfiles
+
+    from bench_panel import app as panel_app
+
+    app = create_app(PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True))
+    entered, shutdown_requested, allow_watch_end = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    allow_audit_end = threading.Event()
+    audit_finished, watch_finished = threading.Event(), asyncio.Event()
+    stop_signals: list[asyncio.Event] = []
+    loop = asyncio.get_running_loop()
+    watch = panel_app.watch_workspace_loop
+    tailer = app.state.audit_tailer
+    summary_since = tailer.summary_since
+
+    async def record_stop(workspace_path, audit, events, stop):
+        stop_signals.append(stop)
+        await watch(workspace_path, audit, events, stop)
+
+    def block_audit(revision):
+        loop.call_soon_threadsafe(entered.set)
+        assert allow_audit_end.wait(3)
+        try:
+            return summary_since(revision)
+        finally:
+            audit_finished.set()
+
+    async def block_watch(*args, stop_event, **kwargs):
+        entered.set()
+        await stop_event.wait()
+        await allow_watch_end.wait()
+        watch_finished.set()
+        yield set()
+
+    monkeypatch.setattr(panel_app, "watch_workspace_loop", record_stop)
+    if phase == "audit-worker":
+        monkeypatch.setattr(tailer, "summary_since", block_audit)
+    else:
+        monkeypatch.setattr(watchfiles, "awatch", block_watch)
+    hub = app.state.events
+
+    async def run_lifespan() -> None:
+        async with app.router.lifespan_context(app):
+            hub.subscribe()
+            await shutdown_requested.wait()
+
+    lifecycle = asyncio.create_task(run_lifespan())
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            shutdown_requested.set()
+            await stop_signals[0].wait()
+            await asyncio.sleep(0)
+            assert not lifecycle.done(), "lifespan abandoned the workspace watcher"
+            allow_audit_end.set()
+            allow_watch_end.set()
+            await lifecycle
+            assert audit_finished.is_set() if phase == "audit-worker" else watch_finished.is_set()
+    finally:
+        shutdown_requested.set()
+        allow_audit_end.set()
+        allow_watch_end.set()
+        await asyncio.gather(lifecycle, return_exceptions=True)
+
+
+@pytest.mark.parametrize("replace_root", [False, True], ids=["initial", "replacement"])
+async def test_workspace_watcher_catches_artifacts_written_before_attach(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace_root: bool
+) -> None:
+    import watchfiles
+
+    watch_root = tmp_path / "workspace"
+    watch_root.mkdir()
+    stop = asyncio.Event()
+    hub = EventHub()
+    queue = hub.subscribe()
+    needs_replace = replace_root
+
+    async def changes(*_args, **_kwargs):
+        nonlocal needs_replace
+        if needs_replace:
+            needs_replace = False
+            watch_root.rename(tmp_path / "displaced")
+            watch_root.mkdir()
+            yield set()
+            pytest.fail("watcher stayed attached to the old directory")
+
+        # Model a browser refreshing on any notices sent before the OS watch is armed.
+        while not queue.empty():
+            queue.get_nowait()
+        assert list_artifacts(watch_root)["artifacts"] == []
+        (watch_root / "early.bin").write_bytes(b"new")
+        yield set()  # This change happened before registration, so it has no native event.
+        frame = queue.get_nowait()
+        assert frame is not None and frame.startswith(b"event: artifact_changed\n")
+        assert [row["path"] for row in list_artifacts(watch_root)["artifacts"]] == ["early.bin"]
+        assert queue.empty()
+        stop.set()
+
+    monkeypatch.setattr(watchfiles, "awatch", changes)
+    async with asyncio.timeout(2):
+        await watch_workspace_loop(watch_root, ReadOnlyAuditTailer(watch_root), hub, stop)
+
+
+@pytest.mark.parametrize("audit_unreadable", [False, True])
+async def test_workspace_watcher_reconciles_audit_despite_root_stat_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, audit_unreadable: bool
+) -> None:
+    tailer = ReadOnlyAuditTailer(tmp_path)
+    tailer.ledger_path.parent.mkdir()
+    audit_id = "11111111-1111-4111-8111-111111111111"
+    tailer.ledger_path.write_text(json.dumps({"audit_id": audit_id, "phase": "latched"}) + "\n")
+    hub = EventHub()
+    queue = hub.subscribe()
+    stop = asyncio.Event()
+
+    def unavailable(_path_or_fd: Path | int) -> None:
+        raise PermissionError("workspace identity unavailable")
+
+    monkeypatch.setattr("bench_panel.bridge._directory_identity", unavailable)
+    if audit_unreadable:
+        monkeypatch.setattr(audit_tail, "_open_audit_dir_ro", unavailable)
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        group.create_task(watch_workspace_loop(tmp_path, tailer, hub, stop))
+        frame = await queue.get()
+        stop.set()
+    assert frame is not None and frame.startswith(b"event: audit_append\n")
+    summary = json.loads(frame.split(b"\ndata: ", 1)[1])["summary"]
+    assert summary["latched"] and summary["read_unavailable"] is audit_unreadable
+    assert summary["latched_ids"] == ([] if audit_unreadable else [audit_id])
+
+
+@pytest.mark.parametrize("failure", ["startup", "hardware-tool", "hardware-resource", "analysis-tool"])
+async def test_stdio_status_diagnostics_omit_argv_and_raw_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: str,
+) -> None:
+    marker = "fixture-private-launch-argument"
+
+    class Session(FakeMcpSession):
+        async def initialize(self) -> None:
+            if failure == "startup":
+                raise McpError(ErrorData(code=-32603, message=marker))
+
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
+            if name in {"capture_serial", "scan_entropy"}:
+                raise ConnectionError(marker)
+            return await super().call_tool(name, arguments)
+
+        async def read_resource(self, uri: AnyUrl) -> ReadResourceResult:
+            raise ConnectionError(marker)
+
+    @asynccontextmanager
+    async def launch(spec, _stopped, _closing):
+        assert spec.args[0] == f"--credential={marker}"  # Arguments still reach the child unchanged.
+        session = Session(tmp_path)
+        if spec.command == "analysis-fixture":
+            session.tools = FakeAnalysisSession().tools
+        yield session
+
+    monkeypatch.setattr("bench_panel.bridge.open_upstream", launch)
+    monkeypatch.setattr("bench_panel.analysis_bridge.open_upstream", launch)
+    cfg = PanelConfig(
+        workspace=tmp_path,
+        mcp_cmd=f"hardware-fixture --credential={marker}",
+        analysis_cmd=f"analysis-fixture --credential={marker}",
+    )
+    app = create_app(cfg, enable_watcher=False)
+
+    async def one_snapshot(scope: Scope, receive: Receive, send: Send) -> None:
+        async def forward(message: Message) -> None:
+            await send(message)
+            if message.get("body", b"").startswith(b"event: status\n"):
+                app.state.events.close_streams()
+
+        await app(scope, receive, forward)
+
+    async with (
+        asyncio.timeout(3),
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=one_snapshot), base_url="http://localhost") as client,
+    ):
+        before = (await client.get("/api/status")).raise_for_status().json()
+        assert before["mcp_command"] == "hardware-fixture"
+        assert before["analysis"]["command"] == "analysis-fixture"
+        initial = (await client.get("/api/events")).raise_for_status().text
+        snapshot = json.loads(initial.split("data: ", 1)[1].splitlines()[0])
+        assert snapshot["mcp_command"] == "hardware-fixture"
+        assert snapshot["analysis"]["command"] == "analysis-fixture"
+        assert marker not in initial
+
+        hub = app.state.events
+        subscriber = hub.subscribe()
+        try:
+            if failure == "startup":
+                hardware = (await client.post("/api/bridge/reconnect")).json()["status"]
+                analysis = (await client.post("/api/analysis/reconnect")).json()["analysis"]
+                assert "MCP initialization: MCP error -32603" in hardware["bridge_error"]
+                assert "MCP initialization: MCP error -32603" in analysis["error"]
+                assert marker not in json.dumps([hardware, analysis])
+            else:
+                if failure == "hardware-resource":
+                    response = await client.get("/api/resources/read", params={"uri": "bench://config"})
+                else:
+                    tool = "scan_entropy" if failure == "analysis-tool" else "capture_serial"
+                    response = await client.post(f"/api/tools/{tool}", json={"arguments": {}})
+                assert "stdio stream closed" in response.raise_for_status().json()["message"]
+                assert marker not in response.text
+            after = (await client.get("/api/status")).raise_for_status().text
+            assert marker not in after
+            publications = []
+            while not subscriber.empty():
+                publications.append(subscriber.get_nowait() or b"")
+            assert all(marker.encode() not in frame for frame in publications)
+            expected_event = b"analysis_status" if failure == "analysis-tool" else b"status"
+            assert any(frame.startswith(b"event: " + expected_event + b"\n") for frame in publications)
+        finally:
+            hub.unsubscribe(subscriber)
+    assert marker not in caplog.text
 
 
 def test_sse_status_includes_analysis_resources_and_saved_output_artifact_paths(tmp_path: Path) -> None:
@@ -2957,26 +5027,73 @@ def test_sse_status_includes_analysis_resources_and_saved_output_artifact_paths(
             an_session.fail_transport = True
             client.post("/api/tools/scan_entropy", json={"arguments": {"path": "x.bin"}})
 
-            frames: list[str] = []
+            frames = []
             while not q.empty():
                 frames.append(q.get_nowait())
-            an_frames = [f for f in frames if f.startswith("event: analysis_status\n")]
-            assert len(an_frames) >= 1
-            last_an = json.loads(an_frames[-1].split("data: ", 1)[1])
+            an_frames = [f for f in frames if f is not None and f.startswith(b"event: analysis_status\n")]
+            assert an_frames
+            last_an = json.loads(an_frames[-1].split(b"data: ", 1)[1])
             assert last_an["analysis"]["connected"] is False
 
             # Reconnect analysis -> must emit analysis_status SSE event with connected=True
             an_session.fail_transport = False
             client.post("/api/analysis/reconnect")
-            frames2: list[str] = []
+            frames = []
             while not q.empty():
-                frames2.append(q.get_nowait())
-            an_frames2 = [f for f in frames2 if f.startswith("event: analysis_status\n")]
-            assert len(an_frames2) >= 1
-            reconn_an = json.loads(an_frames2[-1].split("data: ", 1)[1])
+                frames.append(q.get_nowait())
+            an_frames = [f for f in frames if f is not None and f.startswith(b"event: analysis_status\n")]
+            assert an_frames
+            reconn_an = json.loads(an_frames[-1].split(b"data: ", 1)[1])
             assert reconn_an["analysis"]["connected"] is True
         finally:
             app.state.events.unsubscribe(q)
+
+
+@pytest.mark.parametrize(
+    ("token", "raw_cookie"),
+    [("ascii-secret%20", True), (" café✓ ", False), ('ascii; "token"', False), ("🔧" * 512, False)],
+    ids=["cookie-safe-ascii", "unicode", "unsafe-ascii", "max-length-unicode"],
+)
+async def test_auth_login_cookie_authenticates_status_and_sse(tmp_path: Path, token: str, raw_cookie: bool) -> None:
+    cfg = PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True, auth_token=token)
+    app = create_app(cfg, enable_watcher=False)
+
+    async def one_snapshot(scope: Scope, receive: Receive, send: Send) -> None:
+        async def forward(message: Message) -> None:
+            await send(message)
+            if message.get("body", b"").startswith(b"event: status\n"):
+                app.state.events.close_streams()
+
+        await app(scope, receive, forward)
+
+    async with asyncio.timeout(3), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=one_snapshot), base_url="http://localhost",
+    ) as client:
+        assert (await client.get("/api/status")).status_code == 401
+        login = await client.post("/api/auth/login", json={"token": token})
+        assert login.status_code == 200
+        cookie_header = login.headers["set-cookie"]
+        assert cookie_header.isascii() and len(cookie_header) < 4096
+        assert "HttpOnly" in cookie_header and "SameSite=strict" in cookie_header
+        cookie = client.cookies["bench_token"]
+        if raw_cookie:
+            assert cookie == token
+        else:
+            assert cookie != token and cookie.isascii()
+            for headers in (
+                {"Authorization": f"Bearer {cookie}"}, {"X-Bench-Token": cookie}, {"Cookie": "bench_token=!"},
+            ):
+                assert (await client.get("/api/status", headers=headers)).status_code == 401
+            client.cookies.clear()
+            assert (await client.get("/api/status", params={"token": cookie})).status_code == 401
+            client.cookies.update(login.cookies)
+
+        assert (await client.get("/api/auth/status")).json()["authenticated"] is True
+        assert (await client.get("/api/status")).status_code == 200
+        stream = await client.get("/api/events")
+        assert stream.status_code == 200
+        assert stream.headers["content-type"].startswith("text/event-stream")
+        assert stream.content.startswith(b"event: status\n")
 
 
 def test_dns_rebinding_unicode_auth_null_params_and_artifact_safety(tmp_path: Path) -> None:
@@ -3181,11 +5298,288 @@ def test_backend_audit_latch_events_origin_and_workspace_fixes(tmp_path: Path) -
 
 
 @pytest.mark.parametrize(
+    ("tail", "status"),
+    [
+        (b"\r\n--upload--\r\n", 200),
+        (b"\r\n--upload\r\n", 400),
+        (b"", 400),
+        (
+            b'\r\n--upload\r\nContent-Disposition: form-data; name="file"; filename="second.bin"'
+            b"\r\n\r\nsecond file\r\n--upload--\r\n",
+            400,
+        ),
+    ],
+    ids=["complete", "next-part-without-close", "unfinished-file", "duplicate-file"],
+)
+async def test_upload_requires_one_complete_file_and_closes_the_spool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tail: bytes, status: int
+) -> None:
+    from starlette import formparsers
+
+    files = []
+    tempfile = formparsers.SpooledTemporaryFile
+
+    def track_file(*args, **kwargs):
+        kwargs["max_size"] = 1
+        file = tempfile(*args, **kwargs)
+        files.append(file)
+        return file
+
+    monkeypatch.setattr(formparsers, "SpooledTemporaryFile", track_file)
+    data = b"contents of upload"
+    part = b'--upload\r\nContent-Disposition: form-data; name="file"; filename="first.bin"\r\n\r\n'
+
+    async def body():
+        yield part + data
+        if tail:
+            yield tail[:5]
+            yield tail[5:]
+
+    app = create_app(PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        res = await client.post(
+            "/api/artifacts/upload", headers={"Content-Type": "multipart/form-data; boundary=upload"}, content=body()
+        )
+    assert res.status_code == status
+    assert len(files) == 1 and files[0].closed
+    if status == 200:
+        assert res.json()["artifact"]["sha256"] == hashlib.sha256(data).hexdigest()
+        assert (tmp_path / "first.bin").read_bytes() == data
+    else:
+        assert res.json()["error_code"] == "workspace_violation"
+        assert not list(tmp_path.iterdir())
+
+
+async def test_oversized_multipart_upload_stops_reading_and_closes_the_spool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette import formparsers
+
+    from bench_panel import app as panel_app
+
+    files = []
+    tempfile = formparsers.SpooledTemporaryFile
+
+    def track_file(*args, **kwargs):
+        kwargs["max_size"] = 1
+        file = tempfile(*args, **kwargs)
+        files.append(file)
+        return file
+
+    part = b'--upload\r\nContent-Disposition: form-data; name="file"; filename="first.bin"\r\n\r\ncontents'
+    monkeypatch.setattr(formparsers, "SpooledTemporaryFile", track_file)
+    monkeypatch.setattr(panel_app, "MAX_UPLOAD_BIN_BYTES", len(part))
+    monkeypatch.setattr(panel_app, "_UPLOAD_MULTIPART_OVERHEAD_BYTES", 0)
+
+    async def body():
+        yield part
+        yield b" past the limit"
+        pytest.fail("transport read past the first chunk over the upload cap")
+
+    app = create_app(PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        res = await client.post(
+            "/api/artifacts/upload", headers={"Content-Type": "multipart/form-data; boundary=upload"}, content=body()
+        )
+    assert res.status_code == 413
+    assert res.json()["error_code"] == "payload_too_large"
+    assert len(files) == 1 and files[0].closed
+    assert not list(tmp_path.iterdir())
+
+
+def _upload_request(data: bytes) -> Request:
+    body = (
+        b'--upload\r\nContent-Disposition: form-data; name="file"; filename="first.bin"\r\n\r\n'
+        + data + b"\r\n--upload--\r\n"
+    )
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return Request(
+        {"type": "http", "headers": [(b"content-type", b"multipart/form-data; boundary=upload")]},
+        receive,
+    )
+
+
+@pytest.mark.parametrize("phase", ["rollover", "rewind"])
+async def test_multipart_cancelled_during_spool_io_closes_without_publishing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    from starlette import formparsers
+
+    entered = asyncio.Event()
+    resume = threading.Event()
+    loop = asyncio.get_running_loop()
+    spools = []
+
+    def pause() -> None:
+        loop.call_soon_threadsafe(entered.set)
+        assert resume.wait(3), "test did not release the spool"
+
+    class PausedSpool(formparsers.SpooledTemporaryFile):
+        def __init__(self, *args, **kwargs):
+            kwargs["max_size"] = 1
+            super().__init__(*args, **kwargs)
+            spools.append(self)
+
+        def write(self, data):
+            if phase == "rollover" and not self._rolled:
+                pause()
+            return super().write(data)
+
+        def seek(self, offset, whence=os.SEEK_SET):
+            if phase == "rewind" and self._rolled:
+                pause()
+            return super().seek(offset, whence)
+
+    monkeypatch.setattr(formparsers, "SpooledTemporaryFile", PausedSpool)
+    app = create_app(PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False)
+    endpoint = next(route.endpoint for route in app.routes if route.path == "/api/artifacts/upload")
+    updates = app.state.events.subscribe()
+    request = asyncio.create_task(endpoint(_upload_request(b"pending import")))
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            (spool,) = spools
+            request.cancel()
+            await asyncio.sleep(0)
+            request.cancel()
+            await asyncio.sleep(0)
+            assert not request.done() and not spool.closed
+            resume.set()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        assert spool.closed
+        assert list(tmp_path.iterdir()) == []
+        assert updates.empty()
+    finally:
+        resume.set()
+        if not request.done():
+            request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        app.state.events.unsubscribe(updates)
+
+
+@pytest.mark.parametrize("collision", [False, True], ids=["published", "competing-file"])
+async def test_multipart_upload_finishes_publication_after_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, collision: bool,
+) -> None:
+    from bench_panel import app as panel_app
+
+    data = b"first" * (256 * 1024)
+    app = create_app(PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True), enable_watcher=False)
+    endpoint = next(route.endpoint for route in app.routes if route.path == "/api/artifacts/upload")
+    updates = app.state.events.subscribe()
+    loop = asyncio.get_running_loop()
+    copying = asyncio.Event()
+    resume = threading.Event()
+    write_all = workspace._write_all_fd
+    save = panel_app.save_uploaded_stream
+    files = []
+    final = tmp_path / "first.bin"
+
+    def track_save(root, filename, stream):
+        files.append(stream)
+        return save(root, filename, stream)
+
+    def pause_first_write(fd, chunk):
+        if not resume.is_set():
+            loop.call_soon_threadsafe(copying.set)
+            assert resume.wait(3), "test did not release the publisher"
+        write_all(fd, chunk)
+
+    monkeypatch.setattr(panel_app, "save_uploaded_stream", track_save)
+    monkeypatch.setattr(workspace, "_write_all_fd", pause_first_write)
+    request = asyncio.create_task(endpoint(_upload_request(data)))
+    try:
+        async with asyncio.timeout(2):
+            await copying.wait()
+            assert not final.exists() and updates.empty()
+            if collision:
+                final.write_bytes(b"already published")
+            request.cancel()
+            await asyncio.sleep(0)
+            request.cancel()
+            await asyncio.sleep(0)
+            assert not request.done() and not files[0].closed
+            resume.set()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        assert files[0].closed
+        assert not list(tmp_path.glob(".panel-upload-*"))
+        if collision:
+            assert final.read_bytes() == b"already published"
+        else:
+            assert final.read_bytes() == data
+            event, payload, _ = updates.get_nowait().splitlines()
+            assert event == b"event: artifact_changed"
+            assert json.loads(payload.removeprefix(b"data: "))["uploaded"] == final.name
+        assert updates.empty()
+    finally:
+        resume.set()
+        if not request.done():
+            request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        app.state.events.unsubscribe(updates)
+
+
+@pytest.mark.parametrize("phase", ["copy", "link"])
+async def test_upload_reports_workspace_replacement_without_emitting_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    previous = tmp_path / "previous"
+    existing = ws / "image.bin"
+
+    def move_workspace() -> None:
+        ws.rename(previous)
+        ws.mkdir()
+        existing.write_bytes(b"artifact in the new workspace")
+
+    if phase == "copy":
+        write = workspace._write_all_fd
+
+        def write_during_move(fd, data):
+            write(fd, data)
+            move_workspace()
+
+        monkeypatch.setattr(workspace, "_write_all_fd", write_during_move)
+    else:
+        link = os.link
+
+        def link_during_move(src, dst, **kwargs):
+            link(src, dst, **kwargs)
+            if dst == existing.name:
+                move_workspace()
+
+        monkeypatch.setattr(workspace.os, "link", link_during_move)
+
+    app = create_app(PanelConfig(workspace=ws, observe_only=True, disable_analysis=True), enable_watcher=False)
+    updates = app.state.events.subscribe()
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+            response = await client.post("/api/artifacts/upload", files={"file": (existing.name, b"new bytes")})
+        assert response.status_code == 409
+        assert response.json()["message"] == "Workspace directory changed during upload"
+        assert list(previous.iterdir()) == []
+        assert existing.read_bytes() == b"artifact in the new workspace"
+        assert updates.empty()
+    finally:
+        app.state.events.unsubscribe(updates)
+
+
+@pytest.mark.parametrize(
     ("extra_argv", "expected_snippet"),
     [
         (
-            ["--allow-writes", "--write-capabilities", "serial_tx", "--mcp-cmd", "waveshare-bench-mcp"],
-            "MCP Cmd   : waveshare-bench-mcp",
+            [
+                "--allow-writes", "--write-capabilities", "serial_tx",
+                "--mcp-cmd", "waveshare-bench-mcp --credential=fixture-private-argv",
+                "--analysis-cmd", "bench-analysis-mcp --credential=fixture-private-argv",
+            ],
+            "MCP Cmd   : 'waveshare-bench-mcp'",
         ),
         (
             ["--observe-only", "--disable-analysis"],
@@ -3204,14 +5598,19 @@ def test_cli_main_starts_cleanly(
 
     launched: dict[str, Any] = {}
 
-    def fake_run(app: Any, *, host: str, port: int, log_level: str) -> None:
-        launched.update(app=app, host=host, port=port, log_level=log_level)
+    def fake_run(server: _PanelServer) -> None:
+        config = server.config
+        launched.update(app=config.app, host=config.host, port=config.port, log_level=config.log_level)
+        server.started = True
 
-    monkeypatch.setattr(cli_main.uvicorn, "run", fake_run)
+    monkeypatch.setattr(cli_main._PanelServer, "run", fake_run)
     cli_main.main(["--workspace", str(tmp_path), "--host", "127.0.0.1", "--port", "9876", *extra_argv])
 
     err = capsys.readouterr().err
     assert expected_snippet in err
+    assert "fixture-private-argv" not in err
+    if "--analysis-cmd" in extra_argv:
+        assert "Analysis  : 'bench-analysis-mcp'" in err
     assert launched["host"] == "127.0.0.1"
     assert launched["port"] == 9876
     assert launched["app"].state.config.workspace == tmp_path.resolve()
@@ -3298,7 +5697,7 @@ async def test_resolve_indeterminate_consumed_once_and_reconnect_is_idempotent(
     stop_events: list[asyncio.Event] = []
 
     @asynccontextmanager
-    async def launch(spec: Any, stop_event: asyncio.Event):
+    async def launch(spec: Any, stop_event: asyncio.Event, _closing: asyncio.Event):
         seen_specs.append(spec)
         stop_events.append(stop_event)
         yield FakeMcpSession(tmp_path)
@@ -3333,3 +5732,44 @@ async def test_resolve_indeterminate_consumed_once_and_reconnect_is_idempotent(
         assert "HWBENCH_RESOLVE_INDETERMINATE" not in seen_specs[1].env
     finally:
         await bridge.stop()
+
+
+def test_panel_config_rejects_multiline_and_surrogate_auth_tokens(tmp_path: Path) -> None:
+    for bad_token in ("line1\nline2", "line1\rline2", "bad\ud800surrogate"):
+        with pytest.raises(ValueError):
+            PanelConfig(workspace=tmp_path, observe_only=True, disable_analysis=True, auth_token=bad_token)
+
+
+def test_pinned_reads_return_409_when_workspace_root_replaced_by_symlink(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "sample.bin").write_bytes(b"hello world 1234")
+    (ws / "other.bin").write_bytes(b"hello world 5678")
+    (ws / "capture.jsonl").write_text('{"id":"0x123","extended":false,"data":"1122"}\n')
+    cfg = PanelConfig(workspace=ws, observe_only=True, disable_analysis=True)
+    with TestClient(create_app(cfg, enable_watcher=False)) as client:
+        hex_rev = client.get("/api/artifacts/hex", params={"path": "sample.bin"}).json()["revision"]
+        str_rev = client.get("/api/artifacts/strings", params={"path": "sample.bin"}).json()["revision"]
+        can_rev = client.get("/api/artifacts/can", params={"path": "capture.jsonl"}).json()["revision"]
+        diff_rev = client.get(
+            "/api/artifacts/hex_diff", params={"path_a": "sample.bin", "path_b": "other.bin"},
+        ).json()["revision"]
+
+        relocated = tmp_path / "ws_moved"
+        ws.rename(relocated)
+        ws.symlink_to(relocated)
+
+        # Unpinned still refuses symlinked workspace root with 403.
+        assert client.get("/api/artifacts/hex", params={"path": "sample.bin"}).status_code == 403
+        # Pinned reads consistently classify replaced workspace root as 409 conflict.
+        assert client.get("/api/artifacts/hex", params={"path": "sample.bin", "revision": hex_rev}).status_code == 409
+        assert client.get(
+            "/api/artifacts/strings", params={"path": "sample.bin", "revision": str_rev},
+        ).status_code == 409
+        assert client.get(
+            "/api/artifacts/can", params={"path": "capture.jsonl", "revision": can_rev},
+        ).status_code == 409
+        assert client.get(
+            "/api/artifacts/hex_diff",
+            params={"path_a": "sample.bin", "path_b": "other.bin", "revision": diff_rev},
+        ).status_code == 409

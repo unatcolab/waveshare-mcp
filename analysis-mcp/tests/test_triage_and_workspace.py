@@ -10,6 +10,7 @@ import lzma
 import math
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -17,20 +18,22 @@ import tarfile
 import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from random import Random
 from threading import Barrier, Event
 from uuid import UUID
 
 import pytest
+from anyio import CancelScope
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from bench_analysis_mcp import ghidra_client, ghidra_protocol, triage
+from bench_analysis_mcp import ghidra_cache, ghidra_client, ghidra_protocol, triage
 from bench_analysis_mcp.byte_stats import shannon_entropy
 from bench_analysis_mcp.errors import GhidraError, ToolInputError, WorkspaceViolation
 from bench_analysis_mcp.ghidra_client import GhidraWorkerClient
+from bench_analysis_mcp.lifecycle import WorkCancelled
 from bench_analysis_mcp.workspace import file_sha256_ro, open_workspace_ro
 
 
@@ -164,12 +167,139 @@ def test_list_workspace_files_and_read_workspace_text_confinement_and_paging(tmp
     assert p1["text"] == "LINE1\r\nLIN"
     assert p1["next_offset"] == 10
     assert p1["has_more"] is True
-    p2 = read_workspace_text(ws, "serial_tx_01.bin", offset=p1["next_offset"], max_bytes=64)
+    p2 = read_workspace_text(ws, "serial_tx_01.bin", offset=p1["next_offset"], max_bytes=64, revision=p1["revision"])
     assert p2["text"] == "E2\r\nLINE3\r\n"
     assert p2["has_more"] is False
     for bad in (".audit/write_audit.jsonl", "devices.yaml", "evil.log", "../secret.log"):
         with pytest.raises(WorkspaceViolation):
             read_workspace_text(ws, bad)
+
+
+@pytest.mark.parametrize("phase", ["root", "prefix-ancestor", "visited-descendant", "child-open"])
+def test_list_workspace_files_rejects_directory_rebinding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    from bench_analysis_mcp import workspace
+
+    root = tmp_path / "workspace"
+    early, late = root / "a" / "nested", root / "b"
+    early.mkdir(parents=True)
+    late.mkdir()
+    (early / "original.bin").write_bytes(b"original")
+    (late / "later.bin").write_bytes(b"later")
+    original_scandir = os.scandir
+    original_open = os.open
+    prefix = "a/nested" if phase == "prefix-ancestor" else ""
+
+    def replace(directory: Path) -> None:
+        directory.rename(tmp_path / "detached")
+        directory.mkdir()
+        if phase == "prefix-ancestor":
+            (directory / "nested").mkdir()
+        (directory / "replacement.bin").write_bytes(b"replacement")
+
+    @contextmanager
+    def scan(fd):
+        with original_scandir(fd) as entries:
+            active = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            if phase == "root" and active == root:
+                replace(root)
+            elif phase == "prefix-ancestor" and active == early:
+                replace(early.parent)
+            elif phase == "visited-descendant" and active == late:
+                replace(early)
+            yield entries
+
+    def open_dir(name, flags, mode=0o777, *, dir_fd=None):
+        if phase == "child-open" and dir_fd is not None and name == "a":
+            replace(early.parent)
+        return original_open(name, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "scandir", scan)
+    monkeypatch.setattr(os, "open", open_dir)
+    with pytest.raises(WorkspaceViolation, match=r"workspace (directory|prefix) changed"):
+        workspace.list_workspace_files(root, prefix=prefix)
+
+
+def test_list_workspace_files_reports_entry_and_result_limits_separately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bench_analysis_mcp import workspace
+
+    for name in ("a", "b", "c"):
+        (tmp_path / name).write_bytes(name.encode())
+    monkeypatch.setattr(workspace, "_MAX_LIST_SCAN_ENTRIES", 3)
+    exact = workspace.list_workspace_files(tmp_path, limit=3)
+    assert exact["returned"] == 3 and not exact["scan_truncated"] and not exact["has_more"]
+    limited = workspace.list_workspace_files(tmp_path, limit=2)
+    assert limited["returned"] == 2 and not limited["scan_truncated"] and limited["has_more"]
+    (tmp_path / "d").touch()
+    partial = workspace.list_workspace_files(tmp_path, limit=3)
+    assert partial["returned"] == 3 and partial["scan_truncated"] and partial["has_more"]
+
+
+def test_list_workspace_files_depth_limit_does_not_skip_other_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bench_analysis_mcp import workspace
+
+    (tmp_path / "a" / "nested").mkdir(parents=True)
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a" / "nested" / "deeper.bin").touch()
+    (tmp_path / "a" / "visible.bin").touch()
+    (tmp_path / "b" / "visible.bin").touch()
+    monkeypatch.setattr(workspace, "_MAX_LIST_DEPTH", 1)
+    partial = workspace.list_workspace_files(tmp_path)
+    assert {item["rel_path"] for item in partial["files"]} == {"a/visible.bin", "b/visible.bin"}
+    assert partial["scan_truncated"] and partial["has_more"]
+    nested = workspace.list_workspace_files(tmp_path, prefix="a/nested")
+    assert [item["rel_path"] for item in nested["files"]] == ["a/nested/deeper.bin"]
+    assert not nested["scan_truncated"] and not nested["has_more"]
+
+
+def test_list_workspace_files_reports_unreadable_directory_instead_of_complete_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bench_analysis_mcp import workspace
+
+    unreadable = tmp_path / "denied"
+    unreadable.mkdir()
+    (unreadable / "hidden.bin").touch()
+    (tmp_path / "visible.bin").touch()
+    denied_st = unreadable.stat()
+    scandir = os.scandir
+
+    def restricted_scan(fd):
+        if os.path.samestat(os.fstat(fd), denied_st):
+            raise PermissionError("directory unavailable")
+        return scandir(fd)
+
+    monkeypatch.setattr(os, "scandir", restricted_scan)
+    result = workspace.list_workspace_files(tmp_path)
+    assert [item["rel_path"] for item in result["files"]] == ["visible.bin"]
+    assert result["scan_truncated"] and result["has_more"]
+
+
+def test_list_workspace_files_ranks_ties_and_omits_unaddressable_names(tmp_path: Path) -> None:
+    from bench_analysis_mcp import workspace
+
+    files = {"dir/β.bin": 1, "dir/a.bin": 1, "z.bin": 1, "newer.bin": 2}
+    (tmp_path / "dir").mkdir()
+    for name, seconds in files.items():
+        path = tmp_path / name
+        path.write_bytes(name.encode("utf-8"))
+        os.utime(path, (seconds, seconds))
+    invalid = os.fsencode(tmp_path) + b"/unaddressable-\xff.bin"
+    fd = os.open(invalid, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(fd)
+    result = workspace.list_workspace_files(tmp_path, glob="*.bin", limit=3)
+    assert [item["rel_path"] for item in result["files"]] == ["newer.bin", "dir/a.bin", "dir/β.bin"]
+    assert result["has_more"] and not result["scan_truncated"]
+    selected = workspace.list_workspace_files(tmp_path, glob="dir/*")
+    assert [item["rel_path"] for item in selected["files"]] == ["dir/a.bin", "dir/β.bin"]
+    assert not selected["has_more"]
+    complete = workspace.list_workspace_files(tmp_path)
+    assert {item["rel_path"] for item in complete["files"]} == set(files)
 
 
 def test_workspace_rejects_writerless_fifo_without_blocking(tmp_path: Path) -> None:
@@ -341,6 +471,13 @@ async def test_stdio_mcp_registers_all_analysis_tools(tmp_path: Path) -> None:
                 "re_analyze_range",
                 "run_analysis_python",
             }
+            contracts = {tool.name: tool.inputSchema for tool in tools.tools}
+            assert contracts["read_binary_slice"]["additionalProperties"] is False
+            structure = contracts["re_define_struct"]
+            fields = structure["properties"]["fields"]
+            assert fields["minItems"] == 1 and fields["maxItems"] == 256
+            field = structure["$defs"][fields["items"]["$ref"].rsplit("/", 1)[-1]]
+            assert field["required"] == ["name", "type"] and field["additionalProperties"] is False
             listed = await session.call_tool("list_workspace_files", {"glob": "*.bin"})
             assert not listed.isError
             assert [f["rel_path"] for f in listed.structuredContent["files"]] == ["sample.bin"]
@@ -348,18 +485,42 @@ async def test_stdio_mcp_registers_all_analysis_tools(tmp_path: Path) -> None:
             assert not txt.isError
             assert txt.structuredContent["text"] == "HELLO_ANALYSIS_MCP_WORLD"
             assert txt.structuredContent["has_more"] is True
+            next_text = await session.call_tool("read_workspace_text", {
+                "path": "sample.bin", "offset": txt.structuredContent["next_offset"], "max_bytes": 6,
+                "revision": txt.structuredContent["revision"],
+            })
+            assert not next_text.isError
+            assert next_text.structuredContent["text"] == "\x00HELLO"
+            assert next_text.structuredContent["revision"] == txt.structuredContent["revision"]
+            stale = await session.call_tool("read_workspace_text", {
+                "path": "sample.bin", "offset": txt.structuredContent["next_offset"], "revision": "0" * 64,
+            })
+            assert stale.isError and stale.content[0].text.startswith("workspace_violation: ")
+            assert "changed between text pages" in stale.content[0].text
             res = await session.call_tool("read_binary_slice", {"path": "sample.bin", "offset": 0, "length": 24})
             assert not res.isError
             assert "HELLO_ANALYSIS_MCP_WORLD" in res.content[0].text
+            compared = await session.call_tool(
+                "diff_workspace_binaries", {"path_a": "sample.bin", "path_b": "sample.bin"},
+            )
+            assert not compared.isError
+            assert compared.structuredContent["exact_same_bytes"] is True
+            sample_sha256 = hashlib.sha256((ws / "sample.bin").read_bytes()).hexdigest()
+            assert compared.structuredContent["sha256_a"] == sample_sha256
             page = await session.call_tool("extract_binary_strings", {"path": "sample.bin", "offset": 15, "limit": 1})
             assert not page.isError
             assert page.structuredContent["strings"][0]["offset"] == 15 * len(b"HELLO_ANALYSIS_MCP_WORLD\x00")
             assert page.structuredContent["has_more"] is False
+            # Optional strings that happen to contain valid JSON must stay literal.
+            literal = await session.call_tool("extract_binary_strings", {
+                "path": "sample.bin", "filter_substring": "null",
+            })
+            assert not literal.isError and literal.structuredContent["strings"] == []
             invalid = await session.call_tool(
                 "extract_binary_strings", {"path": "sample.bin", "filter_substring": "A" * 4097}
             )
-            assert invalid.isError
-            assert "4096" in invalid.content[0].text
+            assert invalid.isError and invalid.content[0].text.startswith("tool_input_error: ")
+            assert "4096" in invalid.content[0].text and "A" * 32 not in invalid.content[0].text
             entropy = await session.call_tool(
                 "scan_entropy", {"path": "sample.bin", "window_size": 64, "step": 128, "max_windows": 3}
             )
@@ -369,8 +530,49 @@ async def test_stdio_mcp_registers_all_analysis_tools(tmp_path: Path) -> None:
             assert result["windows"][-1]["offset"] + result["windows"][-1]["length"] == result["size_bytes"]
             headers = await session.call_tool("inspect_binary_headers", {"path": "sample.bin", "run_binwalk": False})
             assert not headers.isError
-            assert headers.structuredContent["sha256"] == hashlib.sha256((ws / "sample.bin").read_bytes()).hexdigest()
+            assert headers.structuredContent["sha256"] == sample_sha256
             assert headers.structuredContent["binwalk_output"] is None
+
+
+async def test_stdio_analysis_rejects_coercion_and_reports_validation_without_input(tmp_path: Path) -> None:
+    (tmp_path / "image").write_bytes(b"abcdef")
+    hidden_value = "private argument text"
+    pid = "0" * 64 + "_" + "0" * 64
+    struct = {"program_id": pid, "name": "Example"}
+    retype = {"program_id": pid, "address_or_name": "read_value"}
+    cases = (
+        ("read_binary_slice", {"path": "image", "length": "2"}, "length"),
+        ("read_binary_slice", {"path": "image", "length": 2.0}, "length"),
+        ("list_workspace_files", {"include_cache": "false"}, "include_cache"),
+        ("list_workspace_files", {"limti": 1}, "Unexpected argument"),
+        ("list_workspace_files", {f"{hidden_value}_{i}": i for i in range(9)}, "9 validation errors"),
+        ("run_analysis_python", {"code": "pass", "input_files": '["image"]'}, "input_files"),
+        ("run_analysis_python", {"code": "pass", "timeout_sec": True}, "timeout_sec"),
+        ("run_analysis_python", {"timeout_sec": {}, hidden_value: hidden_value}, "code"),
+        ("re_define_struct", {**struct, "fields": []}, "fields"),
+        ("re_define_struct", {**struct, "fields": [{"name": "a"}]}, "fields"),
+        ("re_define_struct", {**struct, "fields": [{"name": "a", "type": "int", "offset": "0"}]}, "fields"),
+        ("re_define_struct", {**struct, "fields": [{"name": "a", "type": "int", "offest": 0}]}, "Unexpected"),
+        ("re_define_struct", {**struct, "fields": [{"name": "a", "type": "int"}] * 257}, "256"),
+        ("re_retype_function", {**retype, "parameters": [{"name": True, "type": "int"}]}, "parameters"),
+        ("re_retype_function", {**retype, "parameters": [{"name": "a", "type": "int"}] * 33}, "32"),
+        ("re_retype_function", {**retype, "local_renames": {hidden_value: []}}, "local_renames"),
+        ("re_retype_function", {**retype, "local_renames": {f"var_{i}": f"arg_{i}" for i in range(33)}}, "32"),
+        ("not_a_tool", {}, "Unknown analysis tool"),
+    )
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "bench_analysis_mcp", "--workspace", str(tmp_path)],
+    )
+    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+        await session.initialize()
+        for name, arguments, expected in cases:
+            response = await session.call_tool(name, arguments)
+            assert response.isError, name
+            text = response.content[0].text
+            assert text.startswith("tool_input_error: ") and expected in text, (name, text)
+            assert hidden_value not in text and "input_value" not in text
+        result = await session.call_tool("read_binary_slice", {"path": "image", "length": 2})
+        assert not result.isError and result.structuredContent["raw_hex"] == "61 62"
 
 
 def test_entropy_overlapping_windows_no_double_count_and_empty_file_schema(tmp_path: Path) -> None:
@@ -577,11 +779,21 @@ async def test_ghidra_worker_json_line_limits_and_connection_recovery(
     monkeypatch.setattr(ghidra_protocol, "MAX_RESPONSE_BYTES", 256)
     client = GhidraWorkerClient(workspace=tmp_path)
     script = """
+import weakref
+
 from bench_analysis_mcp import ghidra_protocol, ghidra_worker
 ghidra_protocol.MAX_RESPONSE_BYTES = 256
+class Payload(dict):
+    pass
+
+previous = None
 def echo(self, params):
+    global previous
+    assert previous is None or previous() is None, "previous reply retained across requests"
     query = params["query"]
-    return {"query": float("inf") if query == "invalid-result" else query}
+    result = Payload(query=float("inf") if query == "invalid-result" else query)
+    previous = weakref.ref(result)
+    return result
 ghidra_worker._WorkerState.op_list_languages = echo
 ghidra_worker.main()
 """
@@ -616,8 +828,8 @@ ghidra_worker.main()
     finally:
         await client.shutdown()
 
-
-async def test_ghidra_worker_rejects_overlong_input_without_waiting_for_newline() -> None:
+@pytest.mark.parametrize("frame", [b" " * 130, b'{"id":false,"op":"list_languages","params":{}}\n'])
+async def test_ghidra_worker_closes_promptly_if_frame_cannot_be_correlated(frame: bytes) -> None:
     script = """
 from bench_analysis_mcp import ghidra_worker
 ghidra_worker.MAX_REQUEST_BYTES = 128
@@ -628,7 +840,7 @@ ghidra_worker.main()
     )
     try:
         assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write(b" " * 130)
+        proc.stdin.write(frame)
         await proc.stdin.drain()
         async with asyncio.timeout(3):
             assert await proc.stdout.read() == b""
@@ -637,6 +849,81 @@ ghidra_worker.main()
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
+
+
+@pytest.mark.parametrize("fatal_result", ["native", "native_wrapped", "oversized"])
+async def test_ghidra_retires_only_on_typed_fatal_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fatal_result: str,
+) -> None:
+    if fatal_result in ("native", "native_wrapped"):
+        import jpype
+
+        try:
+            jpype.getDefaultJVMPath()
+        except jpype.JVMNotFoundException:
+            pytest.skip("JVM unavailable")
+    monkeypatch.setattr(ghidra_protocol, "MAX_RESPONSE_BYTES", 256)
+    client = GhidraWorkerClient(workspace=tmp_path)
+    script = """
+import sys
+
+from bench_analysis_mcp import ghidra_protocol, ghidra_worker
+from bench_analysis_mcp.errors import ToolInputError
+
+ghidra_protocol.MAX_RESPONSE_BYTES = 256
+
+def handle(self, params):
+    query = params["query"]
+    if query == "typed-error":
+        raise ToolInputError("ordinary input error")
+    if query == "mention":
+        raise ValueError("invalid name 'java.lang.OutOfMemoryError'")
+    if query == "native":
+        import jpype
+
+        jpype.startJVM("-Xmx64m")
+        raise jpype.JClass("java.lang.OutOfMemoryError")("fixture VM failure")
+    if query == "native_wrapped":
+        import jpype
+
+        jpype.startJVM("-Xmx64m")
+        cause = jpype.JClass("java.lang.OutOfMemoryError")("fixture wrapped VM failure")
+        raise jpype.JClass("java.lang.RuntimeException")("outer wrapper", cause)
+    if query == "oversized":
+        try:
+            raise MemoryError("fixture memory failure")
+        except MemoryError:
+            raise RuntimeError("x" * 1024) from None
+    return {"query": query}
+
+ghidra_worker._WorkerState.op_list_languages = handle
+# Hold the process open during shutdown so only the client's explicit retirement can reap it.
+ghidra_worker._WorkerState.close_all = lambda self: sys.stdin.buffer.read()
+ghidra_worker.main()
+"""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", script, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        start_new_session=True, limit=256,
+    )
+    client._proc = proc
+    try:
+        async with asyncio.timeout(5):
+            with pytest.raises(ToolInputError, match="ordinary input error"):
+                await client.list_languages("typed-error")
+            with pytest.raises(ToolInputError, match="invalid name 'java.lang.OutOfMemoryError'"):
+                await client.list_languages("mention")
+            assert (await client.list_languages("next"))["query"] == "next"
+            expected = (
+                "fixture VM failure" if fatal_result == "native"
+                else "outer wrapper" if fatal_result == "native_wrapped"
+                else "Ghidra response exceeds 256 bytes"
+            )
+            with pytest.raises(GhidraError, match=expected):
+                await client.list_languages(fatal_result)
+            assert proc.returncode == -signal.SIGKILL
+            assert not client.running
+    finally:
+        await client.shutdown()
 
 
 async def test_ghidra_rejects_oversized_request_before_starting_worker(
@@ -662,6 +949,9 @@ async def test_ghidra_rejects_oversized_request_before_starting_worker(
         b'{"id":1,"ok":true,"result":{"a":1,"a":2}}\n',
         b'{"id":1,"ok":true,"result":{"number":1e999}}\n',
         b'{"id":1,"ok":false,"error_code":"ghidra_error","error":[]}\n',
+        b'{"id":1,"ok":false,"error_code":"ghidra_error","error":"fatal","worker_exiting":1}\n',
+        b'{"id":1,"ok":false,"error_code":"tool_input_error","error":"fatal","worker_exiting":true}\n',
+        b'{"id":1,"ok":true,"result":{},"worker_exiting":true}\n',
         b'{"id":1,"ok":true,"result":{},"error":"contradictory"}\n',
         b'{"id":1,"ok":true,"result":{"too_deep":' + b"[" * 65 + b"0" + b"]" * 65 + b"}}\n",
     ],
@@ -684,7 +974,9 @@ async def test_ghidra_client_discards_invalid_response_and_worker(tmp_path: Path
         await client.shutdown()
 
 
-async def test_ghidra_client_cancellation_stops_worker_with_unread_reply(tmp_path: Path) -> None:
+async def test_ghidra_client_cancellation_stops_worker_with_unread_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     client = GhidraWorkerClient(workspace=tmp_path)
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -693,21 +985,127 @@ async def test_ghidra_client_cancellation_stops_worker_with_unread_reply(tmp_pat
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
     )
     client._proc = proc
+    retiring = asyncio.Event()
+    release = asyncio.Event()
+    wait_for_worker = client._wait_for_worker
+
+    async def pause_retirement(worker: asyncio.subprocess.Process) -> None:
+        retiring.set()
+        await release.wait()
+        await wait_for_worker(worker)
+
+    monkeypatch.setattr(client, "_wait_for_worker", pause_retirement)
     request = asyncio.create_task(client.list_languages())
     try:
         assert proc.stderr is not None
         assert await asyncio.wait_for(proc.stderr.readline(), timeout=3) == b"received\n"
         request.cancel()
+        await asyncio.wait_for(retiring.wait(), timeout=3)
+        request.cancel()
+        await asyncio.sleep(0)
+        assert not request.done()
+        release.set()
         with pytest.raises(asyncio.CancelledError):
             await request
         assert proc.returncode is not None
         assert not client.running
     finally:
+        release.set()
         if not request.done():
             request.cancel()
             await asyncio.gather(request, return_exceptions=True)
+        await client.shutdown()
+
+
+@pytest.mark.parametrize("level_cancellation", [False, True], ids=["asyncio", "anyio"])
+async def test_ghidra_cancelled_startup_reaps_first_worker_before_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level_cancellation: bool,
+) -> None:
+    client = GhidraWorkerClient(workspace=tmp_path)
+    original_spawn = asyncio.create_subprocess_exec
+    started, release = asyncio.Event(), asyncio.Event()
+    workers: list[asyncio.subprocess.Process] = []
+    scope = CancelScope()
+    echo = (
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    request = json.loads(line)\n"
+        "    print(json.dumps(dict(id=request['id'], ok=True, result=request['params'])), flush=True)\n"
+    )
+
+    async def spawn(*cmd, **kwargs):
+        if workers:
+            assert workers[-1].returncode is not None
+        worker = await original_spawn(sys.executable, "-c", echo, **kwargs)
+        workers.append(worker)
+        if len(workers) == 1:
+            started.set()
+            await release.wait()
+        return worker
+
+    async def initial_request() -> None:
+        with scope:
+            await client.list_languages("cancelled")
+            pytest.fail("cancelled startup returned a reply")
+
+    monkeypatch.setattr(ghidra_client, "discover_ghidra_dir", lambda _: tmp_path)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    request = asyncio.create_task(initial_request())
+    try:
+        async with asyncio.timeout(3):
+            await started.wait()
+            if level_cancellation:
+                scope.cancel()
+            else:
+                request.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            if level_cancellation:
+                await request
+                assert scope.cancelled_caught
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+            assert workers[0].returncode is not None
+            assert (await client.list_languages("fresh"))["query"] == "fresh"
+            assert len(workers) == 2
+    finally:
+        release.set()
+        if not request.done():
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+        await client.shutdown()
+        for worker in workers:
+            if worker.returncode is None:
+                worker.kill()
+                await worker.communicate()
+
+
+async def test_ghidra_precancelled_warm_request_does_not_dispatch(tmp_path: Path) -> None:
+    client = GhidraWorkerClient(workspace=tmp_path)
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import sys; print(sum(1 for _ in sys.stdin))",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    client._proc = proc
+    try:
+        with CancelScope() as scope:
+            scope.cancel()
+            await client.list_languages()
+        assert scope.cancelled_caught
+        assert client.running
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.close()
+        async with asyncio.timeout(3):
+            assert await proc.stdout.readline() == b"0\n"
+    finally:
         await client.shutdown()
 
 
@@ -729,7 +1127,8 @@ async def test_ghidra_request_deadline_includes_writing_to_stdin(tmp_path: Path)
         await client.shutdown()
 
 
-async def test_ghidra_client_drains_stdout_during_shutdown(tmp_path: Path) -> None:
+@pytest.mark.parametrize("cancelled", [False, True], ids=["normal", "cancelled-anyio-scope"])
+async def test_ghidra_client_drains_stdout_during_shutdown(tmp_path: Path, cancelled: bool) -> None:
     client = GhidraWorkerClient(workspace=tmp_path)
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -742,7 +1141,10 @@ async def test_ghidra_client_drains_stdout_during_shutdown(tmp_path: Path) -> No
     client._proc = proc
     try:
         async with asyncio.timeout(3):
-            await client.shutdown()
+            with CancelScope() as scope:
+                if cancelled:
+                    scope.cancel()
+                await client.shutdown()
         assert proc.returncode == 0
         assert not client.running
     finally:
@@ -780,6 +1182,91 @@ async def test_ghidra_client_cancelled_shutdown_reaps_worker(tmp_path: Path) -> 
             await proc.wait()
 
 
+@pytest.mark.parametrize("cancelled", [False, True], ids=["graceful", "cancelled-while-queued"])
+async def test_ghidra_shutdown_joins_active_request_and_rejects_queued_work(tmp_path: Path, cancelled: bool) -> None:
+    client = GhidraWorkerClient(workspace=tmp_path)
+    script = (
+        "import json, os, sys\n"
+        "req = json.loads(sys.stdin.readline())\n"
+        "print('active', file=sys.stderr, flush=True)\n"
+        "os.read(int(sys.argv[1]), 1)\n"
+        "print(json.dumps(dict(id=req['id'], ok=True, result=req['params'])), flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    gate_read, gate_write = os.pipe()
+    with os.fdopen(gate_read, "rb") as gate, os.fdopen(gate_write, "wb", buffering=0) as release:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", script, str(gate.fileno()), pass_fds=(gate.fileno(),), start_new_session=True,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        client._proc = proc
+        request = asyncio.create_task(client.list_languages("active"))
+        tasks = [request]
+        try:
+            async with asyncio.timeout(3):
+                assert proc.stderr is not None and await proc.stderr.readline() == b"active\n"
+                shutdown = asyncio.create_task(client.shutdown())
+                tasks.append(shutdown)
+                await asyncio.sleep(0)
+                if cancelled:
+                    shutdown.cancel()
+                    await asyncio.sleep(0)
+                    shutdown.cancel()
+                queued = asyncio.create_task(client.list_languages("queued"))
+                tasks.append(queued)
+                await asyncio.sleep(0)
+                assert not shutdown.done()
+                release.write(b"!")
+                assert (await request)["query"] == "active"
+                if cancelled:
+                    with pytest.raises(asyncio.CancelledError):
+                        await shutdown
+                else:
+                    await shutdown
+                assert proc.returncode == (-signal.SIGKILL if cancelled else 0)
+                with pytest.raises(GhidraError, match="client is shut down"):
+                    await queued
+        finally:
+            release.close()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await client.shutdown()
+
+
+async def test_ghidra_staged_import_cannot_restart_a_closed_client(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "fw.bin").write_bytes(b"sample")
+    client = GhidraWorkerClient(workspace=tmp_path)
+    snapshot_ready, release = Event(), Event()
+    snapshots = []
+    snapshot = ghidra_client.snapshot_workspace_file
+
+    def pause_snapshot(*args):
+        result = snapshot(*args)
+        snapshots.append(result[0])
+        snapshot_ready.set()
+        assert release.wait(3)
+        return result
+
+    monkeypatch.setattr(ghidra_client, "snapshot_workspace_file", pause_snapshot)
+    opening = asyncio.create_task(client.open_binary("fw.bin"))
+    try:
+        async with asyncio.timeout(4):
+            assert await asyncio.to_thread(snapshot_ready.wait, 3)
+            await client.shutdown()
+            release.set()
+            with pytest.raises(GhidraError, match="client is shut down"):
+                await opening
+        assert not client.running
+        assert not snapshots[0].exists()
+        assert not (tmp_path / "analysis_cache").exists()
+    finally:
+        release.set()
+        await asyncio.gather(opening, return_exceptions=True)
+        await client.shutdown()
+
+
 async def test_ghidra_query_unknown_program_does_not_start_worker(tmp_path: Path) -> None:
     client = GhidraWorkerClient(workspace=tmp_path)
     try:
@@ -798,52 +1285,41 @@ def _known_image(
     return ghidra_client._describe_program(client.workspace, source, lang, base)
 
 
-async def test_ghidra_cancelling_metadata_commit_keeps_newer_open_order(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "older").write_bytes(b"image")
-    (tmp_path / "newer").write_bytes(b"image")
-    client = GhidraWorkerClient(workspace=tmp_path)
-    known = _known_image(client, "older")
-    Path(known.project_dir).mkdir(parents=True)
-    store = client._save_known_metadata
-    loop = asyncio.get_running_loop()
-    started = asyncio.Event()
-    release = Event()
-
-    def paused_store(program):
-        if program.rel_path == "older":
-            loop.call_soon_threadsafe(started.set)
-            assert release.wait(5)
-        store(program)
-
-    async def reopen(program):
-        return {"program_id": program.program_id, "path": program.rel_path, "cached": True}
-
-    monkeypatch.setattr(client, "_save_known_metadata", paused_store)
-    monkeypatch.setattr(client, "_open_program_locked", reopen)
-    older = asyncio.create_task(client.open_binary("older"))
-    newer = None
+def _write_known_program_metadata(known: ghidra_client._KnownProgram) -> Path:
+    directory = Path(known.project_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        async with asyncio.timeout(4):
-            await started.wait()
-            older.cancel()
-            newer = asyncio.create_task(client.open_binary("newer"))
-            await asyncio.sleep(0)
-            assert not older.done()
-            release.set()
-            with pytest.raises(asyncio.CancelledError):
-                await older
-            assert (await newer)["path"] == "newer"
-        metadata = client._load_known_from_disk_cache(known.program_id)
-        assert metadata is not None and metadata.rel_path == "newer"
+        ghidra_cache.publish_project_metadata(
+            fd, known.program_id, known.rel_path, known.language_id, known.base_address,
+        )
     finally:
-        release.set()
-        tasks = (older,) if newer is None else (older, newer)
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        os.close(fd)
+    return directory / ghidra_cache.METADATA_FILENAME
+
+
+def test_ghidra_metadata_reuses_unchanged_record_and_publishes_to_owned_directory(tmp_path: Path) -> None:
+    (tmp_path / "image").write_bytes(b"input bytes")
+    client = GhidraWorkerClient(workspace=tmp_path)
+    known = _known_image(client, "image")
+    meta = _write_known_program_metadata(known)
+    original = meta.stat()
+    _write_known_program_metadata(known)
+    assert os.path.samestat(meta.stat(), original)
+
+    directory = meta.parent
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        moved = directory.rename(tmp_path / "original_project")
+        directory.mkdir()
+        ghidra_cache.publish_project_metadata(fd, known.program_id, "renamed", known.language_id, known.base_address)
+        assert json.loads((moved / meta.name).read_bytes())["rel_path"] == "renamed"
+        assert not meta.exists()
+        with pytest.raises(GhidraError, match="metadata exceeds"):
+            ghidra_cache.publish_project_metadata(fd, known.program_id, "x" * 32768, None, None)
+        assert json.loads((moved / meta.name).read_bytes())["rel_path"] == "renamed"
+    finally:
+        os.close(fd)
 
 
 @pytest.mark.parametrize("bad_metadata", [b"[]", b"\xff", b" " * 32769, b'{"program_id":"wrong","rel_path":"input"}'])
@@ -851,21 +1327,35 @@ def test_ghidra_disk_cache_refuses_invalid_metadata(tmp_path: Path, bad_metadata
     (tmp_path / "input").write_bytes(b"input bytes")
     client = GhidraWorkerClient(workspace=tmp_path)
     known = _known_image(client, "input")
-    Path(known.project_dir).mkdir(parents=True)
-    client._save_known_metadata(known)
+    meta = _write_known_program_metadata(known)
     assert client._load_known_from_disk_cache(known.program_id) == known
 
-    (Path(known.project_dir) / "meta.json").write_bytes(bad_metadata)
+    meta.write_bytes(bad_metadata)
     assert client._load_known_from_disk_cache(known.program_id) is None
+
+
+def test_ghidra_disk_cache_refuses_valid_metadata_rewritten_after_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bench_analysis_mcp import workspace
+
+    (tmp_path / "input").write_bytes(b"input bytes")
+    client = GhidraWorkerClient(workspace=tmp_path)
+    known = _known_image(client, "input")
+    meta = _write_known_program_metadata(known)
+    os.utime(meta, (1, 1))
+    with meta.open("rb") as fh:
+        before = os.fstat(fh.fileno())
+        meta.write_bytes(meta.read_bytes().replace(b'"input"', b'"other"'))
+        monkeypatch.setattr(workspace, "open_workspace_ro", lambda *_, **__: nullcontext((fh, before, "meta.json")))
+        assert client._load_known_from_disk_cache(known.program_id) is None
 
 
 def test_ghidra_disk_cache_refuses_options_that_no_longer_match_the_project_id(tmp_path: Path) -> None:
     (tmp_path / "input").write_bytes(b"input bytes")
     client = GhidraWorkerClient(workspace=tmp_path)
     known = _known_image(client, "input")
-    Path(known.project_dir).mkdir(parents=True)
-    client._save_known_metadata(known)
-    meta = Path(known.project_dir) / "meta.json"
+    meta = _write_known_program_metadata(known)
     original = meta.read_bytes()
     meta.write_bytes(original.rstrip()[:-1] + b', "rel_path": "input"}')
     assert client._load_known_from_disk_cache(known.program_id) is None
@@ -881,8 +1371,7 @@ def test_ghidra_disk_cache_refuses_symlinked_parent(tmp_path: Path) -> None:
     (root / "image").write_bytes(b"input bytes")
     client = GhidraWorkerClient(workspace=root)
     known = _known_image(client, "image")
-    Path(known.project_dir).mkdir(parents=True)
-    client._save_known_metadata(known)
+    _write_known_program_metadata(known)
     cache = root / "analysis_cache"
     moved = cache.rename(tmp_path / "moved_cache")
     cache.symlink_to(moved, target_is_directory=True)
@@ -1578,6 +2067,23 @@ def test_header_probe_finds_embedded_tar_with_checksum_and_bounded_payload(
         assert [hit["offset"] for hit in hits if hit["kind"] == "tar"] == offsets
 
 
+@pytest.mark.parametrize("fmt", [tarfile.USTAR_FORMAT, tarfile.GNU_FORMAT])
+def test_header_probe_recognizes_signed_tar_checksums(tmp_path: Path, fmt: int) -> None:
+    header = bytearray(tarfile.TarInfo("café.txt").tobuf(format=fmt, encoding="latin-1"))
+    header[148:156] = b" " * 8
+    signed = sum(byte if byte < 128 else byte - 256 for byte in header)
+    assert signed != sum(header)
+    header[148:156] = f"{signed:06o}\x00 ".encode()
+    header = bytes(header)
+    assert tarfile.TarInfo.frombuf(header, "latin-1", "strict").name == "café.txt"
+
+    wrong = b"d" + header[1:]
+    path = tmp_path / "embedded.tar"
+    path.write_bytes(wrong + header)
+    report = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)
+    assert [hit["offset"] for hit in report["signatures"] if hit["kind"] == "tar"] == [len(wrong)]
+
+
 def _cpio_entry(
     name: bytes, payload: bytes = b"", *, magic: bytes = b"070701", mode: int = 0o100644,
     size: int | None = None, checksum: int | None = None,
@@ -1634,12 +2140,28 @@ def test_cpio_rejects_malformed_metadata_and_checks_crc_when_visible(
         ] == [(len(invalid), verified) for verified in expected]
 
 
+def test_cpio_swupdate_requires_checksum_for_symlink_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    valid = _cpio_entry(b"init", b"bin/init", magic=b"070704", mode=0o120777)
+    missing = _cpio_entry(b"init", b"bin/init", magic=b"070704", mode=0o120777, checksum=0)
+    prefix = missing + b"\0" * 4
+    path = tmp_path / "update.swu"
+    path.write_bytes(prefix + valid)
+    for end, verified in ((len(valid) - 1, False), (len(valid), True)):
+        monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", len(prefix) + end)
+        hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
+        assert [(hit["offset"], hit["details"]["checksum_verified"]) for hit in hits if hit["kind"] == "cpio"] == [
+            (len(prefix), verified),
+        ]
+
+
 def test_cpio_swupdate_checks_large_members_against_the_full_artifact_extent() -> None:
     size = (1 << 32) + 4
     header = _cpio_entry(b"image", magic=b"070704", size=size, checksum=1)
     end = len(header) + size
-    assert not list(triage._cpio_records(header, end - 1))
-    assert list(triage._cpio_records(header, end)) == [
+    assert not list(triage._cpio_records(header, end - 1, cancel=None))
+    assert list(triage._cpio_records(header, end, cancel=None)) == [
         (0, {"format": "swupdate", "record": "member", "data_size": size, "checksum_verified": False}),
     ]
 
@@ -1669,6 +2191,42 @@ def test_header_probe_checks_gnu_tar_sparse_extension_extent(tmp_path: Path, mon
         monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", visible)
         hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
         assert [hit["offset"] for hit in hits if hit["kind"] == "tar"] == expected
+
+
+@pytest.mark.parametrize("kind", ["cpio", "tar"])
+def test_archive_scan_cancels_before_validating_another_member(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    cancel = Event()
+    checked = []
+
+    if kind == "cpio":
+        member = _cpio_entry(b"resource", b"notes")
+
+        class Fields:
+            def fullmatch(self, _data, start, _end):
+                checked.append(start)
+                cancel.set()
+                return None
+
+        monkeypatch.setattr(triage, "_CPIO_HEX_FIELDS", Fields())
+        first = 6
+    else:
+        member = tarfile.TarInfo("resource").tobuf(format=tarfile.USTAR_FORMAT)
+
+        def reject(_data, off, *_args, **_kwargs):
+            checked.append(off)
+            cancel.set()
+            return False
+
+        monkeypatch.setattr(triage, "_tar_member_fits", reject)
+        first = 0
+
+    path = tmp_path / "archive.bin"
+    path.write_bytes(member * 2)
+    with pytest.raises(WorkCancelled):
+        triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    assert checked == [first]
 
 
 @pytest.mark.parametrize("endian", ["<", ">"])
@@ -1712,6 +2270,8 @@ def test_header_probe_validates_ubi_crc_and_geometry(tmp_path: Path, monkeypatch
         erase_header(counter=1 << 31),
         erase_header(vid=63),
         erase_header(vid=512, data=575),
+        erase_header(data=1536),  # Cannot be the next aligned offset after byte 576.
+        erase_header(data=2049),
         erase_header(data=1 << 24),
     ))
     path = tmp_path / "ubi.bin"
@@ -1725,6 +2285,12 @@ def test_header_probe_validates_ubi_crc_and_geometry(tmp_path: Path, monkeypatch
             assert ubi[0]["details"] == {
                 "version": 1, "erase_counter": 12, "vid_header_offset": 512, "data_offset": 2048, "image_sequence": 345,
             }
+    # NOR can use a one-byte I/O unit; custom offsets need not be multiples of four.
+    custom = erase_header(vid=65, data=129)
+    monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", len(custom))
+    path.write_bytes(custom.ljust(129, b"\xff"))
+    hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
+    assert [hit["details"]["data_offset"] for hit in hits if hit["kind"] == "ubi"] == [129]
 
 
 def _ubifs_node(node_type: int, body: bytes, *, group: int = 0, size: int | None = None) -> bytes:
@@ -1786,6 +2352,74 @@ def test_header_probe_checks_ubifs_variable_node_layouts(tmp_path: Path) -> None
     hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
     assert [(hit["offset"], hit["details"]["node_type"], hit["details"]["size_bytes"])
             for hit in hits if hit["kind"] == "ubifs"] == expected
+
+
+def test_header_probe_checks_ubifs_inode_and_data_payload_geometry(tmp_path: Path) -> None:
+    def inode(links: int, inline_size: int, payload: bytes = b"", *, compression: int = 0) -> bytes:
+        body = struct.pack("<68xI16xI16xH26x", links, inline_size, compression)
+        return _ubifs_node(0, body + payload)
+
+    def data(unpacked: int, payload: bytes, *, compression: int = 0, compressed: int = 0) -> bytes:
+        return _ubifs_node(1, struct.pack("<16xIHH", unpacked, compression, compressed) + payload)
+
+    invalid = b"".join((
+        inode(1, 5),
+        inode(0, 5, b"bad"),  # Deletion nodes may omit the entire payload, not part of it.
+        inode(0, 4097),
+        inode(1, 0, compression=4),
+        data(0, b"x"),
+        data(4097, b"x"),
+        data(1, b""),
+        data(1, b"x", compression=4),
+        data(2, b"x"),
+        data(2, bytes(16), compressed=3),
+        data(2, bytes(15), compressed=2),
+    ))
+    payload = b"x" * 1024
+    records = (
+        (inode(1, 5, b"abcde"), "inode"),
+        (inode(0, 5), "inode"),
+        (data(1, b"x"), "data"),
+        (data(2, bytes(16), compressed=2), "data"),
+        (data(len(payload), zlib.compress(payload), compression=2), "data"),
+    )
+    image = bytearray(invalid)
+    expected = []
+    for node, kind in records:
+        expected.append((len(image), kind, len(node)))
+        image.extend(node)
+    path = tmp_path / "node-geometry.bin"
+    path.write_bytes(image)
+    hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
+    assert [
+        (hit["offset"], hit["details"]["node_type"], hit["details"]["size_bytes"])
+        for hit in hits if hit["kind"] == "ubifs"
+    ] == expected
+
+
+@pytest.mark.parametrize("kind", ["ubi", "ubifs", "jffs2"])
+def test_flash_scan_cancels_between_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    if kind == "ubi":
+        header = struct.pack(">4sB3xQIII36x", b"UBI#", 1, 1, 64, 128, 0).ljust(128, b"\xff")
+    elif kind == "ubifs":
+        header = _ubifs_node(5, bytes(4))
+    else:
+        header = struct.pack("<HHII", 0x1985, 0x2003, 12, 0)
+    path = tmp_path / "flash.bin"
+    path.write_bytes(header * 2)
+    cancel = Event()
+    calls = 0
+
+    def reject(_view, _initial_state):
+        nonlocal calls
+        calls += 1
+        cancel.set()
+        return -1  # Ensure the current candidate is rejected before iteration continues.
+
+    monkeypatch.setattr(triage, "_raw_crc32", reject)
+    with pytest.raises(WorkCancelled):
+        triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    assert calls == 1
 
 
 def test_header_probe_verifies_large_ubifs_nodes_and_preserves_small_hits(tmp_path: Path) -> None:
@@ -1874,6 +2508,18 @@ def test_android_sparse_rejects_inconsistent_sizes_and_never_expands_holes(tmp_p
         (h["offset"], h["details"]["expanded_size_bytes"], h["details"]["stored_size_bytes"])
         for h in report["signatures"] if h["kind"] == "android_sparse"
     ] == [(len(invalid), blocks * 4096, len(hole))]
+
+
+def test_android_sparse_preserves_scan_work_after_incomplete_candidates(tmp_path: Path) -> None:
+    image = _sparse_image([(0xCAC3, 1, b"")] * 32, 32)
+    headers = image[:28] * 129
+    path = tmp_path / "sparse.img"
+    path.write_bytes(headers + image)
+    hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
+    assert [
+        (hit["offset"], hit["details"]["stored_size_bytes"])
+        for hit in hits if hit["kind"] == "android_sparse"
+    ] == [(len(headers), len(image))]
 
 
 @pytest.mark.parametrize(("version", "kernel", "has_ramdisk", "signature"), [
@@ -1977,19 +2623,64 @@ def test_android_vendor_boot_v4_checks_fragment_coverage_names_and_table_bounds(
     prefix = invalid + b"embed:"
     path = tmp_path / "vendor_boot.img"
     path.write_bytes(prefix + valid)
-    for cut in (2128, 3 * page + stride, len(valid)):
+    table_start = 3 * page
+    for cut in (2128, table_start + stride, table_start + stride + 44, table_start + 2 * stride, len(valid)):
         monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", len(prefix) + cut)
         report = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)
         assert [(h["offset"], h["details"]) for h in report["signatures"] if h["kind"] == "android_vendor_boot"] == [
             (len(prefix), {
                 "header_version": 4, "page_size": page, "ramdisk_size_bytes": len(ramdisk), "dtb_size_bytes": len(dtb),
                 "component_extent_bytes": len(valid), "bootconfig_size_bytes": len(bootconfig),
-                "ramdisk_table_entries": 2, "ramdisk_table_verified": cut == len(valid),
+                "ramdisk_table_entries": 2, "ramdisk_table_verified": cut >= table_start + len(valid_table),
             }),
         ]
     path.write_bytes(prefix + valid[:-1])
     report = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)
     assert not any(h["kind"] == "android_vendor_boot" for h in report["signatures"])
+
+    for table, cut in (
+        (entry(4, 7, b"dlkm") + entry(7, 0, b"platform"), table_start + 44),
+        (entry(3, 7, b"platform") + entry(7, 0, b"platform"), table_start + stride + 44),
+    ):
+        path.write_bytes(image(table))
+        monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", cut)
+        hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
+        assert not any(hit["kind"] == "android_vendor_boot" for hit in hits)
+
+
+@pytest.mark.parametrize("kind", ["sparse", "boot", "vendor"])
+def test_android_image_scan_stops_between_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    if kind == "sparse":
+        image = _sparse_image([(0xCAC3, 1, b"")], 1)
+        field = "_ANDROID_SPARSE_HEADER"
+    elif kind == "boot":
+        header = struct.pack("<8s9I", b"ANDROID!", 1, 0, 0, 1580, 0, 0, 0, 0, 3)
+        image = header.ljust(4096, b"\0") + b"k"
+        field = "_ANDROID_BOOT_FIELDS"
+    else:
+        image = _vendor_boot_header(3, 4096, b"init", b"").ljust(4096, b"\0") + b"init"
+        field = "_ANDROID_VENDOR_BOOT_FIELDS"
+    path = tmp_path / "images.bin"
+    path.write_bytes(image * 2)
+    cancel = Event()
+    offsets = []
+    fields = getattr(triage, field)
+
+    class ObservedHeader:
+        size = fields.size
+
+        def unpack_from(self, data, off):
+            offsets.append(off)
+            result = fields.unpack_from(data, off)
+            cancel.set()
+            return result
+
+    monkeypatch.setattr(triage, field, ObservedHeader())
+    with pytest.raises(WorkCancelled):
+        triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    assert offsets == [0]
 
 
 def _avb_meta_fixture(descriptors: bytes, *, signed: bool = False) -> bytes:
@@ -2039,6 +2730,37 @@ def test_avb_vbmeta_checks_visible_descriptor_framing_and_auth_extents(
         })] if cut >= 256 else [])
 
 
+def test_avb_preserves_descriptor_budget_after_incomplete_metadata(tmp_path: Path) -> None:
+    descriptor = struct.pack(">2Q8s", 9000, 8, b"future")
+    metadata = _avb_meta_fixture(descriptor * 48)
+    headers = metadata[:256] * 8
+    path = tmp_path / "vbmeta.bin"
+    path.write_bytes(headers + metadata)
+    hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
+    assert [(hit["offset"], hit["details"]["descriptor_count"]) for hit in hits if hit["kind"] == "avb_vbmeta"] == [
+        (len(headers), 48),
+    ]
+
+
+def test_avb_cancels_between_metadata_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "vbmeta.bin"
+    path.write_bytes(_avb_meta_fixture(b"") * 2)
+    cancel = Event()
+    offsets = []
+    parse = triage._parse_avb_vbmeta
+
+    def parse_then_cancel(data, off, *args, **kwargs):
+        offsets.append(off)
+        details = parse(data, off, *args, **kwargs)
+        cancel.set()
+        return details
+
+    monkeypatch.setattr(triage, "_parse_avb_vbmeta", parse_then_cancel)
+    with pytest.raises(WorkCancelled):
+        triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    assert offsets == [0]
+
+
 def test_avb_footer_follows_bounded_link_beyond_uniform_prefix_without_duplicate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2070,6 +2792,37 @@ def test_avb_footer_follows_bounded_link_beyond_uniform_prefix_without_duplicate
         assert [(h["offset"], h["kind"]) for h in report["signatures"] if h["kind"].startswith("avb_")] == [
             (8192, "avb_vbmeta"),
         ]
+
+
+@pytest.mark.parametrize("stop_at", ["invalid_footer", "footer", "metadata"])
+def test_avb_tail_cancels_between_reads_and_parsing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_at: str,
+) -> None:
+    path = tmp_path / "partition.img"
+    image = _avb_partition_fixture(_avb_meta_fixture(b""))
+    if stop_at == "invalid_footer":
+        image = image[:-1] + b"x"
+    path.write_bytes(image)
+    footer = len(image) - 64
+    vbmeta = 8192
+    cancelled_offset = vbmeta if stop_at == "metadata" else footer
+    reads = []
+    cancel = Event()
+    pread = triage._pread_exact
+
+    def read_then_cancel(fd: int, size: int, offset: int, clean_rel: str) -> bytes:
+        reads.append(offset)
+        data = pread(fd, size, offset, clean_rel)
+        if offset == cancelled_offset:
+            cancel.set()
+        return data
+
+    monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", 512)
+    monkeypatch.setattr(triage, "_pread_exact", read_then_cancel)
+    monkeypatch.setattr(triage, "_parse_avb_vbmeta", lambda *_args: pytest.fail("parsed metadata after cancellation"))
+    with pytest.raises(WorkCancelled):
+        triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    assert reads == ([footer, vbmeta] if stop_at == "metadata" else [footer])
 
 
 def test_avb_tail_probe_is_covered_by_stable_file_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2150,13 +2903,80 @@ def test_ext4_checks_primary_and_group0_checksums_at_their_scan_boundaries(
         ]
 
 
+@pytest.mark.parametrize("desc_size", [32, 64])
+def test_ext4_checks_gdt_crc16_at_descriptor_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, desc_size: int,
+) -> None:
+    image = bytearray(_ext4_fixture())
+    struct.pack_into("<II", image, 1024 + 0x60, 0xC0 if desc_size == 64 else 0x40, 0x10)
+    descriptor = 4096
+    checksum = descriptor + 30
+    crc_input = image[1024 + 0x68:1024 + 0x78] + bytes(4) + image[descriptor:checksum]
+    crc_input += image[checksum + 2:descriptor + desc_size]
+    struct.pack_into("<H", image, checksum, _fixture_crc32(crc_input, state=0xFFFF, polynomial=0xA001))
+    damaged = image.copy()
+    # For the 64-byte case change a byte after the checksum field but outside the address fields.
+    damaged[descriptor + (44 if desc_size == 64 else 24)] ^= 1
+    path = tmp_path / "gdt-crc.ext4"
+    path.write_bytes(damaged + image)
+    for end, checked in ((descriptor + desc_size - 1, False), (descriptor + desc_size, True)):
+        monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", len(image) + end)
+        hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
+        assert [(h["offset"], h["details"]["group0_descriptor_checked"]) for h in hits if h["kind"] == "ext4"] == [
+            (len(image), checked),
+        ]
+
+
+@pytest.mark.parametrize("flex", [False, True])
+@pytest.mark.parametrize("location", [(32, 33, 34), (2, 3, 31)])
+def test_ext4_checks_visible_group0_addresses_against_group_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flex: bool, location: tuple[int, int, int],
+) -> None:
+    image = bytearray(_ext4_fixture())
+    image.extend(bytes(len(image)))
+    struct.pack_into("<2I", image, 1024, 64, 64)
+    struct.pack_into("<I", image, 1024 + 0x28, 32)
+    struct.pack_into("<I", image, 1024 + 0x60, 0xC0 | (0x200 if flex else 0))
+    struct.pack_into("<3I", image, 4096, *location)
+    path = tmp_path / "group0.ext4"
+    path.write_bytes(image)
+    for cut, expected in ((43, [False]), (44, [False] if flex else []), (64, [True] if flex else [])):
+        monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", 4096 + cut)
+        hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
+        assert [h["details"]["group0_descriptor_checked"] for h in hits if h["kind"] == "ext4"] == expected
+
+
+def test_ext4_stops_between_superblock_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "embedded.ext4"
+    path.write_bytes(_ext4_fixture() * 2)
+    cancel = Event()
+    slots = []
+    validate = triage._has_ext4_group0
+
+    def validate_then_cancel(data, slot, *args):
+        slots.append(slot)
+        result = validate(data, slot, *args)
+        cancel.set()
+        return result
+
+    monkeypatch.setattr(triage, "_has_ext4_group0", validate_then_cancel)
+    with pytest.raises(WorkCancelled):
+        triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    assert slots == [4096]
+
+
 def test_ext4_rejects_impossible_inode_bitmap_and_image_extents(tmp_path: Path) -> None:
     image = _ext4_fixture()
+    odd_inode_count = bytearray(image)
+    struct.pack_into("<I", odd_inode_count, 1024, 17)
+    struct.pack_into("<I", odd_inode_count, 1024 + 0x28, 17)
+    struct.pack_into("<H", odd_inode_count, 1024 + 0x58, 4096)
     invalid = b"".join((
         image[:1024] + struct.pack("<I", 17) + image[1028:],  # Group and total inode counts disagree.
         image[:4096] + struct.pack("<I", 4) + image[4100:],  # Block bitmap overlaps the inode table.
         image[:4096 + 36] + struct.pack("<I", 1) + image[4096 + 40:],  # Inode bitmap beyond the image.
         image[:1024 + 0xFE] + struct.pack("<H", 48) + image[1024 + 0x100:],  # Too small for a 64-bit descriptor.
+        odd_inode_count,  # The inode bitmap needs a whole number of bytes.
     ))
     path = tmp_path / "bad.ext4"
     path.write_bytes(invalid + image + image[:-1])
@@ -2174,8 +2994,8 @@ def test_ext4_uses_high_block_count_with_a_clipped_64bit_superblock() -> None:
     struct.pack_into("<2I", prefix, 1024 + 0x20, 32768, 32768)
     struct.pack_into("<I", prefix, 1024 + 0x150, 1)
     size = blocks * 4096
-    assert not list(triage._ext4_filesystems(bytes(prefix), size - 1))
-    (offset, info), = triage._ext4_filesystems(bytes(prefix), size)
+    assert not list(triage._ext4_filesystems(bytes(prefix), size - 1, cancel=None))
+    (offset, info), = triage._ext4_filesystems(bytes(prefix), size, cancel=None)
     assert offset == 0 and info["size_bytes"] == size and info["block_group_count"] == groups
 
 
@@ -2192,6 +3012,7 @@ def _erofs_fixture(block_size: int = 4096, *, checksum: bool = False) -> tuple[b
     image[sb + 48 : sb + 64] = _EROFS_UUID.bytes
     image[sb + 64 : sb + 80] = b"system-rootfs-01"
     struct.pack_into("<HHH", image, root, 5, 1, 0o40755)  # Extended inline directory with a 12-byte xattr body.
+    struct.pack_into("<Q", image, root + 8, 24)
     checksum_end = block_size if block_size > 1024 else sb + block_size
     if checksum:
         struct.pack_into("<I", image, sb + 4, _fixture_crc32(image[sb:checksum_end]))
@@ -2210,7 +3031,7 @@ def test_erofs_verifies_crc_and_root_inode_at_independent_scan_boundaries(
     path.write_bytes(prefix + image)
     for limit, expected in (
         (1151, None), (1152, (False, False)), (checksum_end - 1, (False, False)),
-        (checksum_end, (True, False)), (root + 75, (True, False)), (root + 76, (True, True)),
+        (checksum_end, (True, False)), (root + 99, (True, False)), (root + 100, (True, True)),
     ):
         monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", len(prefix) + limit)
         result = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)
@@ -2227,7 +3048,9 @@ def test_erofs_verifies_crc_and_root_inode_at_independent_scan_boundaries(
         }
 
 
-@pytest.mark.parametrize("corruption", ["format", "mode", "xattrs", "extslot", "feature", "inode_pointer", "truncated"])
+@pytest.mark.parametrize(
+    "corruption", ["format", "mode", "xattrs", "extslot", "feature", "inode_pointer", "negative_size", "truncated"],
+)
 def test_erofs_rejects_bad_root_superblock_or_extent_without_relying_on_crc(corruption: str) -> None:
     image, root, _ = _erofs_fixture()
     if corruption == "truncated":
@@ -2240,47 +3063,103 @@ def test_erofs_rejects_bad_root_superblock_or_extent_without_relying_on_crc(corr
             "extslot": (1024 + 13, "<B", 255),  # Extended superblock overlaps the root inode.
             "feature": (1024 + 80, "<I", 0x200),
             "inode_pointer": (1024 + 40, "<I", 2),
+            "negative_size": (root + 8, "<Q", 1 << 63),
         }[corruption]
         struct.pack_into(fmt, image, off, value)
-    assert not list(triage._erofs_filesystems(bytes(image), len(image)))
+    assert not list(triage._erofs_filesystems(bytes(image), len(image), cancel=None))
 
 
 def test_erofs_bounds_external_device_table_without_requiring_external_payload() -> None:
     image, _, _ = _erofs_fixture()
     struct.pack_into("<I2xHH", image, 1024 + 80, 8, 2, 9)
-    (_, info), = triage._erofs_filesystems(bytes(image), len(image))
+    (_, info), = triage._erofs_filesystems(bytes(image), len(image), cancel=None)
     assert info["external_device_count"] == 2
     assert info["size_bytes"] == len(image)
     struct.pack_into("<H", image, 1024 + 86, 100)
-    assert not list(triage._erofs_filesystems(bytes(image), len(image)))
+    assert not list(triage._erofs_filesystems(bytes(image), len(image), cancel=None))
+
+
+@pytest.mark.parametrize("limit_kind", ["block", "device_table"])
+def test_erofs_root_inline_tail_must_fit_available_metadata_space(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit_kind: str,
+) -> None:
+    image, root, _ = _erofs_fixture()
+    limit = len(image)
+    if limit_kind == "device_table":
+        limit = 4224
+        struct.pack_into("<I2xHH", image, 1024 + 80, 8, 1, limit // 128)
+    root_end = root + 76  # Extended inode and 12-byte xattr body.
+    struct.pack_into("<Q", image, root + 8, limit - root_end)
+    path = tmp_path / "inline.erofs"
+    padding = b"unaligned"
+    path.write_bytes(padding + image)
+    for visible, checked in ((limit - 1, False), (limit, True)):
+        monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", len(padding) + visible)
+        hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
+        assert [(hit["offset"], hit["details"]["root_inode_checked"]) for hit in hits if hit["kind"] == "erofs"] == [
+            (len(padding), checked),
+        ]
+    # Include actual backing bytes in the block case so the test distinguishes block and file bounds.
+    if limit_kind == "block":
+        image.extend(bytes(4096))
+        struct.pack_into("<I", image, 1024 + 36, len(image) // 4096)
+    struct.pack_into("<Q", image, root + 8, limit - root_end + 1)
+    assert not list(triage._erofs_filesystems(bytes(image), len(image), cancel=None))
+
+
+def test_erofs_cancels_between_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    image, _, _ = _erofs_fixture()
+    path = tmp_path / "embedded.erofs"
+    path.write_bytes(image + image)
+    cancel = Event()
+    positions = []
+    read_inode = triage._erofs_inode
+
+    def cancel_after_inode(data, pos, *args):
+        positions.append(pos)
+        value = read_inode(data, pos, *args)
+        cancel.set()
+        return value
+
+    monkeypatch.setattr(triage, "_erofs_inode", cancel_after_inode)
+    with pytest.raises(WorkCancelled):
+        triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    assert positions == [4096 + 32]
 
 
 def test_erofs_reports_unknown_counts_and_checks_a_wide_root_nid() -> None:
     image, _, _ = _erofs_fixture()
     struct.pack_into("<Q", image, 1024 + 16, 0)
     struct.pack_into("<I", image, 1024 + 36, 0)
-    (_, info), = triage._erofs_filesystems(bytes(image), len(image))
+    (_, info), = triage._erofs_filesystems(bytes(image), len(image), cancel=None)
     assert info["inode_count"] is None and info["size_bytes"] is None and info["root_inode_checked"]
 
     struct.pack_into("<I", image, 1024 + 80, 0x80)
     struct.pack_into("<Q", image, 1024 + 112, (1 << 16) + 1)
     size = (1 << 32) * 4096  # High block count comes from the old 16-bit root NID field.
-    (_, info), = triage._erofs_filesystems(bytes(image), size)
+    (_, info), = triage._erofs_filesystems(bytes(image), size, cancel=None)
     assert info["size_bytes"] == size and not info["root_inode_checked"]
-    assert not list(triage._erofs_filesystems(bytes(image), size - 1))
+    assert not list(triage._erofs_filesystems(bytes(image), size - 1, cancel=None))
 
 
-def test_erofs_identifies_metadata_box_images_without_claiming_to_read_the_root() -> None:
-    image, root, _ = _erofs_fixture()
+@pytest.mark.parametrize("corrupt", ["type", "recursive", "short"])
+def test_erofs_bounds_metabox_root_without_decoding_metadata(corrupt: str) -> None:
+    image, box, _ = _erofs_fixture()
     image[1024 + 13] = 1
     struct.pack_into("<H", image, 1024 + 14, 0)  # Wide roots repurpose this field for the block count high word.
     struct.pack_into("<I", image, 1024 + 80, 0x180)
     struct.pack_into("<QQQ", image, 1024 + 112, (1 << 63) | 5, 0, 1)
-    struct.pack_into("<H", image, root + 4, 0o100644)
-    (_, info), = triage._erofs_filesystems(bytes(image), len(image))
-    assert not info["root_inode_checked"]
-    struct.pack_into("<Q", image, 1024 + 128, (1 << 63) | 1)
-    assert not list(triage._erofs_filesystems(bytes(image), len(image)))
+    struct.pack_into("<4HI", image, box, 2, 0, 0o100644, 1, 6 * 32)
+    for scan_end in (1159, box + 11, len(image)):
+        (_, info), = triage._erofs_filesystems(bytes(image[:scan_end]), len(image), cancel=None)
+        assert not info["root_inode_checked"]
+    if corrupt == "type":
+        struct.pack_into("<H", image, box + 4, 0o40755)
+    elif corrupt == "recursive":
+        struct.pack_into("<Q", image, 1024 + 128, (1 << 63) | 1)
+    else:
+        struct.pack_into("<I", image, box + 8, 6 * 32 - 1)
+    assert not list(triage._erofs_filesystems(bytes(image), len(image), cancel=None))
 
 
 _F2FS_FIXTURE_UUID = UUID("d8543408-4382-46cf-98f8-36a29869f3ce")
@@ -2307,14 +3186,18 @@ def _f2fs_fixture(block: int = 4096, *, checksum: bool = True, devices: tuple[in
     return prefix, blocks * block
 
 
-def _f2fs_fixture_write_checkpoint(prefix: bytearray, block: int, at: int, *, early_crc: bool) -> None:
-    stop = at + block
-    prefix.extend(bytes(max(0, stop - len(prefix))))
+def _f2fs_fixture_write_checkpoint(
+    prefix: bytearray, block: int, at: int, *, early_crc: bool, footer_version: int = 11, summary: int = 1,
+) -> None:
+    pack = 6
+    prefix.extend(bytes(max(0, at + pack * block - len(prefix))))
     offset = 192 if early_crc else block - 4
-    struct.pack_into("<II", prefix, at + 136, 6, 1)
-    struct.pack_into("<I", prefix, at + 164, offset)
-    crc = _fixture_crc32(prefix[at:at + offset] + prefix[at + offset + 4:stop], 0xF2F52010, 0xEDB88320)
-    struct.pack_into("<I", prefix, at + offset, crc)
+    for start, version in ((at, 11), (at + (pack - 1) * block, footer_version)):
+        struct.pack_into("<Q", prefix, start, version)
+        struct.pack_into("<II", prefix, start + 136, pack, summary)
+        struct.pack_into("<I", prefix, start + 164, offset)
+        covered = prefix[start:start + offset] + prefix[start + offset + 4:start + block]
+        struct.pack_into("<I", prefix, start + offset, _fixture_crc32(covered, 0xF2F52010, 0xEDB88320))
 
 
 @pytest.mark.parametrize(("block", "checksum"), [(4096, True), (16384, False), (65536, True)])
@@ -2362,6 +3245,49 @@ def test_f2fs_locates_a_lone_backup_in_a_padded_artifact_using_either_checkpoint
     assert not list(triage._f2fs_filesystems(extra + prefix, file_size))
 
 
+@pytest.mark.parametrize("fault", ["footer_crc", "footer_version", "summary_in_payload"])
+def test_f2fs_rejects_uncommitted_checkpoint_evidence(fault: str) -> None:
+    block = 4096
+    prefix, size = _f2fs_fixture(block, checksum=False)
+    prefix[:block] = bytes(block)
+    if fault == "summary_in_payload":
+        struct.pack_into("<I", prefix, block + 1024 + 1664, 1)
+    at = 2 * block
+    _f2fs_fixture_write_checkpoint(
+        prefix, block, at, early_crc=False, footer_version=12 if fault == "footer_version" else 11,
+    )
+    if fault == "footer_crc":
+        prefix[at + 6 * block - 1] ^= 1
+    assert not list(triage._f2fs_filesystems(bytes(prefix), size + 2 * block))
+    if fault == "summary_in_payload":
+        _f2fs_fixture_write_checkpoint(prefix, block, at, early_crc=False, summary=2)
+        (offset, info), = triage._f2fs_filesystems(bytes(prefix), size + 2 * block)
+        assert offset == 0 and info["superblock_copy"] == "backup"
+
+
+def test_f2fs_does_not_choose_between_two_complete_checkpoint_placements() -> None:
+    block = 4096
+    prefix, size = _f2fs_fixture(block)
+    prefix[:block] = bytes(block)
+    _f2fs_fixture_write_checkpoint(prefix, block, 2 * block, early_crc=True)
+    (offset, info), = triage._f2fs_filesystems(bytes(prefix), size + 2 * block)
+    assert offset == 0 and info["superblock_copy"] == "backup"
+    _f2fs_fixture_write_checkpoint(prefix, block, 3 * block, early_crc=False)
+    assert not list(triage._f2fs_filesystems(bytes(prefix), size + 2 * block))
+
+
+def test_f2fs_checkpoint_inference_never_uses_bytes_beyond_the_declared_primary_device() -> None:
+    block = 4096
+    prefix, _ = _f2fs_fixture(block, devices=(1, 8))
+    prefix[:block] = bytes(block)
+    primary_size = (2 + 512) * block
+    _f2fs_fixture_write_checkpoint(prefix, block, primary_size, early_crc=True)
+    assert not list(triage._f2fs_filesystems(bytes(prefix), len(prefix) + block))
+    _f2fs_fixture_write_checkpoint(prefix, block, 2 * block, early_crc=False)
+    (offset, info), = triage._f2fs_filesystems(bytes(prefix), len(prefix) + block)
+    assert offset == 0 and info["superblock_copy"] == "backup" and info["minimum_primary_size_bytes"] == primary_size
+
+
 def test_f2fs_does_not_mistake_a_truncated_embedded_primary_for_a_backup() -> None:
     prefix, size = _f2fs_fixture(checksum=False)
     embedded_at = 4096 + 19
@@ -2406,6 +3332,29 @@ def test_header_inspection_finds_f2fs_in_sparse_artifact(tmp_path: Path, monkeyp
     result = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)
     (hit,) = [h for h in result["signatures"] if h["kind"] == "f2fs"]
     assert hit["offset"] == 7 and hit["details"]["size_bytes"] == size
+
+
+def test_f2fs_cancels_between_signature_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    prefix, size = _f2fs_fixture()
+    path = tmp_path / "vendor.img"
+    with path.open("wb") as stream:
+        stream.write(prefix + prefix)
+        stream.truncate(size + len(prefix))
+    monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", 2 * len(prefix))
+    cancel = Event()
+    locations = []
+    read_devices = triage._f2fs_devices
+
+    def cancel_after_first(data, sb, segments):
+        locations.append(sb)
+        devices = read_devices(data, sb, segments)
+        cancel.set()
+        return devices
+
+    monkeypatch.setattr(triage, "_f2fs_devices", cancel_after_first)
+    with pytest.raises(WorkCancelled):
+        triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    assert locations == [1024]
 
 
 _BTRFS_FIXTURE_FSID = UUID("4e12fbfe-8349-4277-84d0-73aa94eaeafa")
@@ -2494,6 +3443,47 @@ def test_btrfs_rejects_invalid_system_chunks_even_with_a_valid_checksum(corrupti
     assert not list(triage._btrfs_embedded(bytes(65537) + sb, 1 + size))
 
 
+def test_btrfs_accepts_raid0_with_one_stripe() -> None:
+    size = 8 << 20
+    sb = _btrfs_fixture(size=size)
+    struct.pack_into("<Q", sb, 0x32B + 41, 2 | (1 << 3))
+    _seal_btrfs_fixture(sb, 2)
+    (offset, info), = triage._btrfs_embedded(bytes(65537) + sb, 1 + size)
+    assert offset == 1 and info["system_chunk_count"] == info["device_count"] == 1
+
+
+def test_btrfs_rejects_overlapping_local_stripes_in_distinct_system_chunks() -> None:
+    size = 8 << 20
+    sb = _btrfs_fixture(size=size)
+    start, chunk_size = 0x32B, 97
+    second = start + chunk_size
+    sb[second : second + chunk_size] = sb[start:second]
+    struct.pack_into("<I", sb, 160, chunk_size * 2)
+    struct.pack_into("<Q", sb, second + 9, (1 << 42) + (1 << 20))
+    struct.pack_into("<Q", sb, start + 73, 2 << 20)  # Physical order differs from logical order.
+    _seal_btrfs_fixture(sb, 2)
+    (_, info), = triage._btrfs_embedded(bytes(65537) + sb, 1 + size)
+    assert info["system_chunk_count"] == 2
+    struct.pack_into("<Q", sb, second + 73, (1 << 20) + 4096)
+    _seal_btrfs_fixture(sb, 2)
+    assert not list(triage._btrfs_embedded(bytes(65537) + sb, 1 + size))
+
+
+def test_btrfs_dup_rejects_different_device_uuids_even_on_a_remote_device() -> None:
+    size = 8 << 20
+    sb = _btrfs_fixture(size=size, multi=True)
+    struct.pack_into("<Q", sb, 0x32B + 41, 2 | (1 << 5))
+    remote = UUID(int=2).bytes
+    struct.pack_into("<2Q16s", sb, 0x32B + 65, 2, 1 << 20, remote)
+    struct.pack_into("<2Q16s", sb, 0x32B + 97, 2, 2 << 20, remote)
+    _seal_btrfs_fixture(sb, 2)
+    (_, info), = triage._btrfs_embedded(bytes(65537) + sb, 1 + size)
+    assert info["system_chunk_count"] == 1 and info["device_count"] == 2
+    sb[0x32B + 97 + 16] ^= 1
+    _seal_btrfs_fixture(sb, 2)
+    assert not list(triage._btrfs_embedded(bytes(65537) + sb, 1 + size))
+
+
 def test_btrfs_distinguishes_device_extent_and_metadata_uuid_on_a_multi_device_filesystem() -> None:
     size = 8 << 20
     sb = _btrfs_fixture(multi=True)
@@ -2508,20 +3498,36 @@ def test_btrfs_distinguishes_device_extent_and_metadata_uuid_on_a_multi_device_f
     assert info["size_bytes"] == size and info["volume_size_bytes"] == 3 * size
 
 
-def test_btrfs_recovers_from_a_fixed_mirror_beyond_a_uniform_scan_prefix(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("has_primary", [False, True])
+def test_btrfs_checks_fixed_copies_in_priority_order_beyond_the_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_primary: bool,
 ) -> None:
     mirror = 64 << 20
-    size = mirror + 4096
+    size = mirror + 8192
     path = tmp_path / "mirror.img"
     with path.open("wb") as stream:
+        if has_primary:
+            stream.seek(65536)
+            stream.write(_btrfs_fixture(size=size))
         stream.seek(mirror)
         stream.write(_btrfs_fixture(mirror, size))
+        stream.truncate(size)
     monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", 512)
+    pread = triage._pread_exact
+    probes = []
+
+    def record_probe(fd, length, offset, path):
+        if offset in (65536, mirror) and length == 4096:
+            probes.append(offset)
+        return pread(fd, length, offset, path)
+
+    monkeypatch.setattr(triage, "_pread_exact", record_probe)
     result = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)
     (hit,) = [h for h in result["signatures"] if h["kind"] == "btrfs"]
     assert result["scanned_bytes"] == 512 and hit["offset"] == 0
-    assert hit["details"]["superblock_offset"] == mirror and hit["details"]["size_bytes"] == size
+    assert hit["details"]["superblock_offset"] == (65536 if has_primary else mirror)
+    assert hit["details"]["size_bytes"] == size
+    assert probes == ([65536] if has_primary else [65536, mirror])
 
 
 def test_btrfs_mirror_probe_is_covered_by_stable_file_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2543,6 +3549,40 @@ def test_btrfs_mirror_probe_is_covered_by_stable_file_check(tmp_path: Path, monk
     monkeypatch.setattr(triage, "_pread_exact", read_then_grow)
     with pytest.raises(WorkspaceViolation, match="changing.img.*changed while being read"):
         triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)
+
+
+def test_btrfs_cancellation_stops_fixed_copy_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mirror = 64 << 20
+    path = tmp_path / "mirrors.img"
+    with path.open("wb") as stream:
+        stream.truncate(mirror + 4096)
+    monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", 512)
+    pread = triage._pread_exact
+    cancel = Event()
+    probes = []
+
+    def cancel_after_primary(fd, length, offset, path):
+        raw = pread(fd, length, offset, path)
+        if offset in (65536, mirror) and length == 4096:
+            probes.append(offset)
+            cancel.set()
+        return raw
+
+    monkeypatch.setattr(triage, "_pread_exact", cancel_after_primary)
+    with pytest.raises(WorkCancelled):
+        triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    assert probes == [65536]
+
+
+def test_btrfs_cancellation_stops_embedded_candidates() -> None:
+    size = 8 << 20
+    candidate = bytes(65536) + _btrfs_fixture(size=size)
+    cancel = Event()
+    results = triage._btrfs_embedded(b"x" + candidate * 2, 1 + len(candidate) + size, cancel=cancel)
+    assert next(results)[0] == 1
+    cancel.set()
+    with pytest.raises(WorkCancelled):
+        next(results)
 
 
 _XFS_FIXTURE_UUID = UUID("79e68ee0-b594-427e-b3ee-63b2cc44fdab")
@@ -2601,7 +3641,9 @@ def test_xfs_validates_each_visible_sector_and_preserves_the_embedded_base(block
     assert not list(triage._xfs_filesystems(prefix + image, len(prefix) + size - 1, skip_root=False))
 
 
-@pytest.mark.parametrize("corruption", ["v4", "crc", "ag_crc", "ag_length", "ag_inode_tree", "agfl_uuid", "log"])
+@pytest.mark.parametrize(
+    "corruption", ["v4", "crc", "ag_crc", "ag_length", "ag_inode_tree", "shared_tree_root", "agfl_uuid", "log"],
+)
 def test_xfs_rejects_corrupt_geometry_and_visible_group_metadata(corruption: str) -> None:
     image, size, _ = _xfs_fixture()
     if corruption == "crc":
@@ -2613,12 +3655,69 @@ def test_xfs_rejects_corrupt_geometry_and_visible_group_metadata(corruption: str
             "v4": (0, 100, ">H", 0xB4A4, 224),
             "ag_length": (512, 12, ">I", 50, 216),
             "ag_inode_tree": (1024, 20, ">I", 0, 312),
+            "shared_tree_root": (1024, 20, ">I", 5, 312),
             "agfl_uuid": (1536, 8, ">I", 1, 32),
             "log": (0, 48, ">Q", (1 << 13) + 4099, 224),
         }[corruption]
         struct.pack_into(fmt, image, pos + field, value)
         _seal_xfs_sector(image, pos, 512, crc)
     assert not list(triage._xfs_filesystems(b"x" + image, 1 + size, skip_root=False))
+
+
+def test_xfs_requires_at_least_64_blocks_in_the_final_allocation_group() -> None:
+    sector, block = 512, 4096
+    image, _, stride = _xfs_fixture(group=2)
+    prefix = bytes(2 * stride + 1)
+    for length in (64, 63):
+        struct.pack_into(">Q", image, 8, 2 * (stride // block) + length)
+        for pos, crc in ((sector, 216), (2 * sector, 312)):
+            struct.pack_into(">I", image, pos + 12, length)
+            _seal_xfs_sector(image, pos, sector, crc)
+        _seal_xfs_sector(image, 0, sector, 224)
+        hits = list(triage._xfs_filesystems(prefix + image, len(prefix) + length * block, skip_root=False))
+        assert [(base, info["superblock_group"]) for base, info in hits] == ([(1, 2)] if length == 64 else [])
+
+
+@pytest.mark.parametrize("fault", ["bad_count", "null", "duplicate", "reserved", "tree", "outside"])
+def test_xfs_validates_active_freelist_ring_and_block_ownership(fault: str) -> None:
+    image, size, stride = _xfs_fixture(group=2)
+    sector, header = 512, 36
+    agf, agfl = sector, 3 * sector
+    last_slot = (sector - header) // 4 - 1
+    struct.pack_into(">III", image, agf + 40, last_slot, 0, 2)
+    struct.pack_into(">I", image, agfl + header + last_slot * 4, 20)
+    struct.pack_into(">II", image, agfl + header, 21, 20)  # The inactive duplicate is irrelevant.
+    _seal_xfs_sector(image, agf, sector, 216)
+    _seal_xfs_sector(image, agfl, sector, 32)
+    prefix = bytes(2 * stride + 1)
+    for end in (len(image) - 1, len(image)):
+        (base, info), = triage._xfs_filesystems(prefix + image[:end], 1 + size, skip_root=False)
+        assert base == 1 and info["allocation_group_headers_verified"] == end // sector - 1
+    if fault == "bad_count":
+        struct.pack_into(">I", image, agf + 48, 3)
+        _seal_xfs_sector(image, agf, sector, 216)
+    else:
+        ag_length = (size - 2 * stride) // 4096
+        value = {"null": 0xFFFFFFFF, "duplicate": 20, "reserved": 0, "tree": 7, "outside": ag_length}[fault]
+        struct.pack_into(">I", image, agfl + header, value)
+        _seal_xfs_sector(image, agfl, sector, 32)
+    assert not list(triage._xfs_filesystems(prefix + image, 1 + size, skip_root=False))
+
+
+def test_xfs_accepts_legacy_118_slot_wrapped_agfl_on_512b_sectors() -> None:
+    image, size, stride = _xfs_fixture(group=2)
+    sector, header = 512, 36
+    agf, agfl = sector, 3 * sector
+    # Pre-Linux-4.5 64-bit kernels used 118 AGFL slots (indices 0..117) on 512 B sectors.
+    struct.pack_into(">III", image, agf + 40, 117, 0, 2)
+    struct.pack_into(">I", image, agfl + header + 117 * 4, 20)
+    struct.pack_into(">I", image, agfl + header, 21)
+    struct.pack_into(">I", image, agfl + header + 118 * 4, 0xFFFFFFFF)  # Unused 119th slot.
+    _seal_xfs_sector(image, agf, sector, 216)
+    _seal_xfs_sector(image, agfl, sector, 32)
+    prefix = bytes(2 * stride + 1)
+    (base, info), = triage._xfs_filesystems(prefix + image, 1 + size, skip_root=False)
+    assert base == 1 and info["allocation_group_headers_verified"] == 3
 
 
 def test_xfs_uses_the_checksummed_sequence_number_to_locate_a_secondary() -> None:
@@ -2664,6 +3763,41 @@ def test_xfs_recovers_an_outer_secondary_beyond_the_scan_prefix(
     assert hit["details"]["size_bytes"] == size and hit["details"]["external_log"]
     assert hit["details"]["external_realtime"] and hit["details"]["realtime_size_bytes"] == 8 * 65536
     assert result["scanned_bytes"] == len(primary)
+
+
+def test_xfs_cancellation_stops_outer_secondary_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    primary, size, stride = _xfs_fixture()
+    primary[511] ^= 1
+    path = tmp_path / "image.xfs"
+    with path.open("wb") as stream:
+        stream.write(primary)
+        stream.truncate(size)
+    monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", len(primary))
+    pread = triage._pread_exact
+    cancel = Event()
+    probes = []
+
+    def cancel_after_probe(fd, count, offset, path):
+        raw = pread(fd, count, offset, path)
+        if offset in (stride, 2 * stride) and count == len(primary):
+            probes.append(offset)
+            cancel.set()
+        return raw
+
+    monkeypatch.setattr(triage, "_pread_exact", cancel_after_probe)
+    with pytest.raises(WorkCancelled):
+        triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    assert probes == [stride]
+
+
+def test_xfs_cancellation_stops_embedded_candidates() -> None:
+    image, size, _ = _xfs_fixture()
+    cancel = Event()
+    hits = triage._xfs_filesystems(b"x" + image * 2, 1 + len(image) + size, skip_root=False, cancel=cancel)
+    assert next(hits)[0] == 1
+    cancel.set()
+    with pytest.raises(WorkCancelled):
+        next(hits)
 
 
 def test_xfs_zoned_extent_accounts_for_gaps_between_internal_realtime_groups() -> None:
@@ -2779,6 +3913,27 @@ def test_iso9660_rejects_contradictory_visible_metadata(field: str) -> None:
     assert not list(triage._iso_images(bytes(image[:limit]), len(image)))
 
 
+@pytest.mark.parametrize("block", [512, 1024])
+def test_iso9660_volume_space_ends_on_a_cooked_sector_boundary(block: int) -> None:
+    image, primary, _, _ = _iso_fixture(block)
+    size = len(image)
+    _iso_fixture_both(image, primary + 80, size // block - 1, 4)
+    assert not list(triage._iso_images(bytes(image), size))
+
+
+@pytest.mark.parametrize("field", ["path_root", "directory_parent"])
+def test_iso9660_checks_visible_joliet_path_and_directory_records(field: str) -> None:
+    image, _, term, _ = _iso_fixture(joliet=True)
+    (_, info), = triage._iso_images(bytes(image[:term + 2048]), len(image))
+    assert info["descriptor_set_complete"] and info["joliet"]
+    assert not info["root_directory_checked"] and info["path_table_roots_checked"] == 0
+    offset = 28 * 2048 + 9 if field == "path_root" else 29 * 2048 + 36 + 33
+    image[offset] ^= 1
+    (_, info), = triage._iso_images(bytes(image[:offset]), len(image))
+    assert info["joliet"] and info["root_directory_checked"] and info["path_table_roots_checked"] == 2
+    assert not list(triage._iso_images(bytes(image[:offset + 1]), len(image)))
+
+
 def test_iso9660_backtracks_past_system_area_decoys_and_deduplicates_primary_copies(tmp_path: Path) -> None:
     image, _, _, _ = _iso_fixture(boot=True, joliet=True, repeated=True)
     image[15 * 2048 : 15 * 2048 + 7] = b"\x00CD001\x01"
@@ -2822,6 +3977,33 @@ def test_iso9660_rejects_a_conflicting_clipped_primary_copy_and_odd_directory_re
     image[cut - 1] ^= 1
     image[root] -= 1
     assert not list(triage._iso_images(bytes(image[:root + 1]), len(image)))
+
+
+def test_iso9660_conflicting_full_primary_copy_does_not_shift_unverified_origin() -> None:
+    image, primary, term, _ = _iso_fixture(repeated=True)
+    image[primary + 2048 + 40] ^= 1
+    # The shifted origin would fit the artifact, but its advertised roots have not been scanned.
+    assert not list(triage._iso_images(bytes(image[:term + 2048]), len(image) + 2048))
+
+
+def test_iso9660_can_skip_a_primary_lookalike_with_independent_metadata_evidence() -> None:
+    image, primary, _, _ = _iso_fixture()
+    decoy = bytearray(image[primary : primary + 2048])
+    decoy[40] ^= 1
+    image[primary - 2048 : primary] = decoy
+    padding = bytes(2048)
+    (offset, info), = triage._iso_images(padding + image, len(padding) + len(image))
+    assert offset == len(padding) and info["root_directory_checked"] and info["volume_id"] == "FIRMWARE"
+
+
+def test_iso9660_cancellation_stops_between_candidates() -> None:
+    image, _, _, _ = _iso_fixture()
+    cancel = Event()
+    hits = triage._iso_images(bytes(image + image), 2 * len(image), cancel=cancel)
+    assert next(hits)[0] == 0
+    cancel.set()
+    with pytest.raises(WorkCancelled):
+        next(hits)
 
 
 def _qcow2_fixture(cluster_bits: int = 9, *, extended: bool = False) -> tuple[bytearray, int, int]:
@@ -2883,6 +4065,93 @@ def test_qcow2_sparse_minimum_checks_referenced_l2_not_virtual_size(tmp_path: Pa
     assert not list(triage._qcow2_images(bytes(image[:size - 1]), size - 1))
 
 
+@pytest.mark.parametrize("order", range(7))
+def test_qcow2_visible_l2_refcounts_decode_each_entry_width(order: int) -> None:
+    image, cluster, _ = _qcow2_fixture()
+    struct.pack_into(">I", image, 96, order)
+    width = 1 << order
+    size = max(1, width // 8)
+    # Put the refcount block after the L1 table to test a clipped count with its pointer visible.
+    struct.pack_into(">Q", image, cluster, 7 * cluster)
+    at = 7 * cluster
+    for allocated in (0, 1, 3, 7):
+        bit = allocated * width
+        image[at + bit // 8 + size - 1] |= 1 << (bit % 8)
+    count_end = at + 4 * width // 8 + size
+    (_, partial), = triage._qcow2_images(bytes(image[:count_end - 1]), len(image))
+    assert partial["l1_entries_checked"] == 2 and partial["minimum_container_bytes"] == 8 * cluster
+    assert not list(triage._qcow2_images(bytes(image[:count_end]), len(image)))
+    image[count_end - 1] |= 1 << (4 * width % 8)
+    (_, info), = triage._qcow2_images(bytes(image), len(image))
+    assert info["refcount_bits"] == width and info["minimum_container_bytes"] == 8 * cluster
+
+
+@pytest.mark.parametrize("host_cluster", [0, 1, 2, 3, 4])
+def test_qcow2_clean_metadata_cannot_be_marked_free(host_cluster: int) -> None:
+    image, cluster, _ = _qcow2_fixture()
+    struct.pack_into(">H", image, 2 * cluster + 2 * host_cluster, 0)
+    assert not list(triage._qcow2_images(bytes(image), len(image)))
+    struct.pack_into(">Q", image, 72, 1)
+    (_, dirty), = triage._qcow2_images(bytes(image), len(image))
+    assert dirty["incompatible_features"] == 1
+
+
+def test_qcow2_refcount_table_geometry_and_unallocated_block() -> None:
+    image, cluster, _ = _qcow2_fixture()
+    struct.pack_into(">I", image, 96, 6)  # 64 refcounts per block and 64 table entries.
+    coverage = 64 * 64 * cluster
+    struct.pack_into(">Q", image, 40, coverage - cluster)
+    (_, info), = triage._qcow2_images(bytes(image[:104]), coverage)
+    assert info["minimum_container_bytes"] == coverage - cluster + 16
+    struct.pack_into(">Q", image, 40, coverage)
+    assert not list(triage._qcow2_images(bytes(image[:104]), coverage + cluster))
+    struct.pack_into(">Q", image, 40, 3 * cluster)
+    image[2 * cluster:3 * cluster] = bytes(cluster)
+    struct.pack_into(">4Q", image, 2 * cluster, 1, 1, 1, 1)
+    struct.pack_into(">Q", image, 3 * cluster, (1 << 63) | (64 * cluster))
+    assert not list(triage._qcow2_images(bytes(image), 66 * cluster))
+
+
+def test_qcow2_does_not_infer_zero_refcounts_beyond_sampled_table_entries() -> None:
+    image, cluster, _ = _qcow2_fixture()
+    # Two table clusters cover 128 entries, but only the first 64 are sampled.
+    struct.pack_into(">I", image, 56, 2)
+    struct.pack_into(">I", image, 96, 6)
+    struct.pack_into(">Q", image, cluster, 5 * cluster)
+    struct.pack_into(">6Q", image, 5 * cluster, 1, 1, 1, 1, 0, 1)
+    l2 = 64 * 64 * cluster
+    struct.pack_into(">Q", image, 3 * cluster, (1 << 63) | l2)
+    (_, info), = triage._qcow2_images(bytes(image), l2 + cluster)
+    assert info["refcount_entries_checked"] == 64 and info["minimum_container_bytes"] == l2 + cluster
+
+
+def test_qcow2_keeps_shared_l2_tables_but_checks_active_copy_flags_and_refcounts() -> None:
+    image, cluster, _ = _qcow2_fixture()
+    l2 = 4 * cluster
+    l1 = 3 * cluster
+    struct.pack_into(">QQ", image, l1, l2, l2)
+    assert not list(triage._qcow2_images(bytes(image), len(image)))  # Two references cannot share a count of one.
+    struct.pack_into(">Q", image, l1 + 8, 0)
+    struct.pack_into(">Q", image, l1, l2)
+    # Conservative OFLAG_COPIED=0 on a clean single-refcount L2 table is valid in QEMU.
+    (_, conservative), = triage._qcow2_images(bytes(image), len(image))
+    assert conservative["l1_entries_checked"] == 2 and conservative["minimum_container_bytes"] == 5 * cluster
+    struct.pack_into(">H", image, 2 * cluster + 8, 2)
+    struct.pack_into(">Q", image, l1, (1 << 63) | l2)
+    assert not list(triage._qcow2_images(bytes(image), len(image)))  # Count is two; copied bit is set.
+    struct.pack_into(">QQ", image, l1, l2, l2)
+    (_, shared), = triage._qcow2_images(bytes(image), len(image))
+    assert shared["l1_entries_checked"] == 2 and shared["minimum_container_bytes"] == 5 * cluster
+
+
+def test_qcow2_refcount_table_cannot_alias_blocks() -> None:
+    image, cluster, _ = _qcow2_fixture()
+    struct.pack_into(">Q", image, cluster + 8, 2 * cluster)
+    (_, partial), = triage._qcow2_images(bytes(image[:cluster + 15]), len(image))
+    assert partial["refcount_entries_checked"] == 1
+    assert not list(triage._qcow2_images(bytes(image[:cluster + 16]), len(image)))
+
+
 def test_qcow2_external_data_reports_flags_without_opening_paths() -> None:
     image, _, _ = _qcow2_fixture()
     struct.pack_into(">QQQ", image, 72, 4 | 8, 1 << 35, 2 | (1 << 51))
@@ -2928,6 +4197,7 @@ def test_qcow2_metadata_locator_extent_must_fit_and_not_overlap(locator: str) ->
         struct.pack_into(">QIHH20xIQQ", image, 5 * cluster, 6 * cluster, 2, 1, 3, 16, 0, virtual_size)
         image[5 * cluster + 56 : 5 * cluster + 60] = b"1ONE"
         offset, field, minimum = 5 * cluster, ">Q", 6 * cluster + 16
+    struct.pack_into(">2H", image, 2 * cluster + 10, 1, int(locator != "bitmap"))
     (_, info), = triage._qcow2_images(bytes(image), len(image))
     assert info["minimum_container_bytes"] == minimum
     struct.pack_into(field, image, offset, 3 * cluster)
@@ -3110,14 +4380,111 @@ def test_vhdx_fixed_minimum_uses_bytes_addressable_in_the_last_payload_block() -
     assert not list(triage._vhdx_images(bytes(image[:end - 1]), end - 1))
 
 
+@pytest.mark.parametrize("parameters", [0, 2])
+def test_vhdx_checks_bitmap_slots_beyond_the_payload_sample_without_partial_blocks(parameters: int) -> None:
+    image = _vhdx_fixture(parameters=parameters)
+    struct.pack_into("<Q", image, _VHDX_BAT, 4 * _VHDX_MB | 6)
+    bitmap = _VHDX_BAT + 4096 * 8
+    if not parameters:
+        # A non-differencing table includes a bitmap slot only between adjacent chunks.
+        struct.pack_into("<Q", image, _VHDX_ITEMS + 8, 4097 * _VHDX_MB)
+    struct.pack_into("<Q", image, bitmap, 0)
+    (_, absent), = triage._vhdx_images(bytes(image), len(image))
+    assert absent["bat_entries_checked"] == 65 and absent["minimum_container_bytes"] == 5 * _VHDX_MB
+    struct.pack_into("<Q", image, bitmap, 5 * _VHDX_MB | 6)
+    if parameters:
+        (_, present), = triage._vhdx_images(bytes(image), len(image))
+        assert present["bat_entries_checked"] == 65 and present["minimum_container_bytes"] == 6 * _VHDX_MB
+    else:
+        assert not list(triage._vhdx_images(bytes(image), len(image)))
+    struct.pack_into("<Q", image, bitmap, 5 * _VHDX_MB)  # Not-present bitmaps cannot retain offsets.
+    assert not list(triage._vhdx_images(bytes(image), len(image)))
+
+
+def test_vhdx_partial_payload_defers_bitmap_validation_until_slot_is_visible() -> None:
+    image = _vhdx_fixture(parameters=2)
+    bat = 6 * _VHDX_MB
+    image.extend(image[_VHDX_BAT:_VHDX_BAT + _VHDX_MB])
+    for region in (3 * _VHDX_KB64, 4 * _VHDX_KB64):
+        struct.pack_into("<Q", image, region + 32, bat)
+        _vhdx_seal(image, region, _VHDX_KB64)
+    bitmap_end = bat + 4097 * 8
+    struct.pack_into("<Q", image, bitmap_end - 8, 0)
+    (_, partial), = triage._vhdx_images(bytes(image[:bitmap_end - 1]), len(image))
+    assert partial["metadata_complete"] and partial["bat_entries_checked"] == 64
+    assert not list(triage._vhdx_images(bytes(image[:bitmap_end]), len(image)))
+    struct.pack_into("<Q", image, bitmap_end - 8, 5 * _VHDX_MB | 6)
+    (_, checked), = triage._vhdx_images(bytes(image[:bitmap_end]), len(image))
+    assert checked["bat_entries_checked"] == 65 and checked["minimum_container_bytes"] == len(image)
+
+
+@pytest.mark.parametrize("conflict", ["payload", "bitmap", "region"])
+def test_vhdx_short_last_payload_cannot_overlap_other_allocations(conflict: str) -> None:
+    differencing = conflict == "bitmap"
+    image = _vhdx_fixture(parameters=2 if differencing else 0)
+    block = 4 * _VHDX_MB
+    struct.pack_into("<I", image, _VHDX_ITEMS, block)
+    struct.pack_into("<Q", image, _VHDX_ITEMS + 8, block + 512)
+    bat = _VHDX_BAT
+    if conflict == "region":
+        bat = 5 * _VHDX_MB
+        for region in (3 * _VHDX_KB64, 4 * _VHDX_KB64):
+            struct.pack_into("<Q", image, region + 32, bat)
+            _vhdx_seal(image, region, _VHDX_KB64)
+    if differencing:
+        struct.pack_into("<Q", image, bat + 1024 * 8, 5 * _VHDX_MB | 6)
+    struct.pack_into("<QQ", image, bat, 5 * _VHDX_MB | 6 if conflict == "payload" else 0,
+                     4 * _VHDX_MB | (7 if differencing else 6))
+    assert not list(triage._vhdx_images(bytes(image), 9 * _VHDX_MB))
+    struct.pack_into("<Q", image, bat + 8, 9 * _VHDX_MB | (7 if differencing else 6))
+    end = 9 * _VHDX_MB + 512
+    (_, info), = triage._vhdx_images(bytes(image), end)
+    assert info["minimum_container_bytes"] == end
+
+
+def test_vhdx_requires_the_bitmap_of_the_partial_payloads_own_chunk() -> None:
+    image = _vhdx_fixture(parameters=2)
+    block = 256 * _VHDX_MB  # Sixteen payload slots per chunk with 512-byte logical sectors.
+    struct.pack_into("<I", image, _VHDX_ITEMS, block)
+    struct.pack_into("<Q", image, _VHDX_ITEMS + 8, 16 * block + 512)
+    struct.pack_into("<Q", image, _VHDX_BAT, 0)
+    struct.pack_into("<QQQ", image, _VHDX_BAT + 15 * 8, 4 * _VHDX_MB | 6, 260 * _VHDX_MB | 6, 262 * _VHDX_MB | 7)
+    end = 262 * _VHDX_MB + 512
+    assert not list(triage._vhdx_images(bytes(image), end))
+    struct.pack_into("<Q", image, _VHDX_BAT + 33 * 8, 261 * _VHDX_MB | 6)
+    (_, info), = triage._vhdx_images(bytes(image), end)
+    assert info["bat_entries"] == info["bat_entries_checked"] == 34 and info["minimum_container_bytes"] == end
+
+
+@pytest.mark.parametrize("state", [0, 1, 2, 3])
+def test_vhdx_only_undefined_and_unmapped_payload_states_can_retain_offsets(state: int) -> None:
+    image = _vhdx_fixture()
+    struct.pack_into("<Q", image, _VHDX_BAT + 8, 5 * _VHDX_MB | state)
+    if state in (1, 3):
+        (_, info), = triage._vhdx_images(bytes(image), len(image))
+        assert info["minimum_container_bytes"] == 5 * _VHDX_MB + 512
+    else:
+        assert not list(triage._vhdx_images(bytes(image), len(image)))
+
+
+_LUKS2_TEST_SLOT_BYTES = 128 * 1024
+_LUKS2_TEST_KEYSPACE = 2 * _LUKS2_TEST_SLOT_BYTES
+
+
 def _luks2_fixture_metadata(size: int = 1 << 14) -> dict:
     slots = 2 * size
-    payload = slots + 32768
+    payload = slots + _LUKS2_TEST_KEYSPACE
     return {
-        "config": {"json_size": str(size - 4096), "keyslots_size": "32768"},
+        "config": {"json_size": str(size - 4096), "keyslots_size": str(_LUKS2_TEST_KEYSPACE)},
         "keyslots": {
-            str(index): {"type": "luks2", "key_size": 64,
-                         "area": {"type": "raw", "offset": str(slots + index * 4096), "size": "4096"}}
+            str(index): {
+                "type": "luks2", "key_size": 32,
+                "af": {"type": "luks1", "stripes": 4000, "hash": "sha256"},
+                "area": {
+                    "type": "raw", "key_size": 32, "encryption": "aes-xts-plain64",
+                    "offset": str(slots + index * _LUKS2_TEST_SLOT_BYTES), "size": str(_LUKS2_TEST_SLOT_BYTES),
+                },
+            }
             for index in range(2)
         },
         "segments": {
@@ -3148,7 +4515,7 @@ def _luks2_fixture_copy(
 
 def _luks2_fixture(size: int = 1 << 14, *, secondary_sequence: int = 8) -> bytearray:
     document = _luks2_fixture_metadata(size)
-    blob = bytearray(2 * size + 65536)
+    blob = bytearray(2 * size + _LUKS2_TEST_KEYSPACE + 4096)
     blob[:size] = _luks2_fixture_copy(size, 0, 8, "sha256", document)
     blob[size : 2 * size] = _luks2_fixture_copy(size, size, secondary_sequence, "sha512", document)
     return blob
@@ -3170,7 +4537,7 @@ def test_luks2_embedded_selects_newest_valid_copy_and_reports_geometry(tmp_path:
     assert info["label"] == "native fixture" and info["subsystem"] == "firmware-lab"
     assert info["uuid"] == "ac816fbd-6b32-48ac-8a45-8fa48fabf669"
     assert info["keyslot_count"] == 2 and info["token_count"] == 1 and info["active_segment_count"] == 1
-    assert info["minimum_header_bytes"] == info["payload_offset_bytes"] == 2 * size + 32768
+    assert info["minimum_header_bytes"] == info["payload_offset_bytes"] == 2 * size + _LUKS2_TEST_KEYSPACE
     assert info["payload_start_in_artifact"] and "keyslots" not in info and "tokens" not in info
 
 
@@ -3254,9 +4621,10 @@ def test_luks2_rejects_checksums_over_structurally_invalid_json(fault: str) -> N
         segments["0"]["offset"] = str(2 * size)
     elif fault in ("segment_overlap", "two_dynamic_segments"):
         segments["1"] = segments["0"].copy()
+        document["digests"]["0"]["segments"].append("1")
         if fault == "segment_overlap":
             segments["0"]["size"] = "4096"
-    image = bytearray(2 * size + 65536)
+    image = bytearray(2 * size + _LUKS2_TEST_KEYSPACE + 4096)
     image[:size] = _luks2_fixture_copy(size, 0, 9, "sha256", document if raw is None else raw)
     assert not list(triage._luks2_images(bytes(image), len(image)))
 
@@ -3270,7 +4638,7 @@ def test_luks2_json_depth_counts_structures_but_not_brackets_in_strings(arrays: 
     document["quoted"] = 'quote: " backslash: \\ fake nesting: ' + "[{" * 80
     leaf = b"" if empty else b"0"
     raw = b'{"extra":' + b"[" * arrays + leaf + b"]" * arrays + b"," + json.dumps(document).encode()[1:]
-    image = _luks2_fixture_copy(size, 0, 8, "sha256", raw) + bytes(size + 65536)
+    image = _luks2_fixture_copy(size, 0, 8, "sha256", raw) + bytes(size + _LUKS2_TEST_KEYSPACE)
     assert bool(list(triage._luks2_images(image, len(image)))) == valid
 
 
@@ -3282,7 +4650,7 @@ def test_luks2_header_only_artifacts_do_not_require_the_payload(offset: int) -> 
     head = (
         _luks2_fixture_copy(size, 0, 8, "sha256", document)
         + _luks2_fixture_copy(size, size, 8, "sha256", document)
-        + bytes(32768)
+        + bytes(_LUKS2_TEST_KEYSPACE)
     )
     (_, info), = triage._luks2_images(head, len(head))
     assert info["copy"] == "primary" and info["metadata_copies_verified"] == 2
@@ -3291,16 +4659,106 @@ def test_luks2_header_only_artifacts_do_not_require_the_payload(offset: int) -> 
     assert not list(triage._luks2_images(head[:-1], len(head) - 1))
 
 
-def test_luks2_reencryption_backup_segments_do_not_overlap_active_geometry() -> None:
+@pytest.mark.parametrize("flag", ["backup-final", "backup-other"])
+def test_luks2_reencryption_backup_segments_do_not_overlap_active_geometry(flag: str) -> None:
     size = 1 << 14
     document = _luks2_fixture_metadata()
     segments = document["segments"]
-    segments["1"] = {**segments["0"], "flags": ["backup-final"]}
-    blob = _luks2_fixture_copy(size, 0, 8, "sha256", document) + bytes(size + 65536)
+    segments["1"] = {**segments["0"], "flags": [flag]}
+    document["digests"]["0"]["segments"].append("1")
+    blob = _luks2_fixture_copy(size, 0, 8, "sha256", document) + bytes(size + _LUKS2_TEST_KEYSPACE)
     (_, hit), = triage._luks2_images(blob, len(blob))
     assert hit["active_segment_count"] == 1
     segments["1"]["flags"] = []
-    blob = _luks2_fixture_copy(size, 0, 8, "sha256", document) + bytes(size + 65536)
+    blob = _luks2_fixture_copy(size, 0, 8, "sha256", document) + bytes(size + _LUKS2_TEST_KEYSPACE)
+    assert not list(triage._luks2_images(blob, len(blob)))
+
+
+@pytest.mark.parametrize("fault", [
+    "unassigned_slot", "ambiguous_slot", "unassigned_segment", "short_raw_area", "unaligned_raw_area",
+    "wrong_area_type", "wrong_stripes", "zero_area_key", "missing_area_cipher",
+])
+def test_luks2_newer_copy_with_inconsistent_key_geometry_cannot_hide_valid_primary(fault: str) -> None:
+    size = 1 << 14
+    image = _luks2_fixture(size)
+    document = _luks2_fixture_metadata(size)
+    slot = document["keyslots"]["0"]
+    digest = document["digests"]["0"]
+    if fault == "unassigned_slot":
+        digest["keyslots"].remove("0")
+    elif fault == "ambiguous_slot":
+        document["digests"]["1"] = {**digest, "keyslots": ["0"], "segments": []}
+    elif fault == "unassigned_segment":
+        digest["segments"] = []
+    elif fault == "short_raw_area":
+        slot["area"]["size"] = str(249 * 512)  # One sector short of 32 bytes × 4000 stripes.
+    elif fault == "unaligned_raw_area":
+        slot["area"].update(offset=str(2 * size + 1), size=str(_LUKS2_TEST_SLOT_BYTES - 512))
+    elif fault == "wrong_area_type":
+        slot["area"]["type"] = "journal"
+    elif fault == "zero_area_key":
+        slot["area"]["key_size"] = 0
+    elif fault == "missing_area_cipher":
+        del slot["area"]["encryption"]
+    else:
+        slot["af"]["stripes"] = 0
+    image[size:2 * size] = _luks2_fixture_copy(size, size, 9, "sha512", document)
+    (_, info), = triage._luks2_images(bytes(image), len(image))
+    assert info["copy"] == "primary" and info["sequence_id"] == 8 and info["metadata_copies_verified"] == 1
+
+
+def test_luks2_accepts_enterprise_opal_locking_ranges_and_custom_af_stripes() -> None:
+    size = 1 << 14
+    image = _luks2_fixture(size)
+    document = _luks2_fixture_metadata(size)
+    document["keyslots"]["0"]["af"]["stripes"] = 1000
+    document["segments"]["0"] = {
+        "type": "hw-opal",
+        "offset": str(len(image)),
+        "size": "4096",
+        "opal_segment_size": "8192",
+        "opal_segment_number": 16,
+        "opal_key_size": 32,
+    }
+    document["digests"]["0"]["segments"] = ["0"]
+    image[size:2 * size] = _luks2_fixture_copy(size, size, 9, "sha512", document)
+    (_, info), = triage._luks2_images(bytes(image), len(image))
+    assert info["copy"] == "secondary" and info["sequence_id"] == 9
+
+
+def test_luks2_distinct_newer_copy_preserves_an_unbound_keyslot() -> None:
+    size = 1 << 14
+    image = _luks2_fixture(size)
+    document = _luks2_fixture_metadata(size)
+    digest = document["digests"]["0"]
+    digest["keyslots"] = ["0"]
+    document["digests"]["1"] = {**digest, "keyslots": ["1"], "segments": []}
+    document["segments"]["0"]["offset"] = str(len(image))
+    image[size:2 * size] = _luks2_fixture_copy(size, size, 9, "sha512", document)
+    (_, newer), = triage._luks2_images(bytes(image), len(image))
+    assert newer["metadata_copies_verified"] == 2 and newer["copy"] == "secondary"
+    assert newer["keyslot_count"] == 2 and not newer["payload_start_in_artifact"]
+    # Identical JSON does not permit reuse before both checksums have been verified.
+    image[size:2 * size] = _luks2_fixture_copy(size, size, 9, "sha512", _luks2_fixture_metadata(size))
+    image[size + 448] ^= 1
+    (_, recovered), = triage._luks2_images(bytes(image), len(image))
+    assert recovered["metadata_copies_verified"] == 1 and recovered["copy"] == "primary"
+
+
+@pytest.mark.parametrize(("field", "invalid"), [
+    ("opal_segment_number", 0), ("opal_segment_size", "3584"), ("opal_key_size", False), ("size", "dynamic"),
+])
+def test_luks2_opal_payload_must_fit_a_valid_locking_range(field: str, invalid: int | str | bool) -> None:
+    size = 1 << 14
+    document = _luks2_fixture_metadata(size)
+    segment = document["segments"]["0"]
+    segment.update(type="hw-opal-crypt", size="4096", opal_segment_number=1, opal_key_size=32, opal_segment_size="4096")
+    suffix = bytes(size + _LUKS2_TEST_KEYSPACE)
+    blob = _luks2_fixture_copy(size, 0, 8, "sha256", document) + suffix
+    (_, info), = triage._luks2_images(blob, len(blob))
+    assert info["active_segment_count"] == 1 and not info["payload_start_in_artifact"]
+    segment[field] = invalid
+    blob = _luks2_fixture_copy(size, 0, 8, "sha256", document) + suffix
     assert not list(triage._luks2_images(blob, len(blob)))
 
 
@@ -3457,6 +4915,106 @@ def test_exfat_checks_visible_allocation_bits_before_the_upcase_entry_is_visible
     assert not info["root_metadata_checked"] and info["bitmap_bits_checked"] == 2
     image[heap] ^= 1 << (6 - 2)
     assert not list(triage._exfat_filesystems(bytes(image[:cut]), len(image)))
+
+
+def _exfat_multicluster_bitmap() -> tuple[bytearray, int, int, int]:
+    image, fat, heap, root = _exfat_fixture()
+    sector = 512
+    image.extend(bytes(3 << 20))
+    sectors = len(image) // sector
+    clusters = sectors - heap // sector
+    fat_length = ((clusters + 2) * 4 + sector - 1) // sector
+    for boot in (0, 12 * sector):
+        struct.pack_into("<Q", image, boot + 72, sectors)
+        struct.pack_into("<I", image, boot + 84, fat_length)
+        struct.pack_into("<I", image, boot + 92, clusters)
+        _exfat_fixture_seal(image, boot, sector)
+    struct.pack_into("<Q", image, root + 32 + 24, (clusters + 7) // 8)
+    # The root has an allocated tail after its end-of-directory entry. Its allocation is in bitmap cluster 11.
+    for cluster, following in ((2, 11), (11, 15), (15, 0xFFFFFFFF), (6, 4101), (4101, 0xFFFFFFFF)):
+        struct.pack_into("<I", image, fat + cluster * 4, following)
+    image[heap + 1] |= (1 << (11 - 10)) | (1 << (15 - 10))
+    bitmap_byte = heap + (11 - 2) * sector
+    image[bitmap_byte] = 1 << ((4101 - 2) % 8)
+    return image, fat, bitmap_byte, 4101
+
+
+def test_exfat_checks_allocation_bits_in_visible_later_bitmap_clusters() -> None:
+    image, _, bitmap_byte, _ = _exfat_multicluster_bitmap()
+    (_, partial), = triage._exfat_filesystems(bytes(image[:bitmap_byte]), len(image))
+    assert partial["bitmap_chain_checked"] and partial["root_chain_checked"] and partial["bitmap_bits_checked"] == 5
+    (_, complete), = triage._exfat_filesystems(bytes(image[:bitmap_byte + 1]), len(image))
+    assert complete["bitmap_bits_checked"] == 6
+    image[bitmap_byte] = 0
+    assert not list(triage._exfat_filesystems(bytes(image[:bitmap_byte + 1]), len(image)))
+
+
+@pytest.mark.parametrize(("where", "link"), [
+    ("bitmap_middle", 2), ("bitmap_middle", 0xFFFFFFFF), ("bitmap_middle", 3),
+    ("bitmap_last", 17), ("root_tail", 6),
+])
+def test_exfat_rejects_cycles_crosslinks_and_bad_lengths_in_system_chains(where: str, link: int) -> None:
+    image, fat, _, root_tail = _exfat_multicluster_bitmap()
+    cluster = {"bitmap_middle": 11, "bitmap_last": 15, "root_tail": root_tail}[where]
+    struct.pack_into("<I", image, fat + cluster * 4, link)
+    assert not list(triage._exfat_filesystems(bytes(image), len(image)))
+
+
+def test_exfat_upcase_compression_marker_can_cross_a_cluster_boundary() -> None:
+    image, _, heap, root = _exfat_fixture(fragmented=True)
+    values = [c - 32 if 97 <= c <= 122 else c for c in range(255)]
+    # The run marker is the last word in cluster 3; its count and the literal U+FFFF are in cluster 5.
+    upcase = struct.pack("<258H", *values, 0xFFFF, 65535 - len(values), 0xFFFF)
+    image[heap + 512:heap + 1024] = upcase[:512]
+    image[heap + 1536:heap + 1540] = upcase[512:]
+    struct.pack_into("<I", image, root + 64 + 4, _exfat_fixture_checksum(upcase))
+    (_, info), = triage._exfat_filesystems(bytes(image), len(image))
+    assert info["upcase_checksum_verified"]
+
+
+@pytest.mark.parametrize("fault", ["ascii", "identity_over_ascii", "zero_run", "overrun", "short", "dangling", "extra"])
+def test_exfat_correct_upcase_checksum_cannot_hide_invalid_mapping(fault: str) -> None:
+    image, _, heap, root = _exfat_fixture()
+    values = [c - 32 if 97 <= c <= 122 else c for c in range(128)]
+    tail = [0xFFFF, 65536 - len(values)]
+    if fault == "ascii":
+        values[97] = 97
+    elif fault == "identity_over_ascii":
+        values = []
+        tail = [0xFFFF, 0xFFFF, 0xFFFF]
+    elif fault == "zero_run":
+        tail[:0] = [0xFFFF, 0]
+    elif fault == "overrun":
+        tail[-1] += 1
+    elif fault == "short":
+        tail[-1] -= 1
+    elif fault == "dangling":
+        tail.pop()
+    else:
+        tail.append(0)
+    upcase = struct.pack(f"<{len(values) + len(tail)}H", *values, *tail)
+    image[heap + 512:heap + 512 + len(upcase)] = upcase
+    struct.pack_into("<I", image, root + 64 + 4, _exfat_fixture_checksum(upcase))
+    struct.pack_into("<Q", image, root + 64 + 24, len(upcase))
+    assert not list(triage._exfat_filesystems(bytes(image), len(image)))
+
+
+def test_exfat_accepts_a_full_uncompressed_upcase_table_at_the_chain_limit() -> None:
+    image, fat, heap, root = _exfat_fixture()
+    first = 16
+    upcase = struct.pack("<65536H", *(c - 32 if 97 <= c <= 122 else c for c in range(65536)))
+    at = heap + (first - 2) * 512
+    image[at:at + len(upcase)] = upcase
+    struct.pack_into("<I", image, root + 64 + 4, _exfat_fixture_checksum(upcase))
+    struct.pack_into("<IQ", image, root + 64 + 20, first, len(upcase))
+    for cluster in range(first, first + 256):
+        struct.pack_into("<I", image, fat + cluster * 4, 0xFFFFFFFF if cluster == first + 255 else cluster + 1)
+        octet, bit = divmod(cluster - 2, 8)
+        image[heap + octet] |= 1 << bit
+    (_, clipped), = triage._exfat_filesystems(bytes(image[:at + len(upcase) - 1]), len(image))
+    assert not clipped["upcase_checksum_verified"]
+    (_, complete), = triage._exfat_filesystems(bytes(image[:at + len(upcase)]), len(image))
+    assert complete["upcase_checksum_verified"] and complete["bitmap_bits_checked"] == 258
 
 
 @pytest.mark.parametrize("fault", [
@@ -3623,6 +5181,76 @@ def test_vmdk_checks_stream_optimized_grain_metadata_without_inflating(footer: b
     assert not list(triage._vmdk_images(bytes(image), len(image)))
 
 
+@pytest.mark.parametrize("fault", ["short_table_extent", "short_last_grain"])
+def test_vmdk_hosted_metadata_uses_full_tables_and_bounded_grains(fault: str) -> None:
+    image, directory, table, _ = _vmdk_fixture()
+    struct.pack_into("<I", image, 8, 5)  # Test the primary alone; hosted copies can recover from each other.
+    struct.pack_into("<Q", image, 48, 0)
+    if fault == "short_table_extent":
+        broken = 127 * 512
+        image[broken:broken + 512] = image[table:table + 512]
+        struct.pack_into("<I", image, directory, 127)
+    else:
+        struct.pack_into("<III", image, table, 0, 0, 128)
+        (_, valid), = triage._vmdk_images(bytes(image), len(image))
+        assert valid["minimum_container_bytes"] == len(image)
+        del image[(128 + 44) * 512:]
+    assert not list(triage._vmdk_images(bytes(image), len(image)))
+
+
+def test_vmdk_hosted_accepts_sector_aligned_grains() -> None:
+    image, _, table, _ = _vmdk_fixture()
+    struct.pack_into("<I", image, 8, 5)
+    struct.pack_into("<Q", image, 48, 0)
+    struct.pack_into("<I", image, table, 129)
+    image.extend(bytes(512))
+    (_, info), = triage._vmdk_images(bytes(image), len(image))
+    assert info["minimum_container_bytes"] == (129 + 128) * 512
+
+
+@pytest.mark.parametrize("fault", ["short_table_marker", "zero_directory_marker", "zero_footer_marker", "late_grain"])
+def test_vmdk_stream_requires_exact_marker_counts_and_grains_before_its_table(fault: str) -> None:
+    image, directory, table, footer = _vmdk_fixture(compressed=True, footer=True, redundant=True)
+    if fault == "short_table_marker":
+        struct.pack_into("<Q", image, table - 512, 1)
+    elif fault == "zero_directory_marker":
+        struct.pack_into("<Q", image, directory - 512, 0)
+    elif fault == "zero_footer_marker":
+        struct.pack_into("<Q", image, footer - 512, 0)
+    else:
+        image[133 * 512:134 * 512] = image[128 * 512:129 * 512]
+        image[128 * 512:133 * 512] = bytes(5 * 512)
+        struct.pack_into("<QII", image, 128 * 512, 4, 0, 1)
+        struct.pack_into("<I", image, 129 * 512, 133)
+        struct.pack_into("<I", image, 3 * 512, 133)
+        struct.pack_into("<I", image, directory, 129)
+    assert not list(triage._vmdk_images(bytes(image), len(image)))
+
+
+def test_vmdk_stream_ignores_unused_marker_padding() -> None:
+    image, directory, table, footer = _vmdk_fixture(compressed=True, footer=True)
+    for marker in (table - 512, directory - 512, footer - 512, footer + 512):
+        image[marker + 16] = 0xA5
+    (_, info), = triage._vmdk_images(bytes(image), len(image))
+    assert info["stream_footer_offset"] == footer and info["grain_directory_marker_checked"]
+
+
+@pytest.mark.parametrize("seam", ["overlap", "adjacent", "split_signature"])
+def test_vmdk_joined_tail_checks_footer_and_does_not_downgrade_invalid_streams(seam: str) -> None:
+    image, _, _, footer = _vmdk_fixture(compressed=True, footer=True)
+    image.extend(bytes(512))  # The footer isn't at the end of the enclosing file.
+    split = 16 * 512
+    tail_at = {"overlap": split - 512, "adjacent": split, "split_signature": footer + 3}[seam]
+    if seam == "split_signature":
+        split = tail_at
+    data = bytes(image)
+    (base, info), = triage._vmdk_images(data[:split], len(data), data[tail_at:])
+    assert base == 0 and info["stream_footer_offset"] == footer and info["minimum_container_bytes"] == len(data) - 512
+    image[footer + 512] = 1
+    data = bytes(image)
+    assert not list(triage._vmdk_images(data[:split], len(data), data[tail_at:]))
+
+
 def test_vmdk_stream_footer_tail_probe_is_bounded_and_does_not_duplicate_prefix_hits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3639,6 +5267,9 @@ def test_vmdk_stream_footer_tail_probe_is_bounded_and_does_not_duplicate_prefix_
     assert hit["details"]["grain_directory_marker_checked"] and hit["details"]["grain_entries_checked"] == 3
     image[footer + 512] = 1
     assert not list(triage._vmdk_images(bytes(image), len(image)))
+    path.write_bytes(image)
+    report = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)
+    assert not any(entry["kind"] == "vmdk" for entry in report["signatures"])
 
 
 def test_vmdk_split_extent_may_have_an_empty_reserved_descriptor() -> None:
@@ -3677,6 +5308,7 @@ def _ntfs_file_fixture(number: int, record_size: int, attrs: list[bytes]) -> byt
 
 def _ntfs_fixture(
     *, sector: int = 512, fragmented: bool = False, backup_last_block: bool = False,
+    split_at: int = 0, long_run: bool = False,
 ) -> tuple[bytearray, int, int, int, int]:
     image = bytearray(2 << 20)
     cluster = 512 if fragmented else 4096
@@ -3705,10 +5337,17 @@ def _ntfs_fixture(
     runs = [(mft, 7), (160, 1), (96, 8)] if fragmented else [
         (mft, (4 * record_size + cluster - 1) // cluster),
     ]
+    if split_at:
+        runs = [(mft, split_at), (mft + split_at, 8 - split_at), (96, 8)]
+    elif long_run:
+        runs.append((128, 128))
     runlist = bytearray()
     previous = 0
     for lcn, length in runs:
-        runlist.extend((0x11, length, (lcn - previous) & 255))
+        sizes = 1 + (length >= 128)
+        runlist.append(0x10 | sizes)
+        runlist.extend(length.to_bytes(sizes, "little", signed=True))
+        runlist.append((lcn - previous) & 255)
         previous = lcn
     runlist.append(0)
     attr_size = (64 + len(runlist) + 7) & ~7
@@ -3725,7 +5364,7 @@ def _ntfs_fixture(
     volume_record = _ntfs_file_fixture(3, record_size, [standard, named("$Volume"), padding, label, version])
     image[mft_at:mft_at + record_size] = mft_record
     image[mirror_at:mirror_at + record_size] = mft_record
-    if fragmented:
+    if fragmented and not split_at:
         image[volume_at:volume_at + 512] = volume_record[:512]
         image[160 * cluster:161 * cluster] = volume_record[512:]
     else:
@@ -3769,6 +5408,57 @@ def test_ntfs_maps_a_fragmented_volume_record_and_restores_fixup_words() -> None
     image[mirror + 4 * 1024 - 1] ^= 1
     assert not list(triage._ntfs_filesystems(bytes(image), len(image)))
     assert at != 160 * 512
+
+@pytest.mark.parametrize("split_at", [1, 7])
+def test_ntfs_accepts_contiguous_mapping_pairs_split_inside_a_record(split_at: int) -> None:
+    image, _, mirror, _, _ = _ntfs_fixture(fragmented=True, split_at=split_at)
+    image[mirror + 510] ^= 1
+    image[mirror + 4 * 1024 - 2] ^= 1
+    (_, info), = triage._ntfs_filesystems(bytes(image), len(image))
+    assert info["mft_record_copy"] == info["volume_record_copy"] == "primary"
+    assert info["volume_label"] == "FIRMWARE🧪"
+
+
+def test_ntfs_rejects_negative_mapping_pair_lengths() -> None:
+    image, mft, mirror, _, _ = _ntfs_fixture(long_run=True)
+    (_, info), = triage._ntfs_filesystems(bytes(image), len(image))
+    assert info["mft_records_verified"] == 2 and info["volume_record_checked"]
+    for copy in (mft, mirror):
+        payload = image.index(b"\x12\x80\x00\x78\x00", copy, copy + 1024)
+        # Encode -128 without changing the header's advertised VCN coverage of 128 clusters.
+        image[payload:payload + 5] = b"\x11\x80\x78\x00\x00"
+    assert not list(triage._ntfs_filesystems(bytes(image), len(image)))
+
+
+@pytest.mark.parametrize("lcn", [510, 511])
+def test_ntfs_boot_requires_the_first_mft_cluster_to_fit_even_in_a_clipped_probe(lcn: int) -> None:
+    image, _, _, _, _ = _ntfs_fixture()
+    struct.pack_into("<Q", image, 48, lcn)
+    struct.pack_into("<I", image, 80, sum(struct.unpack_from("<20I", image)) & 0xFFFFFFFF)
+    hits = list(triage._ntfs_filesystems(bytes(image[:512]), len(image)))
+    if lcn == 510:
+        (_, info), = hits
+        assert info["mft_cluster"] == 510 and not info["mft_records_verified"]
+    else:
+        assert not hits
+
+
+def test_ntfs_rejects_unmapped_mft_allocation_without_an_attribute_list() -> None:
+    image, mft, mirror, _, _ = _ntfs_fixture()
+    for copy in (mft, mirror):
+        payload = image.index(b"\x11\x01\x08\x00", copy, copy + 1024)
+        # Allocate a second cluster without mapping it or referencing a continuation record.
+        struct.pack_into("<Q", image, payload - 24, 8192)
+    assert not list(triage._ntfs_filesystems(bytes(image), len(image)))
+
+
+def test_ntfs_rejects_overlapping_physical_runs_in_logical_order() -> None:
+    image, mft, mirror, _, _ = _ntfs_fixture(fragmented=True)
+    for copy in (mft, mirror):
+        third = image.index(b"\x11\x08\xc0\x00", copy, copy + 1024)
+        image[third + 2] = (65 - 160) & 255
+    assert not list(triage._ntfs_filesystems(bytes(image), len(image)))
+
 
 
 @pytest.mark.parametrize("sector", [512, 4096])
@@ -4230,7 +5920,7 @@ def test_fat32_clipping_does_not_turn_a_truncated_volume_or_invalid_fat_into_a_h
 def test_fat32_recovers_embedded_nonstandard_backup_and_backup_fsinfo() -> None:
     image, size, _, _, _ = _fat32_fixture(backup=8)
     image[0] ^= 0xFF
-    struct.pack_into("<I", image, 512 + 488, 65531)
+    image[512] ^= 1
     prefix = bytes(8195)
     (off, info), = triage._fat32_filesystems(prefix + image, len(prefix) + size + 16384)
     assert off == len(prefix) and info["boot_copy"] == "backup" and info["primary_boot_status"] == "invalid"
@@ -4293,6 +5983,77 @@ def test_fat32_reports_incomplete_long_root_chain_and_directory_separately() -> 
     assert info["root_entries_checked"] == 512 and not info["root_directory_checked"]
 
 
+def test_fat32_prefers_the_mirror_with_a_visible_root_directory() -> None:
+    image, size, fat, _, _ = _fat32_fixture()
+    struct.pack_into("<I", image, fat + 2 * 4, 8)
+    struct.pack_into("<I", image, fat + 8 * 4, 0x0FFFFFFF)
+    (_, info), = triage._fat32_filesystems(bytes(image), size)
+    assert info["fat_copy"] == 1 and info["fat_root_chains_agree"] is False
+    assert info["root_directory_checked"] and info["volume_label"] == "FIRMWVOL"
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_fat32_compares_the_last_visible_link_in_capped_chains(same: bool) -> None:
+    image, size, fat, mirror, _ = _fat32_fixture()
+    for pos, following in ((fat, 66), (mirror, 66 if same else 67)):
+        struct.pack_into("<64I", image, pos + 8, *range(3, 66), following)
+    (_, info), = triage._fat32_filesystems(bytes(image), size)
+    assert not info["root_chain_checked"] and info["root_clusters_checked"] == 64
+    assert info.get("fat_root_chains_agree") is (None if same else False)
+
+
+def test_fat32_alternate_tail_can_resolve_a_root_allocation_alias() -> None:
+    image, size, fat, mirror, root = _fat32_fixture()
+    for pos, following in ((fat, 66), (mirror, 67)):
+        struct.pack_into("<64I", image, pos + 8, *range(3, 66), following)
+    image[root:root + 12] = b"FILE    BIN\x20"
+    struct.pack_into("<HI", image, root + 26, 66, 1)
+    (_, info), = triage._fat32_filesystems(bytes(image), size)
+    assert info["fat_copy"] == 1 and info["fat_root_chains_agree"] is False
+    assert info["root_directory_checked"] and not info["root_chain_checked"]
+
+
+def test_fat32_compares_observed_links_at_the_scan_boundary() -> None:
+    image, size, _, mirror, root = _fat32_fixture()
+    struct.pack_into("<I", image, mirror + 2 * 4, 128)
+    struct.pack_into("<I", image, mirror + 128 * 4, 0x0FFFFFFF)
+    (_, partial), = triage._fat32_filesystems(bytes(image[:mirror + 128 * 4 + 3]), size)
+    assert partial["fat_root_chains_agree"] is False and partial["fat_copy"] == 0
+    (_, full), = triage._fat32_filesystems(bytes(image[:root]), size)
+    assert full["fat_root_chains_agree"] is False and full["root_chain_checked"]
+    # An active copy must still walk across the FAT sector boundary itself.
+    struct.pack_into("<H", image, 40, 0x81)
+    (_, active), = triage._fat32_filesystems(bytes(image[:root]), size)
+    assert active["fat_copy"] == 1 and active["root_chain_checked"] and active["root_clusters_checked"] == 2
+
+
+@pytest.mark.parametrize("firsts", [(2, 5), (4, 5), (5, 5)])
+def test_fat32_root_entries_cannot_alias_the_root_chain_or_each_other(firsts: tuple[int, int]) -> None:
+    image, size, _, _, root = _fat32_fixture()
+    for i, first in enumerate(firsts):
+        at = root + 32 * i
+        image[at:at + 12] = (b"ONE     BIN\x20", b"TWO     BIN\x20")[i]
+        struct.pack_into("<HI", image, at + 26, first, 1)
+    assert not list(triage._fat32_filesystems(bytes(image), size))
+    struct.pack_into("<H", image, root + 26, 6)
+    struct.pack_into("<H", image, root + 32 + 26, 5)
+    (_, valid), = triage._fat32_filesystems(bytes(image), size)
+    assert valid["root_directory_checked"] and valid["volume_label"] == "FIRMWVOL"
+
+
+@pytest.mark.parametrize(("free", "next_free", "key", "value"), [
+    (65530, 4, "next_free_cluster_hint", 4), (65527, 1, "free_clusters_hint", 65527),
+])
+def test_fat32_filters_fsinfo_hints_without_using_the_stale_backup(
+    free: int, next_free: int, key: str, value: int,
+) -> None:
+    image, size, _, _, _ = _fat32_fixture()
+    struct.pack_into("<II", image, 512 + 488, free, next_free)
+    (_, info), = triage._fat32_filesystems(bytes(image), size)
+    assert info["fsinfo_status"] == "verified" and info["fsinfo_offset"] == 512
+    assert {k: v for k, v in info.items() if k.endswith("_hint")} == {key: value}
+
+
 def test_fat32_descriptor_probe_recovers_boot_and_root_outside_prefix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4313,6 +6074,7 @@ def test_fat32_descriptor_probe_recovers_boot_and_root_outside_prefix(
 def _littlefs_fixture(
     *, block: int = 384, count: int = 12, version: int = 0x00020001, revision: int = 1,
     tail: tuple[int, int] | None = None, grow: int = 0, bad_append: bool = False,
+    directory: bool = False, delete: bool = False, forward_size: int = 16,
 ) -> tuple[bytes, int, int]:
     metadata = bytearray(b"\xff" * block)
     struct.pack_into("<I", metadata, 0, revision)
@@ -4344,15 +6106,21 @@ def _littlefs_fixture(
         prev = value ^ (perturb << 31)
         return crc_at
 
-    tag(0x0FF, 0, b"littlefs")
-    config(count)
+    if directory:
+        tag(0x001, 0, b"file")
+    else:
+        tag(0x0FF, 0, b"littlefs")
+        config(count)
     if tail is not None:
         tag(0x600, 0x3FF, struct.pack("<II", *tail))
-    tag(0x5FF, 0x3FF, struct.pack("<II", 16, 0x12345678))
-    crc_at = seal(0, int(bool(grow)))
-    if grow:
+    tag(0x5FF, 0x3FF, struct.pack("<II", forward_size, 0x12345678))
+    crc_at = seal(0, int(bool(grow or delete)))
+    if grow or delete:
         start = at
-        config(grow)
+        if grow:
+            config(grow)
+        if delete:
+            tag(0x4FF, 0, b"")
         final_crc = seal(start, 0)
         if bad_append:
             metadata[final_crc] ^= 1
@@ -4413,6 +6181,61 @@ def test_littlefs_follows_relocated_superblock_pairs_without_duplicate_hits() ->
     assert info["block_count"] == 14 and info["superblock_chain_status"] == "end"
     (_, clipped), = triage._littlefs_filesystems(image[:3 * 384], len(image))
     assert clipped["superblock_pairs_checked"] == 1 and clipped["superblock_chain_status"] == "not_visible"
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_littlefs_does_not_resurrect_an_old_superblock_when_the_newer_copy_has_none(directory: bool) -> None:
+    older, _, _ = _littlefs_fixture(revision=7)
+    newer, _, _ = _littlefs_fixture(revision=8, directory=directory, delete=not directory)
+    # The first pair contains a committed replacement; an older signature is not authoritative.
+    for pair in (older + newer, newer + older):
+        image = pair + bytes(10 * len(older))
+        assert not list(triage._littlefs_filesystems(image, len(image)))
+
+
+def test_littlefs_interrupted_delete_keeps_the_last_committed_superblock() -> None:
+    older, _, _ = _littlefs_fixture(revision=7)
+    newer, _, _ = _littlefs_fixture(revision=8, delete=True, bad_append=True)
+    image = older + newer + bytes(10 * len(older))
+    (_, info), = triage._littlefs_filesystems(image, len(image))
+    assert info["superblock_offset"] == len(older) and info["superblock_revision"] == 8
+    assert info["superblock_commits_verified"] == 1
+
+
+@pytest.mark.parametrize("forward_size", [0, 384])
+def test_littlefs_forward_crc_coverage_does_not_invalidate_committed_data(forward_size: int) -> None:
+    metadata, _, _ = _littlefs_fixture(revision=8, grow=14, forward_size=forward_size)
+    image = metadata + bytes(13 * len(metadata))
+    (_, info), = triage._littlefs_filesystems(image, len(image))
+    assert info["block_count"] == 14 and info["superblock_commits_verified"] == 2
+
+
+def test_littlefs_reports_clipped_tail_metadata_separately_from_invalid_metadata() -> None:
+    root, _, _ = _littlefs_fixture(tail=(4, 5))
+    directory, crc, _ = _littlefs_fixture(directory=True)
+    image = root + bytes(3 * len(root)) + directory * 2 + bytes(6 * len(root))
+    (_, clipped), = triage._littlefs_filesystems(image[:4 * len(root) + crc + 3], len(image))
+    assert clipped["superblock_chain_status"] == "not_visible"
+    damaged = image[:4 * len(root)] + bytes(8 * len(root))
+    (_, invalid), = triage._littlefs_filesystems(damaged, len(damaged))
+    assert invalid["superblock_chain_status"] == "no_verified_metadata"
+    (_, checked), = triage._littlefs_filesystems(image, len(image))
+    assert checked["superblock_chain_status"] == "end"
+    assert checked["superblock_offset"] == 0 and checked["superblock_pairs_checked"] == 2
+
+
+def test_littlefs_follows_a_committed_tail_through_non_superblock_pairs() -> None:
+    older, _, _ = _littlefs_fixture(revision=7)
+    newer, _, _ = _littlefs_fixture(revision=8, delete=True, tail=(4, 5))
+    directory, _, _ = _littlefs_fixture(revision=2, directory=True, tail=(6, 7))
+    relocated, _, _ = _littlefs_fixture(revision=3, grow=14, tail=(8, 9))
+    final, _, _ = _littlefs_fixture(revision=4, directory=True)
+    block = len(older)
+    image = older + newer + bytes(2 * block) + directory * 2 + relocated * 2 + final * 2 + bytes(4 * block)
+    (_, info), = triage._littlefs_filesystems(image, len(image))
+    assert info["superblock_copy_offsets"] == [6 * block, 7 * block]
+    assert info["block_count"] == 14 and info["superblock_pairs_checked"] == 4
+    assert info["superblock_chain_status"] == "end"
 
 
 @pytest.mark.parametrize("case", ["legacy", "crc", "aliased_tail", "half_null_tail", "tail_cycle", "bogus_magic"])
@@ -4498,6 +6321,8 @@ def _udf_fixture(
         _udf_seal(image, at, 9, seq, 118)
     if not metadata_map:
         at = (first + 2) * block
+        image[at + 48:at + 112] = charset
+        image[at + 112:at + 240] = image[(main + 2) * block + 84:(main + 2) * block + 212]
         image[at + 416:at + 448] = domain
         struct.pack_into("<IIH", image, at + 400, block, 3, 0)
         _udf_seal(image, at, 256, 2)
@@ -4525,8 +6350,9 @@ def test_udf_embedded_volume_geometry_and_direct_root(tmp_path: Path, block: int
     assert info["root_directory_offset"] == len(prefix) + (first + 3) * block
 
 
+@pytest.mark.parametrize("trailer", [b"", b"overlay"])
 def test_udf_recovers_from_bad_main_sequence_and_uses_backup_anchor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trailer: bytes,
 ) -> None:
     block = 1024
     image, main, reserve, first = _udf_fixture(block)
@@ -4535,7 +6361,7 @@ def test_udf_recovers_from_bad_main_sequence_and_uses_backup_anchor(
     assert info["descriptor_sequence"] == "reserve" and info["sequence_offset"] == reserve * block
     image[256 * block + 4] ^= 1
     path = tmp_path / "damaged.udf"
-    path.write_bytes(image)
+    path.write_bytes(image + trailer)
     monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", 64 * 1024)
     report = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)
     (hit,) = [hit for hit in report["signatures"] if hit["kind"] == "udf"]
@@ -4543,6 +6369,26 @@ def test_udf_recovers_from_bad_main_sequence_and_uses_backup_anchor(
     assert hit["details"]["anchor_block"] == len(image) // block - 1
     assert hit["details"]["descriptor_sequence"] == "reserve"
     assert hit["details"]["fileset_offset"] == (first + 2) * block
+
+
+def test_udf_unrecorded_descriptor_terminator_needs_a_full_zero_sector() -> None:
+    block = 512
+    image, main, _, _ = _udf_fixture(block)
+    new_main = 264
+    image[new_main * block:(new_main + 3) * block] = image[main * block:(main + 3) * block]
+    for index, (kind, length) in enumerate(((1, 496), (5, 496), (6, 430))):
+        lba = new_main + index
+        _udf_seal(image, lba * block, kind, lba, length)
+    struct.pack_into("<II", image, 256 * block + 16, 4 * block, new_main)
+    _udf_seal(image, 256 * block, 2, 256)
+    limit = (new_main + 4) * block
+    for visible, complete in ((limit - 1, False), (limit, True)):
+        (_, info), = triage._udf_images(bytes(image[:visible]), len(image))
+        assert info["descriptor_sequence"] == "main" and info["descriptor_count"] == 3
+        assert info["descriptor_sequence_complete"] == complete
+    image[limit - 1] = 1
+    (_, info), = triage._udf_images(bytes(image[:limit]), len(image))
+    assert info["descriptor_sequence"] == "reserve" and info["descriptor_sequence_status"] == "unverified"
 
 
 def test_udf_reports_clipped_file_set_records_without_claiming_verification() -> None:
@@ -4556,6 +6402,84 @@ def test_udf_reports_clipped_file_set_records_without_claiming_verification() ->
     image[main * block + 4] ^= 1
     (_, info), = triage._udf_images(bytes(image[:before_fsd]), len(image))
     assert info["descriptor_sequence_status"] == "unverified" and "partition_maps" not in info
+
+
+@pytest.mark.parametrize(
+    ("field", "length"), [("fileset", 512), ("root_directory", 2049), ("root_directory", 0x40000800)],
+)
+def test_udf_requires_recorded_block_aligned_metadata_extents(field: str, length: int) -> None:
+    block = 2048
+    image, main, _, first = _udf_fixture(block)
+    if field == "fileset":
+        at = (main + 2) * block
+        struct.pack_into("<I", image, at + 248, length)
+        _udf_seal(image, at, 6, main + 2, 430)
+    else:
+        at = (first + 2) * block
+        struct.pack_into("<I", image, at + 400, length)
+        _udf_seal(image, at, 256, 2)
+    (_, info), = triage._udf_images(bytes(image), len(image))
+    assert info["descriptor_sequence_complete"] and info[f"{field}_status"] == "invalid"
+    assert f"{field}_offset" not in info
+
+
+@pytest.mark.parametrize("field_offset", [49, 113])
+def test_udf_fileset_must_belong_to_the_selected_logical_volume(field_offset: int) -> None:
+    image, _, _, first = _udf_fixture()
+    at = (first + 2) * 2048
+    image[at + field_offset] ^= 1
+    _udf_seal(image, at, 256, 2)
+    (_, info), = triage._udf_images(bytes(image), len(image))
+    assert info["descriptor_sequence_complete"] and info["fileset_status"] == "invalid"
+    assert info["fileset_offset"] == at and "root_directory_status" not in info
+
+
+def test_udf_accepts_descriptor_sized_root_icb_and_equivalent_dstring_padding() -> None:
+    block = 2048
+    image, _, _, first = _udf_fixture(block)
+    at = (first + 2) * block
+    # Descriptor-sized RootDirectoryICB (e.g. 512 B on a 2048 B sector) and trailing unused dstring bytes.
+    struct.pack_into("<I", image, at + 400, 512)
+    image[at + 230] = 0x20  # Unused padding byte past the dstring length byte (at + 239).
+    _udf_seal(image, at, 256, 2)
+    (_, info), = triage._udf_images(bytes(image), len(image))
+    assert info["fileset_status"] == "verified" and info["root_directory_status"] == "verified"
+
+
+@pytest.mark.parametrize(("kind", "header"), [(261, 176), (266, 216)])
+def test_udf_root_inline_data_requires_its_full_crc_span(kind: int, header: int) -> None:
+    block = 2048
+    image, _, _, first = _udf_fixture(block)
+    root = (first + 3) * block
+    image[root + 34] = 3  # The allocation field contains inline directory data.
+    struct.pack_into("<Q", image, root + 56, 40)
+    struct.pack_into("<II", image, root + header - 8, 0, 40)
+    end = root + header + 40
+    _udf_seal(image, root, kind, 3, end - root - 16)
+    for limit, status in ((end - 1, "not_visible"), (end, "verified")):
+        (_, info), = triage._udf_images(bytes(image[:limit]), len(image))
+        assert info["fileset_status"] == "verified" and info["root_directory_status"] == status
+        assert info["root_directory_offset"] == root
+    _udf_seal(image, root, kind, 3, end - root - 17)
+    (_, info), = triage._udf_images(bytes(image), len(image))
+    assert info["root_directory_status"] == "invalid"
+
+
+@pytest.mark.parametrize(
+    ("encoding", "attributes", "allocation", "info_length"),
+    [(0, 20, 0, 0), (0, 25, 0, 0), (0, 0, 7, 0), (1, 0, 8, 0), (2, 0, 16, 0), (3, 0, 40, 41), (7, 0, 0, 0)],
+)
+def test_udf_root_rejects_invalid_but_crc_protected_entry_layout(
+    encoding: int, attributes: int, allocation: int, info_length: int,
+) -> None:
+    image, _, _, first = _udf_fixture()
+    root = (first + 3) * 2048
+    image[root + 34] = encoding
+    struct.pack_into("<Q", image, root + 56, info_length)
+    struct.pack_into("<II", image, root + 168, attributes, allocation)
+    _udf_seal(image, root, 261, 3, 160 + attributes + allocation)
+    (_, info), = triage._udf_images(bytes(image), len(image))
+    assert info["fileset_status"] == "verified" and info["root_directory_status"] == "invalid"
 
 
 def test_udf_metadata_partition_map_reports_untranslated_root() -> None:
@@ -4574,6 +6498,22 @@ def test_udf_keeps_last_crc_verified_integrity_record_when_an_append_is_torn() -
     (_, info), = triage._udf_images(bytes(image), len(image))
     assert info["integrity_status"] == "invalid" and info["integrity_state"] == "open"
     assert info["file_count_hint"] == 0 and info["integrity_offset"] == 128 * block
+
+
+def test_udf_integrity_continuation_skips_stale_records_and_accepts_an_unrecorded_end() -> None:
+    block = 512
+    image, _, _, _ = _udf_fixture(block)
+    image[130 * block:131 * block] = image[128 * block:129 * block]
+    _udf_seal(image, 130 * block, 9, 130, 118)
+    struct.pack_into("<II", image, 128 * block + 32, 2 * block, 130)
+    _udf_seal(image, 128 * block, 9, 128, 118)
+    # The old closed record in the first extent is not part of the continuation.
+    (_, info), = triage._udf_images(bytes(image), len(image))
+    assert info["integrity_status"] == "verified" and info["integrity_state"] == "open"
+    assert info["integrity_offset"] == 130 * block and info["file_count_hint"] == 0
+    image[132 * block - 1] ^= 1
+    (_, info), = triage._udf_images(bytes(image), len(image))
+    assert info["integrity_status"] == "invalid" and info["integrity_offset"] == 130 * block
 
 
 def test_udf_follows_descriptor_continuations_and_rejects_a_cycle() -> None:
@@ -4600,6 +6540,38 @@ def test_udf_root_probe_stops_at_a_clipped_iso_bridge(tmp_path: Path, monkeypatc
     monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", 32768 + 7)
     report = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)
     assert all(hit["kind"] != "udf" for hit in report["signatures"])
+
+
+def test_udf_cancellation_stops_positional_anchor_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    image, main, _, _ = _udf_fixture()
+    path = tmp_path / "volume.udf"
+    path.write_bytes(image)
+    monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", 64 * 1024)
+    cancel = Event()
+    reads = []
+    pread = triage._pread_exact
+
+    def cancel_after_anchor(fd, size, offset, path):
+        raw = pread(fd, size, offset, path)
+        if offset in (256 * 2048, main * 2048):
+            reads.append(offset)
+            cancel.set()
+        return raw
+
+    monkeypatch.setattr(triage, "_pread_exact", cancel_after_anchor)
+    with pytest.raises(WorkCancelled):
+        triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    assert reads == [256 * 2048]
+
+
+def test_udf_cancellation_stops_embedded_candidates() -> None:
+    image, _, _, _ = _udf_fixture()
+    cancel = Event()
+    results = triage._udf_images(bytes(image + image), 2 * len(image), cancel=cancel)
+    assert next(results)[0] == 0
+    cancel.set()
+    with pytest.raises(WorkCancelled):
+        next(results)
 
 
 def test_udf_dense_bea_decoys_do_not_hide_embedded_volume() -> None:
@@ -4720,33 +6692,205 @@ def test_gpt_uses_an_independently_validated_backup(tmp_path: Path, corruption: 
     assert [entry["name"] for entry in hit["details"]["partitions"]] == ["根📦", "kernel"]
 
 
+def test_gpt_prefers_verified_backup_over_primary_above_probe_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image = _gpt_fixture()
+    backup = len(image) - 512
+    table = struct.unpack_from("<Q", image, backup + 72)[0] * 512
+    count = 64
+    probe_bytes = count * 128
+    struct.pack_into("<I", image, backup + 80, count)
+    struct.pack_into("<I", image, backup + 88, zlib.crc32(image[table:table + probe_bytes]))
+    struct.pack_into("<I", image, backup + 16, 0)
+    struct.pack_into("<I", image, backup + 16, zlib.crc32(image[backup:backup + 92]))
+    monkeypatch.setattr(triage, "_GPT_MAX_TABLE_PROBE_BYTES", probe_bytes)
+    path = tmp_path / "disk.img"
+    prefix = b"embedded:"
+    path.write_bytes(prefix + image)
+    for limit, copy, verified in ((backup, "primary", False), (len(image), "backup", True)):
+        monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", len(prefix) + limit)
+        hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
+        (hit,) = (hit for hit in hits if hit["kind"] == "gpt")
+        assert hit["offset"] == len(prefix)
+        assert hit["details"]["header_copy"] == copy
+        assert hit["details"]["partition_table_verified"] is verified
+        assert hit["details"]["partition_count"] == (2 if verified else None)
+
+
+@pytest.mark.parametrize("sector", [512, 4096])
+@pytest.mark.parametrize("primary", ["verified", "clipped", "missing", "table_visible"])
+def test_gpt_recovers_standalone_backup_beyond_scan_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sector: int, primary: str,
+) -> None:
+    image = _gpt_fixture(sector)
+    backup = len(image) - sector
+    table_bytes = 128 * 128
+    if primary in ("missing", "table_visible"):
+        image[sector:sector + 8] = bytes(8)
+    path = tmp_path / "disk.img"
+    path.write_bytes(image)
+    limit = backup if primary == "table_visible" else 2 * sector + (128 if primary == "clipped" else table_bytes)
+    monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", limit)
+    reads = []
+    recover = triage._gpt_root_backup
+
+    def observe_backup(prefix, size, probe, *, cancel):
+        def observe(offset, length):
+            reads.append((offset, length))
+            return probe(offset, length)
+
+        return recover(prefix, size, observe, cancel=cancel)
+
+    monkeypatch.setattr(triage, "_gpt_root_backup", observe_backup)
+    report = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)
+    assert report["scanned_bytes"] == limit and report["sha256"] == hashlib.sha256(image).hexdigest()
+    (hit,) = (hit for hit in report["signatures"] if hit["kind"] == "gpt")
+    assert hit["offset"] == 0
+    info = hit["details"]
+    assert info["header_copy"] == ("primary" if primary == "verified" else "backup")
+    assert info["sector_size_bytes"] == sector and info["partition_table_verified"]
+    assert [(p["name"], p["offset"]) for p in info["partitions"]] == [
+        ("根📦", 80 * sector), ("kernel", 100 * sector),
+    ]
+    expected_reads = [] if primary == "verified" else [(backup, sector)]
+    if primary in ("missing", "clipped"):
+        expected_reads.append((backup - table_bytes, table_bytes))
+    assert reads == expected_reads
+
+
+@pytest.mark.parametrize("failure", ["header_crc", "table_crc", "too_large", "not_standalone"])
+def test_gpt_standalone_backup_requires_valid_bounded_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    image = _gpt_fixture()
+    image[512:520] = bytes(8)
+    backup = len(image) - 512
+    table = backup - 128 * 128
+    if failure == "header_crc":
+        image[backup + 16] ^= 1
+    elif failure == "table_crc":
+        image[table] ^= 1
+    elif failure == "too_large":
+        monkeypatch.setattr(triage, "_GPT_MAX_TABLE_PROBE_BYTES", 8192)
+    else:
+        image.extend(bytes(512))  # The protective MBR no longer describes the complete artifact.
+    path = tmp_path / "disk.img"
+    path.write_bytes(image)
+    monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", 4096)
+    reads = []
+    pread = triage._pread_exact
+
+    def observe(fd, size, offset, clean_rel):
+        if offset in (table, backup, len(image) - 512):
+            reads.append(offset)
+        return pread(fd, size, offset, clean_rel)
+
+    monkeypatch.setattr(triage, "_pread_exact", observe)
+    hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
+    assert not any(hit["kind"] == "gpt" for hit in hits)
+    assert reads == {
+        "header_crc": [backup], "table_crc": [backup, table], "too_large": [backup], "not_standalone": [],
+    }[failure]
+
+
+@pytest.mark.parametrize("interruption", ["cancel", "mutate"])
+def test_gpt_backup_read_obeys_request_and_file_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interruption: str,
+) -> None:
+    image = _gpt_fixture()
+    path = tmp_path / "disk.img"
+    path.write_bytes(image)
+    backup = len(image) - 512
+    cancel = Event()
+    pread = triage._pread_exact
+
+    def read_then_interrupt(fd, size, offset, clean_rel):
+        data = pread(fd, size, offset, clean_rel)
+        if offset == backup:
+            if interruption == "cancel":
+                cancel.set()
+            else:
+                with path.open("ab") as output:
+                    output.write(b"x")
+        if offset == backup - 128 * 128:
+            pytest.fail("read the backup table after interruption")
+        return data
+
+    monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", 1024)
+    monkeypatch.setattr(triage, "_pread_exact", read_then_interrupt)
+    if interruption == "cancel":
+        with pytest.raises(WorkCancelled):
+            triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    else:
+        with pytest.raises(WorkspaceViolation, match="disk.img.*changed while being read"):
+            triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+
+
+@pytest.mark.parametrize("defect", ["bounds", "overlap", "duplicate_guid"])
+def test_gpt_rejects_contradictions_in_visible_portion_of_clipped_array(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str,
+) -> None:
+    entries = {
+        "bounds": ((1, 160, 161, 1, "outside"),),
+        "overlap": ((1, 63, 70, 1, "first"), (2, 70, 71, 2, "second")),
+        "duplicate_guid": ((1, 63, 64, 1, "first"), (2, 70, 71, 1, "second")),
+    }[defect]
+    path = tmp_path / "disk.img"
+    path.write_bytes(_gpt_fixture(entries=entries))
+    geometry_end = 1024 + (len(entries) - 1) * 128 + 48
+    for limit, expected in ((geometry_end - 1, [False]), (geometry_end, [])):
+        monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", limit)
+        hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
+        assert [hit["details"]["partition_table_verified"] for hit in hits if hit["kind"] == "gpt"] == expected
+
+
+def test_gpt_stops_between_header_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "disk.img"
+    path.write_bytes(_gpt_fixture())
+    cancel = Event()
+    locate = triage._gpt_disk_location
+    offsets = []
+
+    def locate_then_cancel(data, off, *args):
+        offsets.append(off)
+        location = locate(data, off, *args)
+        cancel.set()
+        return location
+
+    monkeypatch.setattr(triage, "_gpt_disk_location", locate_then_cancel)
+    with pytest.raises(WorkCancelled):
+        triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    assert offsets == [512]
+
+
 @pytest.mark.parametrize(("second_start", "second_guid"), [(65, 2), (71, 1), (71, 0), (160, 2)])
 def test_gpt_rejects_outside_usable_range_overlaps_and_duplicate_guids(second_start: int, second_guid: int) -> None:
     image = bytes(_gpt_fixture(entries=((1, 63, 70, 1, ""), (2, second_start, second_start, second_guid, ""))))
-    assert not list(triage._gpt_disks(image, len(image)))
+    assert not list(triage._gpt_disks(image, len(image), cancel=None))
 
 
 def test_gpt_rejects_truncated_disk_or_missing_protective_mbr() -> None:
     image = _gpt_fixture()
-    assert not list(triage._gpt_disks(bytes(image[:-1]), len(image) - 1))
+    assert not list(triage._gpt_disks(bytes(image[:-1]), len(image) - 1, cancel=None))
     image[450] = 0x83
-    assert not list(triage._gpt_disks(bytes(image), len(image)))
+    assert not list(triage._gpt_disks(bytes(image), len(image), cancel=None))
 
 
 def test_gpt_caps_reported_partitions_but_validates_the_full_table() -> None:
     entries = tuple((i, i + 40, i + 40, i, "") for i in range(1, 41))
     image = bytes(_gpt_fixture(entries=entries))
-    (_, info), = triage._gpt_disks(image, len(image))
+    (_, info), = triage._gpt_disks(image, len(image), cancel=None)
     assert info["partition_count"] == 40
     assert [entry["number"] for entry in info["partitions"]] == list(range(1, 33))
     image = bytes(_gpt_fixture(entries=entries + ((41, 80, 80, 41, ""),)))
-    assert not list(triage._gpt_disks(image, len(image)))
+    assert not list(triage._gpt_disks(image, len(image), cancel=None))
 
 
 @pytest.mark.parametrize(("stride", "verified"), [(4096, True), (8192, False)])
 def test_gpt_marks_an_empty_table_above_the_probe_limit_unverified(stride: int, verified: bool) -> None:
     image = bytes(_gpt_fixture(16384, stride, entries=()))
-    (_, info), = triage._gpt_disks(image, len(image))
+    (_, info), = triage._gpt_disks(image, len(image), cancel=None)
     assert info["partition_table_verified"] is verified
     assert info["partition_count"] == (0 if verified else None)
     assert info["partitions"] == ([] if verified else None)
@@ -4951,6 +7095,71 @@ def test_header_probe_checks_xz_filter_fields_and_visible_padding(
         monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", cutoff)
         hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
         assert [hit["offset"] for hit in hits if hit["kind"] == "xz"] == expected
+
+
+@pytest.mark.parametrize(("validator", "member", "miss"), [
+    ("_has_bzip2_stream", bz2.compress(b"firmware resource"), False),
+    ("_lz4_frame_end", b"\x04\x22\x4d\x18\x60\x40\x82" + bytes(4), None),
+    ("_has_lzma_prefix", lzma.compress(b"firmware resource", format=lzma.FORMAT_ALONE), False),
+], ids=["bzip2", "lz4", "lzma"])
+def test_header_probe_cancels_between_compressed_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validator: str, member: bytes, miss: bool | None,
+) -> None:
+    path = tmp_path / "members.bin"
+    path.write_bytes(member + member)
+    cancel = Event()
+    calls = 0
+
+    def reject(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        cancel.set()
+        return miss
+
+    monkeypatch.setattr(triage, validator, reject)
+    with pytest.raises(WorkCancelled):
+        triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    assert calls == 1
+
+
+def test_header_probe_cancels_between_lz4_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    header = b"\x04\x22\x4d\x18\x60\x40\x82"
+    block = struct.pack("<I", 4) + b"\x30abc"  # A compressed block with three literals and no matches.
+    path = tmp_path / "blocks.lz4"
+    path.write_bytes(header + block * 2 + bytes(4))
+    cancel = Event()
+    output_size = triage._lz4_block_output_size
+    calls = 0
+
+    def check(*args):
+        nonlocal calls
+        calls += 1
+        result = output_size(*args)
+        cancel.set()
+        return result
+
+    monkeypatch.setattr(triage, "_lz4_block_output_size", check)
+    with pytest.raises(WorkCancelled):
+        triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    assert calls == 1
+
+
+@pytest.mark.parametrize("visible_crc_bytes", range(5))
+def test_header_probe_keeps_empty_bzip2_stream_with_clipped_crc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, visible_crc_bytes: int,
+) -> None:
+    member = bz2.compress(b"")
+    prefix = b"firmware resource"
+    cutoff = len(prefix) + len(member) - 4 + visible_crc_bytes
+    monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", cutoff)
+    path = tmp_path / "empty.bz2"
+    cases = [(member, [len(prefix)]), (member[:-1], [])]
+    if visible_crc_bytes:
+        cases.append((member[:-4] + b"\x01" + member[-3:], []))
+    for contents, expected in cases:
+        path.write_bytes(prefix + contents)
+        hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
+        assert [hit["offset"] for hit in hits if hit["kind"] == "bzip2"] == expected
 
 
 def test_header_probe_rejects_bad_short_bzip2_streams(tmp_path: Path) -> None:
@@ -5313,6 +7522,81 @@ def test_zip_checks_visible_descriptor_fields_even_when_the_rest_is_clipped(
         assert not any(h["kind"] == "zip" for h in result["signatures"])
 
 
+@pytest.mark.parametrize("zip64", [False, True], ids=["classic", "zip64"])
+@pytest.mark.parametrize("encryption", ["none", "traditional", "aes"])
+def test_zip_stored_descriptor_uses_known_unpacked_size_when_packed_size_is_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zip64: bool, encryption: str,
+) -> None:
+    plain = b"known stored resource"
+    aes = encryption == "aes"
+    overhead = {"none": 0, "traditional": 12, "aes": 20}[encryption]
+    extra = struct.pack("<HHQQ", 1, 16, len(plain), 0) if zip64 else b""
+    if aes:
+        extra += struct.pack("<3H2sBH", 0x9901, 7, 2, b"AE", 1, 0)
+    crc = 0 if aes else zlib.crc32(plain)
+    header = struct.pack(
+        "<4s5H3I2H", b"PK\x03\x04", 51 if aes else 45 if zip64 else 20,
+        8 | (encryption != "none"), 99 if aes else 0, 0, 0, crc,
+        0xFFFFFFFF if zip64 else 0, 0xFFFFFFFF if zip64 else len(plain), 1, len(extra),
+    )
+    entry = header + b"x" + extra + bytes(overhead) + plain
+    layout = "<IQQ" if zip64 else "<III"
+    marker = b"PK\x07\x08"
+    packed = len(plain) + overhead
+    fields = struct.pack(layout, crc, packed, len(plain))
+    bad_fields = struct.pack(layout, crc, packed + 1, len(plain))
+    path = tmp_path / "stored.zip"
+    for tail, clip, expected in (
+        (fields, len(fields), [0]),
+        (marker + fields, 1, [0]),
+        (marker + fields, len(marker + fields), [0]),
+        (marker + bad_fields, len(marker) + 5, []),
+        (fields[:-1], len(fields) - 1, []),
+    ):
+        path.write_bytes(entry + tail)
+        monkeypatch.setattr(triage, "MAX_INSPECT_SCAN_BYTES", len(entry) + clip)
+        hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
+        assert [hit["offset"] for hit in hits if hit["kind"] == "zip"] == expected
+
+
+def test_zip_checks_traditional_encryption_header_and_stored_size(tmp_path: Path) -> None:
+    def entry(packed: int, unpacked: int) -> bytes:
+        header = struct.pack("<4s5H3I2H", b"PK\x03\x04", 20, 1, 0, 0, 0, 0, packed, unpacked, 1, 0)
+        return header + b"x" + bytes(packed)
+
+    wrong = entry(0, 0) + entry(12, 4) + entry(15, 4)
+    valid = entry(16, 4)
+    path = tmp_path / "encrypted.zip"
+    path.write_bytes(wrong + valid)
+    hits = triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)["signatures"]
+    assert [hit["offset"] for hit in hits if hit["kind"] == "zip"] == [len(wrong)]
+
+
+def test_zip_scan_stops_validating_candidates_on_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w") as archive:
+        archive.writestr("one", b"one")
+        archive.writestr("two", b"two")
+    path = tmp_path / "cancelled.zip"
+    path.write_bytes(output.getvalue())
+    cancel = Event()
+    validate = triage._zip_local_header
+    offsets = []
+
+    def stop_after_first(data, off, file_size, budgets):
+        offsets.append(off)
+        result = validate(data, off, file_size, budgets)
+        cancel.set()
+        return result
+
+    monkeypatch.setattr(triage, "_zip_local_header", stop_after_first)
+    with pytest.raises(WorkCancelled):
+        triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False, cancel=cancel)
+    assert offsets == [0]
+
+
 def test_zip_reports_aes_entry_compression_and_requires_encryption_metadata(tmp_path: Path) -> None:
     def entry(extra: bytes, *, flags: int = 1, crc: int = 0, packed: int = 32) -> bytes:
         header = struct.pack("<4s5H3I2H", b"PK\x03\x04", 20, flags, 99, 0, 0, crc, packed, 4, 1, len(extra))
@@ -5391,7 +7675,7 @@ def test_unpack_uses_a_private_snapshot_of_the_hashed_artifact(
     contents = b"original artifact contents"
     path.write_bytes(contents)
 
-    def extract_snapshot(input_path: Path, dest: Path, *, max_extract_mb: int):
+    def extract_snapshot(input_path: Path, dest: Path, **kwargs):
         path.write_bytes(b"replacement file")
         payload = input_path.read_bytes()
         output = dest / "unpacked.bin"
@@ -5410,6 +7694,43 @@ def test_unpack_uses_a_private_snapshot_of_the_hashed_artifact(
     assert (tmp_path / report["files"][0]["rel_path"]).read_bytes() == contents
 
 
+def test_unpack_rejects_replacement_between_snapshot_and_cache_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bench_analysis_mcp import workspace
+
+    root, parked = tmp_path / "workspace", tmp_path / "parked"
+    root.mkdir()
+    (root / "image.bin").write_bytes(b"original")
+    snapshot = workspace.snapshot_workspace_file
+
+    def snapshot_then_replace(*args, **kwargs):
+        result = snapshot(*args, **kwargs)
+        root.rename(parked)
+        root.mkdir()
+        (root / "image.bin").write_bytes(b"replacement")
+        return result
+
+    def extract(snapshot_path, pending, **kwargs):
+        payload = snapshot_path.read_bytes()
+        (pending / "data.bin").write_bytes(payload)
+        return [{
+            "rel_path": "data.bin",
+            "size_bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }], "", ""
+
+    monkeypatch.setattr(triage, "snapshot_workspace_file", snapshot_then_replace)
+    monkeypatch.setattr(triage, "run_binwalk_extract_sandboxed", extract)
+
+    with pytest.raises(WorkspaceViolation, match="workspace directory changed"):
+        triage.unpack_firmware_signatures(root, "image.bin")
+
+    assert (root / "image.bin").read_bytes() == b"replacement"
+    assert not (root / "analysis_cache").exists()
+    assert not (parked / "analysis_cache").exists()
+
+
 @pytest.mark.parametrize("identical", [False, True])
 def test_concurrent_unpack_preserves_generations_and_deduplicates_identical_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identical: bool
@@ -5418,7 +7739,7 @@ def test_concurrent_unpack_preserves_generations_and_deduplicates_identical_outp
     path.write_bytes(b"same source image")
     ready = Barrier(2)
 
-    def extract(_snapshot: Path, dest: Path, *, max_extract_mb: int):
+    def extract(_snapshot: Path, dest: Path, *, max_extract_mb: int, cancel=None):
         payload = bytes([1 if identical else max_extract_mb])
         output = dest / "unpacked.bin"
         output.write_bytes(payload)
@@ -5445,6 +7766,39 @@ def test_concurrent_unpack_preserves_generations_and_deduplicates_identical_outp
         assert (tmp_path / item["rel_path"]).read_bytes() == payload
 
 
+def test_unpack_does_not_replace_empty_directory_at_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bench_analysis_mcp import workspace
+
+    source = tmp_path / "image.bin"
+    source.write_bytes(b"source")
+    digest = hashlib.sha256(b"output")
+    cache_root = tmp_path / "analysis_cache" / "extracted" / hashlib.sha256(b"source").hexdigest()
+    generation = cache_root / hashlib.sha256(b"first.bin\0" + digest.digest()).hexdigest()
+    prior_inode = None
+    rename_noreplace = workspace._rename_noreplace
+
+    def extract(_snapshot, pending, **kwargs):
+        (pending / "first.bin").write_bytes(b"output")
+        return [{"rel_path": "first.bin", "size_bytes": 6, "sha256": digest.hexdigest()}], "", ""
+
+    def insert_then_rename(dir_fd, staged, final):
+        nonlocal prior_inode
+        os.mkdir(final, dir_fd=dir_fd)
+        prior_inode = generation.stat()
+        rename_noreplace(dir_fd, staged, final)
+
+    monkeypatch.setattr(triage, "run_binwalk_extract_sandboxed", extract)
+    monkeypatch.setattr(workspace, "_rename_noreplace", insert_then_rename)
+    with pytest.raises(WorkspaceViolation, match="cached extraction file.*missing"):
+        triage.unpack_firmware_signatures(tmp_path, source.name)
+
+    assert prior_inode is not None and os.path.samestat(generation.stat(), prior_inode)
+    assert not list(generation.iterdir())
+    assert list(cache_root.iterdir()) == [generation]
+
+
 @pytest.mark.parametrize("mutation", ["replace", "remove", "add"])
 def test_unpack_rejects_a_changed_published_generation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
@@ -5453,7 +7807,7 @@ def test_unpack_rejects_a_changed_published_generation(
     source.write_bytes(b"same source image")
     payload = b"original"
 
-    def extract(_snapshot: Path, dest: Path, *, max_extract_mb: int):
+    def extract(_snapshot: Path, dest: Path, **kwargs):
         (dest / "resource.bin").write_bytes(payload)
         return [{
             "rel_path": "resource.bin",
@@ -5481,6 +7835,110 @@ def test_unpack_rejects_a_changed_published_generation(
         assert changed.read_bytes() == b"changed!"
     else:
         assert (generation / "unexpected.bin").read_bytes() == b"user data"
+
+
+@pytest.mark.parametrize("change", ["earlier_file", "new_entry", "generation"])
+def test_unpack_rejects_generation_changed_during_cache_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    source = tmp_path / "image.bin"
+    source.write_bytes(b"source")
+    outputs = {"a/first.bin": b"first", "b/second.bin": b"other"}
+
+    def write_outputs(dest: Path) -> None:
+        for name, payload in outputs.items():
+            path = dest / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+
+    def extract(_snapshot: Path, dest: Path, **kwargs):
+        write_outputs(dest)
+        return [
+            {"rel_path": name, "size_bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+            for name, payload in outputs.items()
+        ], "", ""
+
+    monkeypatch.setattr(triage, "run_binwalk_extract_sandboxed", extract)
+    report = triage.unpack_firmware_signatures(tmp_path, source.name)
+    generation = tmp_path / report["extracted_dir"]
+    parked = tmp_path / "previous-generation"
+    checked = []
+    hash_open_file = triage._hash_open_file
+
+    def hash_and_change(fh, st, relative, **kwargs):
+        digest = hash_open_file(fh, st, relative, **kwargs)
+        checked.append(relative)
+        if len(checked) == 2:
+            if change == "earlier_file":
+                (generation / checked[0]).write_bytes(b"stale")
+            elif change == "new_entry":
+                (generation / checked[0]).with_name("late.bin").write_bytes(b"user data")
+            else:
+                generation.rename(parked)
+                write_outputs(generation)
+        return digest
+
+    monkeypatch.setattr(triage, "_hash_open_file", hash_and_change)
+    with pytest.raises(WorkspaceViolation, match="cached extraction.*changed during verification"):
+        triage.unpack_firmware_signatures(tmp_path, source.name)
+    assert set(generation.parent.iterdir()) == {generation}
+    if change == "earlier_file":
+        assert (generation / checked[0]).read_bytes() == b"stale"
+    elif change == "new_entry":
+        assert (generation / checked[0]).with_name("late.bin").read_bytes() == b"user data"
+    else:
+        for name, payload in outputs.items():
+            assert (parked / name).read_bytes() == (generation / name).read_bytes() == payload
+
+
+@pytest.mark.parametrize("rebind", ["before_verification", "after_verification"])
+def test_unpack_reuse_rejects_cache_rebinding_without_reading_other_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebind: str,
+) -> None:
+    source = tmp_path / "image.bin"
+    source.write_bytes(b"source")
+    payload = b"artifact"
+    digest = hashlib.sha256(payload).hexdigest()
+
+    def extract(_snapshot: Path, dest: Path, **kwargs):
+        (dest / "resource.bin").write_bytes(payload)
+        return [{"rel_path": "resource.bin", "size_bytes": len(payload), "sha256": digest}], "", ""
+
+    monkeypatch.setattr(triage, "run_binwalk_extract_sandboxed", extract)
+    report = triage.unpack_firmware_signatures(tmp_path, source.name)
+    generation = tmp_path / report["extracted_dir"]
+    cache = generation.parent
+    retired = tmp_path / "retired"
+    original = (generation / "resource.bin").stat()
+    verify = triage._verify_reused_extraction
+    hash_file = triage._hash_open_file
+    hashed: list[os.stat_result] = []
+
+    def observe_hash(fh, *args, **kwargs):
+        hashed.append(os.fstat(fh.fileno()))
+        return hash_file(fh, *args, **kwargs)
+
+    def rebind_around_verification(*args, **kwargs):
+        if rebind == "before_verification":
+            cache.rename(retired)
+            generation.mkdir(parents=True)
+            (generation / "resource.bin").write_bytes(payload)
+        verify(*args, **kwargs)
+        if rebind == "after_verification":
+            ancestor = cache.parent
+            ancestor.rename(retired)
+            ancestor.symlink_to(retired, target_is_directory=True)
+
+    monkeypatch.setattr(triage, "_verify_reused_extraction", rebind_around_verification)
+    monkeypatch.setattr(triage, "_hash_open_file", observe_hash)
+    with pytest.raises(WorkspaceViolation, match="output cache directory changed"):
+        triage.unpack_firmware_signatures(tmp_path, source.name)
+    (observed,) = hashed
+    assert os.path.samestat(observed, original)
+    assert (generation / "resource.bin").read_bytes() == payload
+    assert set(cache.iterdir()) == {generation}
+    retired_cache = retired if rebind == "before_verification" else retired / cache.name
+    assert list(retired_cache.iterdir()) == [retired_cache / generation.name]
 
 
 @pytest.mark.parametrize("observed_size", [2, 6])
@@ -5531,16 +7989,38 @@ def test_header_probe_external_tool_reads_the_open_artifact(tmp_path: Path, monk
     path.write_bytes(contents)
     run_probes = triage._header_tool_outputs
 
-    def rotate_then_probe(fd: int, **kwargs: bool) -> dict[str, str | None]:
+    def rotate_then_probe(fd: int, *, is_elf: bool, run_binwalk: bool, cancel: Event | None) -> dict[str, str | None]:
         path.rename(path.with_suffix(".old"))
         path.write_text("replacement text\n")
-        outputs = run_probes(fd, **kwargs)
+        outputs = run_probes(fd, is_elf=is_elf, run_binwalk=run_binwalk, cancel=cancel)
         assert "gzip compressed data" in outputs["file"]
         return outputs
 
     monkeypatch.setattr(triage, "_header_tool_outputs", rotate_then_probe)
     with pytest.raises(WorkspaceViolation, match="image.bin.*changed while being read"):
         triage.inspect_binary_headers(tmp_path, path.name, run_binwalk=False)
+
+
+@pytest.mark.parametrize("replace_root", [False, True], ids=["parent", "workspace-root"])
+def test_header_inspection_rejects_replaced_path_ancestry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace_root: bool,
+) -> None:
+    root = tmp_path / "workspace"
+    path = root / "capture" / "image.bin"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"original")
+
+    def replace_directory(*_args, **_kwargs) -> dict[str, str]:
+        directory = root if replace_root else path.parent
+        directory.rename(tmp_path / "retired")
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"replacement")
+        return {}
+
+    monkeypatch.setattr(triage, "_header_tool_outputs", replace_directory)
+    expected = "workspace directory changed" if replace_root else "changed while being read"
+    with pytest.raises(WorkspaceViolation, match=expected):
+        triage.inspect_binary_headers(root, "capture/image.bin", run_binwalk=False)
 
 
 @pytest.mark.skipif(not shutil.which("file"), reason="requires file(1)")
@@ -5756,7 +8236,7 @@ def test_extract_strings_rejects_nontext_literal_filters(tmp_path: Path, bad_fil
 
 
 def test_zip64_streamed_local_header_allows_zero_byte_extra_field() -> None:
-    # APPNOTE 4.5.3: bit 3 streamed local header with 0-byte 0x0001 ZIP64 extra field.
+    # Both sizes are deferred to the ZIP64 data descriptor.
     name = b"firmware.bin"
     extra = struct.pack("<HH", 0x0001, 0)
     header = (
@@ -5766,7 +8246,7 @@ def test_zip64_streamed_local_header_allows_zero_byte_extra_field() -> None:
         + extra
     )
     payload = header + b"\x03\x00" + b"PK\x07\x08" + struct.pack("<IQQ", 0, 2, 0)
-    hits = list(triage._zip_records(payload, len(payload)))
+    hits = list(triage._zip_records(payload, len(payload), cancel=None))
     assert len(hits) == 1
     assert hits[0][0] == 0
     assert hits[0][1]["zip64"] is True
@@ -5784,7 +8264,7 @@ def test_fat32_directory_ignores_reserved_high_bits_in_lfn_attribute() -> None:
     lfn_entry[26:32] = b"\xff\xff\xff\xff\xff\xff"  # would fail short-entry validation if not skipped
     end_entry = bytes(32)
     cluster_data = bytes(lfn_entry) + end_entry + bytes(512 - 64)
-    chain = triage._Fat32Chain(status=0x0FFFFFFF, clusters=[2], complete=True)
+    chain = triage._Fat32Chain(status=0x0FFFFFFF, clusters=[2], tail=triage._FAT32_EOC)
     res = triage._fat32_directory(lambda _at, n: cluster_data[:n], 0, geo, chain, [64, 512])
     assert res == (True, 2, None)
 
@@ -5826,36 +8306,104 @@ def test_workspace_snapshot_sanitizes_dot_prefixed_filename_and_utf8_paging(tmp_
     assert page1["length"] == 2
     assert page1["next_offset"] == 2
     assert "\ufffd" not in page1["text"]
-    page2 = workspace.read_workspace_text(tmp_path, "log.txt", offset=page1["next_offset"], max_bytes=4)
+    page2 = workspace.read_workspace_text(
+        tmp_path, "log.txt", offset=page1["next_offset"], max_bytes=4, revision=page1["revision"],
+    )
     assert page2["text"] == "€c"
     assert "\ufffd" not in page2["text"]
 
 
-def test_sandbox_quota_fails_closed_on_unreadable_dir_and_dedups_hardlinks(tmp_path: Path) -> None:
-    from bench_analysis_mcp import sandbox
-    from bench_analysis_mcp.errors import SandboxFailedError
+@pytest.mark.parametrize("max_bytes", [1, 2, 3, 4, 5, 7, 12])
+@pytest.mark.parametrize("offset", [0, 2])
+def test_workspace_text_page_join_matches_single_decode(tmp_path: Path, max_bytes: int, offset: int) -> None:
+    from bench_analysis_mcp import workspace
 
-    # Hardlink deduplication: two links to the same 60-byte file count once against a 100-byte cap.
-    d1 = tmp_path / "hl"
-    d1.mkdir()
-    p1 = d1 / "a.bin"
-    p1.write_bytes(b"X" * 60)
-    os.link(p1, d1 / "b.bin")
-    sandbox._check_staging_quota(d1, max_bytes=100)
+    content = (
+        "A¢€😀Z".encode() + b"\xf0\x9f\x98!\xe2\x82?\xc2!|\xc0\x80\xf4\x90\x80\x80\xed\xa0\x80"
+        + "€😀".encode() + b"\xf0\x9f\x98"
+    )
+    (tmp_path / "log.txt").write_bytes(content)
+    expected = content[offset:].decode("utf-8", errors="replace")
+    pages = []
+    revision = None
+    while offset < len(content):
+        page = workspace.read_workspace_text(tmp_path, "log.txt", offset=offset, max_bytes=max_bytes, revision=revision)
+        revision = page["revision"]
+        assert 1 <= page["length"] <= max(max_bytes, 4)
+        assert page["offset"] == offset and page["total_size"] == len(content)
+        offset += page["length"]
+        assert page["next_offset"] == offset
+        assert page["has_more"] == (offset < len(content))
+        pages.append(page["text"])
+    assert offset == len(content)
+    assert "".join(pages) == expected
 
-    # Unreadable directory (chmod 0o300) must fail closed unless running as root (DAC_OVERRIDE).
-    if os.geteuid() != 0:
-        d2 = tmp_path / "secret"
-        d2.mkdir()
-        sub = d2 / "hide"
-        sub.mkdir()
-        (sub / "big.bin").write_bytes(b"Y" * 200)
-        sub.chmod(0o300)
-        try:
-            with pytest.raises(SandboxFailedError, match="unable to inspect"):
-                sandbox._check_staging_quota(d2, max_bytes=100)
-        finally:
-            sub.chmod(0o700)
+
+def test_workspace_text_page_stays_under_hard_limit_at_four_byte_boundary(tmp_path: Path) -> None:
+    from bench_analysis_mcp import workspace
+
+    budget = workspace.MAX_TEXT_SLICE_BYTES
+    text = "A" * (budget - 3) + "😀!"
+    (tmp_path / "log.txt").write_text(text, encoding="utf-8")
+    first = workspace.read_workspace_text(tmp_path, "log.txt", max_bytes=budget)
+    assert first["text"] == text[:-2]
+    assert first["next_offset"] == budget - 3
+    final = workspace.read_workspace_text(
+        tmp_path, "log.txt", offset=first["next_offset"], max_bytes=budget, revision=first["revision"],
+    )
+    assert final["text"] == "😀!" and final["length"] == 5 and not final["has_more"]
+    empty = workspace.read_workspace_text(tmp_path, "log.txt", offset=10**20, revision=first["revision"])
+    assert empty["text"] == "" and empty["length"] == 0 and empty["next_offset"] == 10**20 and not empty["has_more"]
+
+
+@pytest.mark.parametrize("change", ["append", "rewrite", "replace-parent"])
+def test_workspace_text_revision_rejects_changed_file_between_pages(tmp_path: Path, change: str) -> None:
+    from bench_analysis_mcp import workspace
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    path = logs / "uart.txt"
+    path.write_bytes(b"abcdef")
+    os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+    first = workspace.read_workspace_text(tmp_path, "logs/uart.txt", max_bytes=3)
+    if change == "append":
+        with path.open("ab") as handle:
+            handle.write(b"ghi")
+    elif change == "rewrite":
+        path.write_bytes(b"abcNEW")
+        os.utime(path, ns=(2_000_000_000, 2_000_000_000))
+    else:
+        logs.rename(tmp_path / "previous")
+        logs.mkdir()
+        path.write_bytes(b"abcNEW")
+        os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+
+    with pytest.raises(WorkspaceViolation, match="changed between text pages"):
+        workspace.read_workspace_text(
+            tmp_path, "logs/uart.txt", offset=first["next_offset"], revision=first["revision"],
+        )
+    restarted = workspace.read_workspace_text(tmp_path, "logs/uart.txt", offset=first["next_offset"])
+    assert restarted["text"] == ("defghi" if change == "append" else "NEW")
+    assert restarted["revision"] != first["revision"]
+
+
+def test_workspace_text_rejects_mutation_during_character_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bench_analysis_mcp import workspace
+
+    path = tmp_path / "log.txt"
+    path.write_text("😀!", encoding="utf-8")
+    read = workspace._pread_exact
+
+    def change_on_completion(fd, count, offset, label):
+        if count == 4:
+            path.write_bytes(b"NEW!")
+        return read(fd, count, offset, label)
+
+    monkeypatch.setattr(workspace, "_pread_exact", change_on_completion)
+    with pytest.raises(WorkspaceViolation, match="changed while being read"):
+        workspace.read_workspace_text(tmp_path, path.name, max_bytes=1)
 
 
 def test_triage_adversarial_work_budgets_stay_fast() -> None:

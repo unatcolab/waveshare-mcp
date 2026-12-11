@@ -14,8 +14,9 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from .audit import begin_process_invocation
 from .errors import DependencyMissingError
@@ -23,6 +24,8 @@ from .safety import backend_lock_fds
 
 # Inventory and profile commands emit text; flash images and dumps use artifact fds.
 _MAX_OUTPUT_BYTES = 8 * 1024 * 1024
+_OUTPUT_CHUNK_BYTES = 65536
+_TERM_GRACE_SECONDS = 2
 _TAIL_STRIP_CHUNK = 4096
 _CR_TO_LF = bytes.maketrans(b"\r", b"\n")
 # poll takes a signed C int in milliseconds, and PollSelector rounds up.
@@ -39,6 +42,14 @@ class _BackendGroupOwnershipLost(RuntimeError):
 
 class _OutputLimitExceeded(OverflowError):
     """Captured stdout and stderr exceeded the combined byte quota."""
+
+
+@dataclass(slots=True)
+class _OutputCapture:
+    stdout: bytearray = field(default_factory=bytearray)
+    stderr: bytearray = field(default_factory=bytearray)
+    truncated: bool = False
+    error: OSError | ValueError | None = None
 
 
 @dataclass(frozen=True)
@@ -162,8 +173,8 @@ def run(
     observed before the deadline, and the leader's exit status must be collected.
     On timeout the whole process group is signalled; the result is a failure,
     never a partial success. Exceeding the combined 8 MiB quota before timeout
-    makes the outcome unknown even if the backend exits successfully. After
-    timeout cleanup, output is collected only as best-effort diagnostics.
+    makes the outcome unknown even if the backend exits successfully. During
+    cleanup after timeout or overflow, drain pipes so the TERM handler can finish.
 
     A foreground hardware backend inherits the current adapter lock, if any.
     If the server dies, the lock stays held while the backend retains the fd;
@@ -219,7 +230,7 @@ def run(
                 pass_fds=(*lock_fds, *pass_fds),
             )
 
-        output = (bytearray(), bytearray())
+        output = _OutputCapture()
         # Process creation cannot be interrupted here; check its elapsed time
         # before attempting to observe completion.
         timed_out = time.monotonic() >= deadline
@@ -227,19 +238,17 @@ def run(
         pidfd = _open_pidfd(proc.pid)
         if not timed_out:
             timed_out = not _drain_output(proc, output, deadline, pidfd)
-        timeout_note = ""
         if timed_out:
             cleanup_attempted = True
-            _kill_group(proc, pidfd=pidfd)
+            _kill_group(proc, pidfd=pidfd, output=output)
             # Read only immediately available bytes: an escaped descendant may
             # keep a write end open. The same byte quota applies.
             drain_deadline = time.monotonic() + 5
             try:
-                _drain_output(proc, output, drain_deadline, wait_for_eof=False)
-            except _OutputLimitExceeded:
-                timeout_note = "\n[runner] timeout diagnostics truncated at the combined output limit"
-            except OSError as exc:
-                timeout_note = f"\n[runner] could not finish reading timeout diagnostics: {exc}"
+                _drain_output(proc, output, drain_deadline, mode="ready")
+            except (OSError, ValueError) as exc:
+                if output.error is None:
+                    output.error = exc
         else:
             # The pidfd was ready and both pipes reached EOF before the
             # deadline. Consuming waitid on that fd proves ownership and
@@ -249,12 +258,18 @@ def run(
         returncode = proc.returncode
         if returncode is None:
             raise RuntimeError("Backend exit status was not collected")
-        stdout = _decode_output(output[0])
-        output[0].clear()  # Do not retain raw stdout while decoding stderr.
-        stderr = _decode_output(output[1])
-        output[1].clear()
+        stdout = _decode_output(output.stdout)
+        output.stdout.clear()  # Do not retain raw stdout while decoding stderr.
+        stderr = _decode_output(output.stderr)
+        output.stderr.clear()
         if timed_out:
-            stderr += f"{timeout_note}\n[runner] timed out after {timeout}s; process group signalled"
+            parts = [stderr]
+            if output.truncated:
+                parts.append("\n[runner] timeout diagnostics truncated at the combined output limit")
+            if output.error is not None:
+                parts.append(f"\n[runner] could not finish reading timeout diagnostics: {output.error}")
+            parts.append(f"\n[runner] timed out after {timeout}s; process group signalled")
+            stderr = "".join(parts)
     except BaseException as exc:
         if proc is None:
             raise
@@ -270,7 +285,10 @@ def run(
                         # Try to obtain the fd before using the numeric fallback.
                         with contextlib.suppress(DependencyMissingError):
                             pidfd = _open_pidfd(proc.pid)
-                    _kill_group(proc, pidfd=pidfd)
+                    # Overflow does not make the pipes unreadable. Keep draining
+                    # them during TERM grace; the primary failure still stands.
+                    overflow = output if isinstance(exc, _OutputLimitExceeded) else None
+                    _kill_group(proc, pidfd=pidfd, output=overflow)
                 elif pidfd is not None and not isinstance(exc, Exception):
                     # A final waitid or signal can itself be interrupted.
                     # Prove ownership through the original pidfd, not a
@@ -328,45 +346,61 @@ def _open_pidfd(pid: int) -> int:
 
 def _drain_output(
     proc: subprocess.Popen[bytes],
-    output: tuple[bytearray, bytearray],
+    output: _OutputCapture,
     deadline: float,
     pidfd: int | None = None,
     *,
-    wait_for_eof: bool = True,
+    mode: Literal["run", "grace", "ready"] = "run",
 ) -> bool:
-    """Drain both pipes and optionally observe leader exit before the deadline."""
-    remaining = _MAX_OUTPUT_BYTES - len(output[0]) - len(output[1])
+    """Capture until EOF/exit, drain for TERM grace, or read available diagnostics."""
+    remaining = _MAX_OUTPUT_BYTES - len(output.stdout) - len(output.stderr)
+    grace = mode == "grace"
+    ready_only = mode == "ready"
     with selectors.PollSelector() as selector:
         if pidfd is not None:
             selector.register(pidfd, selectors.EVENT_READ)
-        for pipe, captured in zip((proc.stdout, proc.stderr), output, strict=True):
+        for pipe, captured in ((proc.stdout, output.stdout), (proc.stderr, output.stderr)):
             if pipe is not None and not pipe.closed:
                 selector.register(pipe, selectors.EVENT_READ, (pipe, captured))
         while selector.get_map():
             seconds_left = deadline - time.monotonic()
             if seconds_left <= 0:
                 return False
-            ready = selector.select(min(seconds_left, _MAX_POLL_SECONDS) if wait_for_eof else 0)
+            ready = selector.select(0 if ready_only else min(seconds_left, _MAX_POLL_SECONDS))
             if time.monotonic() >= deadline:
                 return False
-            if not ready and not wait_for_eof:
+            if not ready and ready_only:
                 return False
             for key, _ in ready:
                 if key.fd == pidfd:
+                    if grace:
+                        return True
                     selector.unregister(key.fd)
                     continue
                 pipe, captured = key.data
-                # These read ends are private: no other reader can consume
-                # readiness. Read at most one byte beyond the quota to detect
-                # overflow without mistaking exactly-at-limit EOF for failure.
-                chunk = os.read(key.fd, min(65536, remaining + 1))
+                # No competing reader can consume readiness. In TERM grace
+                # keep draining over-budget bytes so the handler can exit.
+                read_size = _OUTPUT_CHUNK_BYTES if grace else min(_OUTPUT_CHUNK_BYTES, remaining + 1)
+                try:
+                    chunk = os.read(key.fd, read_size)
+                except OSError as exc:
+                    if mode == "run":
+                        raise
+                    if output.error is None:
+                        output.error = exc
+                    chunk = b""
                 if len(chunk) > remaining:
-                    if not wait_for_eof and remaining:
-                        captured.extend(chunk[:remaining])
-                    raise _OutputLimitExceeded(
-                        f"combined stdout/stderr exceeded the {_MAX_OUTPUT_BYTES}-byte limit"
-                    )
-                if chunk:
+                    if mode == "run":
+                        raise _OutputLimitExceeded(
+                            f"combined stdout/stderr exceeded the {_MAX_OUTPUT_BYTES}-byte limit"
+                        )
+                    output.truncated = True
+                    if remaining:
+                        captured.extend(memoryview(chunk)[:remaining])
+                    remaining = 0
+                    if ready_only:
+                        return False
+                elif chunk:
                     captured.extend(chunk)
                     remaining -= len(chunk)
                 else:
@@ -479,7 +513,9 @@ def _reap_backend(
         raise RuntimeError(f"waitid returned unexpected backend exit code {status.si_code}")
 
 
-def _kill_group(proc: subprocess.Popen[bytes], *, pidfd: int | None) -> None:
+def _kill_group(
+    proc: subprocess.Popen[bytes], *, pidfd: int | None, output: _OutputCapture | None = None
+) -> None:
     if proc.returncode is not None:
         return
     # Even an exited leader must pin the numeric group ID until after the
@@ -489,10 +525,12 @@ def _kill_group(proc: subprocess.Popen[bytes], *, pidfd: int | None) -> None:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGTERM)
         if pidfd is not None and not exited:
-            # If the grace wait cannot be set up or polled, force cleanup
-            # rather than delaying it; escalation still needs fresh proof.
-            with contextlib.suppress(OSError, ValueError):
-                _wait_for_leader_exit(pidfd)
+            # If polling fails, force cleanup; escalation still needs fresh proof.
+            try:
+                _wait_for_leader_exit(proc, pidfd, output)
+            except (OSError, ValueError) as exc:
+                if output is not None and output.error is None:
+                    output.error = exc
     except _BackendGroupOwnershipLost:
         raise  # The ID may already have been released; do not escalate.
     except BaseException as exc:
@@ -508,10 +546,15 @@ def _kill_group(proc: subprocess.Popen[bytes], *, pidfd: int | None) -> None:
     _kill_and_reap(proc, pidfd=pidfd)
 
 
-def _wait_for_leader_exit(pidfd: int) -> None:
+def _wait_for_leader_exit(
+    proc: subprocess.Popen[bytes], pidfd: int, output: _OutputCapture | None
+) -> None:
+    if output is not None:
+        _drain_output(proc, output, time.monotonic() + _TERM_GRACE_SECONDS, pidfd, mode="grace")
+        return
     with selectors.PollSelector() as selector:
         selector.register(pidfd, selectors.EVENT_READ)
-        selector.select(2)
+        selector.select(_TERM_GRACE_SECONDS)
 
 
 def _kill_and_reap(proc: subprocess.Popen[bytes], *, pidfd: int | None) -> None:

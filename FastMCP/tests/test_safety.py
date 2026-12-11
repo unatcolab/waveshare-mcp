@@ -20,9 +20,9 @@ from waveshare_bench_mcp.safety import (
     ensure_workspace,
     make_dir_private,
     open_dump_directory,
-    open_new_workspace_file,
     open_workspace_directory,
     open_workspace_input,
+    publish_workspace_file,
     require_chip_name,
     require_filename,
     stage_file,
@@ -107,8 +107,7 @@ def test_workspace_traverses_search_only_ancestors_and_creates_nested_paths(tmp_
             assert not fcntl.fcntl(dumps.fd, fcntl.F_GETFL) & os.O_PATH
             dumps.require_current()
             dumps.sync()
-        with open_new_workspace_file(settings.workspace, "capture.log") as handle:
-            handle.write("capture\n")
+        publish_workspace_file(settings.workspace, "capture.log", (b"capture\n",))
 
         source = settings.workspace / "incoming"
         source.mkdir()
@@ -184,8 +183,8 @@ def test_runtime_workspace_access_rejects_permission_drift(tmp_path, monkeypatch
     else:
         parent.chmod(0o777)
 
-    with pytest.raises(PermissionError, match=message), open_new_workspace_file(workspace, "capture.log"):
-        pytest.fail("created an artifact in an unsafe workspace")
+    with pytest.raises(PermissionError, match=message):
+        publish_workspace_file(workspace, "capture.log", (b"capture\n",))
     with pytest.raises(WorkspaceViolation, match=message), open_workspace_input(workspace, "bus.dbc"):
         pytest.fail("opened an input in an unsafe workspace")
     for open_directory in (open_workspace_directory, open_dump_directory):
@@ -201,8 +200,8 @@ def test_runtime_workspace_access_does_not_create_missing_workspace(tmp_path) ->
     workspace = ensure_workspace(settings)
     workspace.rename(tmp_path / "old-workspace")
 
-    with pytest.raises(FileNotFoundError), open_new_workspace_file(workspace, "capture.log"):
-        pytest.fail("recreated a missing workspace")
+    with pytest.raises(FileNotFoundError):
+        publish_workspace_file(workspace, "capture.log", (b"capture\n",))
     with pytest.raises(WorkspaceViolation, match="cannot open workspace"), open_workspace_input(workspace, "bus.dbc"):
         pytest.fail("opened an input in a missing workspace")
     for open_directory in (open_workspace_directory, open_dump_directory):
@@ -649,56 +648,52 @@ def test_private_directory_helper_rejects_symlink_components(tmp_path) -> None:
 
 @pytest.mark.parametrize("name", ["", ".", "..", "../out", "sub/out", "name\n", "/absolute"])
 def test_workspace_artifact_requires_bare_name(tmp_path, name) -> None:
-    with pytest.raises(ToolInputError), open_new_workspace_file(tmp_path, name):
-        pytest.fail("created an artifact without a bare name")
+    with pytest.raises(ToolInputError):
+        publish_workspace_file(tmp_path, name, (b"captured",))
     assert not list(tmp_path.iterdir())
 
 
 def test_workspace_artifact_is_private_and_exclusive(tmp_path) -> None:
     raw = tmp_path / ("a" * 251 + ".bin")  # Generic workspace files need no sidecar space.
-    with open_new_workspace_file(tmp_path, raw.name, binary=True) as handle:
-        handle.write(b"\x00\xff")
-    with open_new_workspace_file(tmp_path, "capture.log") as handle:
-        handle.write("capture \N{CHECK MARK}\n")
+    assert publish_workspace_file(tmp_path, raw.name, (b"\x00", b"\xff")) == bytes_sha256(b"\x00\xff")
+    publish_workspace_file(tmp_path, "capture.log", ("capture \N{CHECK MARK}\n".encode("utf-8"),))
     text = tmp_path / "capture.log"
     assert raw.read_bytes() == b"\x00\xff"
     assert text.read_text(encoding="utf-8") == "capture \N{CHECK MARK}\n"
     assert (raw.stat().st_mode & 0o777) == (text.stat().st_mode & 0o777) == 0o600
-    with pytest.raises(FileExistsError), open_new_workspace_file(tmp_path, text.name):
-        pytest.fail("created a file over a previous capture")
+    with pytest.raises(WorkspaceViolation, match="already exists"):
+        publish_workspace_file(tmp_path, text.name, (b"replacement",))
     assert text.read_text(encoding="utf-8") == "capture \N{CHECK MARK}\n"
 
 
-@pytest.mark.parametrize("binary", [False, True], ids=["text", "binary"])
-@pytest.mark.parametrize(
-    ("change", "reason"),
-    [("mode", "mode 0600"), ("link", "singly linked"), ("truncate", "size is 0 bytes"), ("owner", "owned by UID")],
-)
-def test_workspace_artifact_rejects_same_inode_changes(tmp_path, monkeypatch, binary, change, reason) -> None:
-    artifact = tmp_path / "capture.log"
+@pytest.mark.parametrize(("change", "reason"), [
+    ("mode", "changed before publication"), ("link", "changed before publication"),
+    ("owner", "changed before publication"), ("truncate", "contained 0 bytes"), ("rewrite", "does not match"),
+])
+def test_workspace_artifact_rejects_same_inode_changes(tmp_path, monkeypatch, change, reason) -> None:
     extra_link = tmp_path / "extra.log"
-    text = "capture \N{CHECK MARK}\n"
-    data = text.encode("utf-8")
-    with (
-        pytest.raises(WorkspaceViolation, match=reason),
-        open_new_workspace_file(tmp_path, artifact.name, binary=binary) as handle,
-    ):
-        handle.write(data if binary else text)
-        handle.flush()
-        if change == "mode":
-            artifact.chmod(0o644)
-        elif change == "link":
-            os.link(artifact, extra_link)
-        elif change == "truncate":
-            os.truncate(artifact, 0)
-        else:
-            _report_foreign_owner(artifact, monkeypatch)
+    data = "capture \N{CHECK MARK}\n".encode("utf-8")
+    hash_stage = PinnedArtifact.sha256
 
-    assert artifact.read_bytes() == (b"" if change == "truncate" else data)
-    if change == "mode":
-        assert stat.S_IMODE(artifact.stat().st_mode) == 0o644
+    def change_stage(artifact, size):
+        if change == "mode":
+            artifact.path.chmod(0o644)
+        elif change == "link":
+            os.link(artifact.path, extra_link)
+        elif change == "truncate":
+            os.ftruncate(artifact.fd, 0)
+        elif change == "rewrite":
+            os.pwrite(artifact.fd, b"X", 0)
+        else:
+            _report_foreign_owner(artifact.path, monkeypatch)
+        return hash_stage(artifact, size)
+
+    monkeypatch.setattr(PinnedArtifact, "sha256", change_stage)
+    with pytest.raises(WorkspaceViolation, match=reason):
+        publish_workspace_file(tmp_path, "capture.log", (data,))
+    assert sorted(tmp_path.iterdir()) == ([extra_link] if change == "link" else [])
     if change == "link":
-        assert extra_link.samefile(artifact)
+        assert extra_link.read_bytes() == data
 
 
 def test_workspace_artifact_never_follows_file_symlink(tmp_path) -> None:
@@ -707,8 +702,8 @@ def test_workspace_artifact_never_follows_file_symlink(tmp_path) -> None:
     outside = tmp_path / "outside.log"
     (settings.workspace / "capture.log").symlink_to(outside)
 
-    with pytest.raises(FileExistsError), open_new_workspace_file(settings.workspace, "capture.log"):
-        pytest.fail("created an artifact through a symlink")
+    with pytest.raises(WorkspaceViolation, match="already exists"):
+        publish_workspace_file(settings.workspace, "capture.log", (b"captured",))
 
     assert not outside.exists()
 
@@ -719,23 +714,19 @@ def test_workspace_artifact_uses_pinned_directory(tmp_path, monkeypatch) -> None
     original = tmp_path / "original"
     outside = tmp_path / "outside"
     outside.mkdir()
-    open_fd = os.open
+    link = os.link
 
-    def replace_workspace(path, flags, mode=0o777, *, dir_fd=None):
-        if path == "capture.log":
-            assert dir_fd is not None
+    def replace_workspace(source, name, **kwargs):
+        link(source, name, **kwargs)
+        if name == "capture.log":
             settings.workspace.rename(original)
             settings.workspace.symlink_to(outside, target_is_directory=True)
-        return open_fd(path, flags, mode, dir_fd=dir_fd)
 
-    monkeypatch.setattr(os, "open", replace_workspace)
-    with (
-        pytest.raises(WorkspaceViolation, match="artifact directory .* changed"),
-        open_new_workspace_file(settings.workspace, "capture.log") as handle,
-    ):
-        handle.write("captured")
+    monkeypatch.setattr(os, "link", replace_workspace)
+    with pytest.raises(WorkspaceViolation, match="artifact directory .* changed"):
+        publish_workspace_file(settings.workspace, "capture.log", (b"captured",))
 
-    assert (original / "capture.log").read_text(encoding="utf-8") == "captured"
+    assert not list(original.iterdir())
     assert not list(outside.iterdir())
 
 
@@ -743,33 +734,37 @@ def test_workspace_artifact_rejects_replacement_workspace(tmp_path) -> None:
     workspace = ensure_workspace(make_settings(tmp_path))
     original = tmp_path / "original"
     name = "capture.log"
-    with (
-        pytest.raises(WorkspaceViolation, match="artifact directory .* changed"),
-        open_new_workspace_file(workspace, name) as handle,
-    ):
-        handle.write("captured")
+
+    def chunks():
+        yield b"captured"
         workspace.rename(original)
         workspace.mkdir(mode=0o700)
         (workspace / name).write_bytes(b"replacement sentinel")
 
-    assert (original / name).read_text(encoding="utf-8") == "captured"
+    with pytest.raises(WorkspaceViolation, match="artifact directory .* changed"):
+        publish_workspace_file(workspace, name, chunks())
+    assert sorted(path.name for path in original.iterdir()) == ["dumps"]
     assert (workspace / name).read_bytes() == b"replacement sentinel"
 
 
-def test_workspace_artifact_rejects_replacement_file(tmp_path) -> None:
+def test_workspace_artifact_rejects_replacement_file(tmp_path, monkeypatch) -> None:
     name = "capture.log"
     artifact = tmp_path / name
     original = tmp_path / "original.log"
-    with (
-        pytest.raises(WorkspaceViolation, match=r"artifact .*capture\.log changed"),
-        open_new_workspace_file(tmp_path, name) as handle,
-    ):
-        handle.write("captured")
-        artifact.rename(original)
-        artifact.write_bytes(b"replacement sentinel")
+    link = os.link
 
+    def replace_file(source, destination, **kwargs):
+        link(source, destination, **kwargs)
+        if destination == name:
+            artifact.rename(original)
+            artifact.write_bytes(b"replacement sentinel")
+
+    monkeypatch.setattr(os, "link", replace_file)
+    with pytest.raises(WorkspaceViolation, match=r"artifact .*capture\.log changed"):
+        publish_workspace_file(tmp_path, name, (b"captured",))
     assert original.read_text(encoding="utf-8") == "captured"
     assert artifact.read_bytes() == b"replacement sentinel"
+    assert set(tmp_path.iterdir()) == {artifact, original}
 
 
 def test_exact_copy_does_not_return_a_digest_for_a_short_destination_write() -> None:

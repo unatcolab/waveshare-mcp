@@ -23,13 +23,13 @@ from ..errors import (
 )
 from ..models import SpiChip, SpiDumpResult, SpiProbeResult
 from ..safety import (
+    ArtifactReceipt,
     PinnedArtifact,
     PinnedDirectory,
     bytes_sha256,
-    is_private_regular_file,
     open_dump_directory,
+    publish_artifact_files,
     require_filename,
-    same_file_contents,
 )
 from ..settings import Settings
 from .discovery import require_single_ch347
@@ -56,14 +56,16 @@ _AMBIGUITY_MARKER = re.compile("multiple flash chip definitions", re.IGNORECASE)
 _AMBIGUITY_PREFIX = "Multiple flash chip definitions match the detected chip(s): "
 _AMBIGUITY_SUMMARY = re.compile(r"^" + re.escape(_AMBIGUITY_PREFIX), re.MULTILINE)
 _AMBIGUITY_GUIDANCE = "Please specify which chip definition to use with the -c <chipname> option."
-# Preserve exact fatal-line checks for all splitlines() boundaries, not just LF.
+# Flashrom v1.8.0 logs some CH347 CS failures without propagating the error.
+# Treat the C-locale fatal diagnostics as whole lines in either stream,
+# including CRLF and the other splitlines() boundaries.
 _LINE_BREAKS = r"\n\r\v\f\x1c-\x1e\x85\u2028\u2029"
-_FATAL_PROBE_LINE = re.compile(
-    rf"(?<![^{_LINE_BREAKS}])Error: (?:Programmer initialization failed|probing failed)\.(?![^{_LINE_BREAKS}])"
+_FATAL_DIAGNOSTIC = re.compile(
+    rf"(?<![^{_LINE_BREAKS}])"
+    r"(?:Could not change CS!|CH347 (?:read|write) error|"
+    r"Error: (?:Programmer initialization failed|probing failed)\.)"
+    rf"(?![^{_LINE_BREAKS}])"
 )
-# In v1.8.0 programmers/ch347_spi.c, CS failures are logged but not returned;
-# failed SPI transfers during identification can also appear as a non-match.
-_CH347_TRANSPORT_ERROR = re.compile(r"^(Could not change CS!|CH347 (?:read|write) error)$", re.MULTILINE)
 _ADAPTER_PERMISSION = re.compile(r"libusb_error_access|permission denied|access denied", re.IGNORECASE)
 _ADAPTER_DRIVER_BOUND = re.compile(r"resource busy|could not claim", re.IGNORECASE)
 _ADAPTER_BUSY = re.compile(r"libusb_error_busy|device busy", re.IGNORECASE)
@@ -132,8 +134,8 @@ def raise_for_flashrom_failure(result: runner.RunResult, action: str) -> None:
     raise VerificationError(f"flashrom {action} failed: {result.tail()}")
 
 
-def _ch347_transport_failure(result: runner.RunResult) -> str | None:
-    match = _CH347_TRANSPORT_ERROR.search(result.stderr) or _CH347_TRANSPORT_ERROR.search(result.stdout)
+def _flashrom_fatal_diagnostic(result: runner.RunResult) -> str | None:
+    match = _FATAL_DIAGNOSTIC.search(result.stderr) or _FATAL_DIAGNOSTIC.search(result.stdout)
     return match[0] if match else None
 
 
@@ -194,11 +196,8 @@ def _probe_candidates(result: runner.RunResult, *, filtered: bool) -> tuple[list
     if result.timed_out:
         raise VerificationError("flashrom probe timed out before the chip was confirmed")
     _raise_for_flashrom_adapter_failure(result, "probe")
-    if transport_failure := _ch347_transport_failure(result):
-        raise VerificationError(f"flashrom probe failed: {transport_failure}")
-    # A Found line and exit 0 cannot override a fatal message in either stream.
-    if fatal := _search_output(_FATAL_PROBE_LINE, result):
-        raise VerificationError(f"flashrom probe failed: {fatal[0]}")
+    if fatal := _flashrom_fatal_diagnostic(result):
+        raise VerificationError(f"flashrom probe failed: {fatal}")
     chips = parse_chips(result.stdout, result.stderr)
     if not result.ok:
         # flashrom v1.8.0 cli_classic.c uses exit 1 for both errors and
@@ -287,90 +286,9 @@ def require_unused_dump_path(directory: PinnedDirectory, output: Path) -> str:
     name = require_dump_filename(output.name)
     if output.absolute().parent != directory.path:
         raise WorkspaceViolation(f"dump path {output} is not inside {directory.path}")
-    _require_absent(directory, name)
-    _require_absent(directory, name + VERIFICATION_RECORD_SUFFIX)
+    directory.require_absent(name)
+    directory.require_absent(name + VERIFICATION_RECORD_SUFFIX)
     return name
-
-
-def _require_absent(directory: PinnedDirectory, name: str) -> None:
-    try:
-        directory.stat_entry(name)
-    except FileNotFoundError:
-        return
-    raise WorkspaceViolation(f"dump path {directory.path / name} already exists; choose a new filename")
-
-
-class DumpReceipt:
-    """Recheck public names against snapshots from still-open evidence."""
-
-    def __init__(self, directory: PinnedDirectory, *entries: tuple[str, os.stat_result]) -> None:
-        self.directory = directory
-        self.entries = entries
-
-    @property
-    def path(self) -> Path:
-        return self.directory.path / self.entries[0][0]
-
-    def require_current(self) -> None:
-        uid = os.geteuid()
-        for name, before in self.entries:
-            try:
-                current = self.directory.stat_entry(name)
-            except FileNotFoundError:
-                pass
-            else:
-                if is_private_regular_file(current, uid) and same_file_contents(current, before):
-                    continue
-            raise WorkspaceViolation(f"artifact {self.directory.path / name} changed")
-        self.directory.require_current()
-
-
-def publish_dump_files(
-    directory: PinnedDirectory,
-    *files: tuple[str, PinnedArtifact, os.stat_result],
-    reserved_name: str | None = None,
-) -> DumpReceipt:
-    """Publish exclusive durable links; roll back only links we own."""
-    published: list[tuple[str, int]] = []
-    entries: list[tuple[str, os.stat_result]] = []
-    directory.require_current()
-    uid = os.geteuid()
-    # Reject already-invalid stamps before making any output name visible.
-    for _, source, verified in files:
-        if not is_private_regular_file(verified, uid):
-            raise WorkspaceViolation(f"artifact {source.path} changed before publication")
-    try:
-        for name, source, verified in files:
-            source.publish(directory, name, verified)
-            published.append((name, source.fd))
-            source.remove_private_link()
-            # Linking and dropping our private name both change ctime, not
-            # content metadata. Record the new stamp only after checking it.
-            current = os.fstat(source.fd)
-            if (
-                not is_private_regular_file(current, uid)
-                or not same_file_contents(current, verified, check_ctime=False)
-            ):
-                raise WorkspaceViolation(f"artifact {directory.path / name} changed during publication")
-            entries.append((name, current))
-            # Make the data durable before publishing its provenance.
-            directory.sync()
-        if reserved_name is not None:
-            _require_absent(directory, reserved_name)
-        receipt = DumpReceipt(directory, *entries)
-        receipt.require_current()
-        return receipt
-    except BaseException as exc:
-        for name, fd in reversed(published):
-            try:
-                if os.path.samestat(directory.stat_entry(name), os.fstat(fd)):
-                    os.unlink(name, dir_fd=directory.fd)
-                    directory.sync()
-            except FileNotFoundError:
-                pass
-            except OSError as cleanup_error:
-                exc.add_note(f"could not roll back dump path {directory.path / name}: {cleanup_error}")
-        raise
 
 
 def record_verified_dump(
@@ -383,7 +301,7 @@ def record_verified_dump(
     staged_dump: PinnedArtifact,
     dump_stat: os.stat_result,
     metadata: PinnedArtifact,
-) -> DumpReceipt:
+) -> ArtifactReceipt:
     record = {
         "tool": "dump_spi_flash_verified",
         "path": str(directory.path / name),
@@ -399,7 +317,7 @@ def record_verified_dump(
     metadata_digest, metadata_stat = metadata.sha256(len(encoded))
     if metadata_digest != bytes_sha256(encoded):
         raise WorkspaceViolation(f"artifact {metadata.path} changed while writing verification metadata")
-    return publish_dump_files(
+    return publish_artifact_files(
         directory, (name, staged_dump, dump_stat),
         (name + VERIFICATION_RECORD_SUFFIX, metadata, metadata_stat),
     )
@@ -450,8 +368,8 @@ class _StatefulReads:
         self._launched = True
         if not result.ok:
             raise_for_flashrom_failure(result, "read")
-        if transport_failure := _ch347_transport_failure(result):
-            raise VerificationError(f"flashrom read failed: {transport_failure}")
+        if fatal := _flashrom_fatal_diagnostic(result):
+            raise VerificationError(f"flashrom read failed: {fatal}")
         return output.sha256(expected_size)
 
 
@@ -465,7 +383,7 @@ def _dump_dual(
     chip_name: str,
     programmer: str,
     expected_size: int,
-) -> tuple[str, DumpReceipt]:
+) -> tuple[str, ArtifactReceipt]:
     directory.require_current()
     read1 = lifetime.enter_context(PinnedArtifact(directory, "spi_first", publishable=True))
     with PinnedArtifact(directory, "spi_second") as read2:

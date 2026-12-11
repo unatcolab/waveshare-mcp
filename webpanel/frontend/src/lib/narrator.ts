@@ -1,14 +1,14 @@
 import { formatBytes, toWorkspaceRelative } from './api';
 import type { ActiveOperation, ActivityEntry, HardwareDevice, TabId } from './types';
 
-export type MetricTone = '' | 'cyan' | 'emerald' | 'amber' | 'crimson' | 'violet';
+type MetricTone = '' | 'cyan' | 'emerald' | 'amber' | 'crimson' | 'violet';
 
-export interface StepMetric {
+interface StepMetric {
   label: string;
   tone?: MetricTone;
 }
 
-export type WorkflowDomain =
+type WorkflowDomain =
   | 'uart'
   | 'can'
   | 'spi'
@@ -18,7 +18,7 @@ export type WorkflowDomain =
   | 'sandbox'
   | 'bench';
 
-export interface ActiveNarration {
+interface ActiveNarration {
   headline: string;
   targetLabel: string;
   domain: WorkflowDomain;
@@ -39,6 +39,7 @@ export interface ActivityNarration {
   handoffTab: TabId;
   handoffLabel: string;
   handoffArtifact?: string;
+  handoffDiff?: { pathA: string; pathB: string; padByte?: number | null };
   errorHeadline: string | null;
   errorGuidance: string | null;
 }
@@ -55,7 +56,7 @@ export interface WorkflowEpisode {
   artifactCount: number;
 }
 
-export interface DeviceLiveCue {
+interface DeviceLiveCue {
   verb: string;
   tone: MetricTone;
   opId: string;
@@ -64,6 +65,10 @@ export interface DeviceLiveCue {
 
 function asRec(val: unknown): Record<string, unknown> | null {
   return val && typeof val === 'object' && !Array.isArray(val) ? (val as Record<string, unknown>) : null;
+}
+
+export function isDisplayError(entry: ActivityEntry): boolean {
+  return !entry.ok || (entry.tool === 'run_analysis_python' && asRec(entry.result)?.ok === false);
 }
 
 function str(val: unknown): string {
@@ -192,8 +197,8 @@ export function describeErrorCode(code: string | null | undefined): { headline: 
       };
     case 'approval_cancelled':
       return {
-        headline: 'Co-Pilot Gate cancelled on client disconnect',
-        guidance: 'The MCP client disconnected before approval; request was automatically aborted.',
+        headline: 'Co-Pilot Gate approval cancelled before execution',
+        guidance: 'The MCP request was cancelled (client disconnect, cancellation notice, session close, bridge reconnect, or panel shutdown) before approval.',
       };
     case 'can_protocol_error':
       return {
@@ -233,7 +238,7 @@ export function describeErrorCode(code: string | null | undefined): { headline: 
   }
 }
 
-export function domainLabel(domain: WorkflowDomain): string {
+function domainLabel(domain: WorkflowDomain): string {
   switch (domain) {
     case 'uart':
       return 'UART / Modbus';
@@ -275,7 +280,7 @@ export function domainTone(domain: WorkflowDomain): MetricTone {
   }
 }
 
-export function inferDomain(tool: string): WorkflowDomain {
+function inferDomain(tool: string): WorkflowDomain {
   if (tool === 'capture_serial' || tool === 'write_serial' || tool === 'estimate_uart_baud' || tool === 'modbus_rtu_poll') {
     return 'uart';
   }
@@ -311,7 +316,7 @@ export function inferDomain(tool: string): WorkflowDomain {
   return 'bench';
 }
 
-export function domainToTab(domain: WorkflowDomain): TabId {
+function domainToTab(domain: WorkflowDomain): TabId {
   switch (domain) {
     case 'uart':
       return 'uart';
@@ -329,6 +334,17 @@ export function domainToTab(domain: WorkflowDomain): TabId {
       return 'live';
   }
 }
+
+const tabLabel: Record<TabId, string> = {
+  live: 'Live Feed',
+  uart: 'UART',
+  can: 'CAN',
+  spi: 'SPI',
+  jtag: 'JTAG',
+  analysis: 'Analysis',
+  artifacts: 'Artifacts',
+  audit: 'Audit',
+};
 
 export function narrateOperation(op: ActiveOperation, workspaceDir?: string): ActiveNarration {
   const args = asRec(op.arguments) ?? {};
@@ -380,8 +396,9 @@ export function narrateOperation(op: ActiveOperation, workspaceDir?: string): Ac
       const fc = num(args.function_code);
       const addr = num(args.start_address);
       const target = str(args.device_alias_or_port) || 'RS485';
+      const fcLabel = fc !== null ? `FC 0x${fc.toString(16).padStart(2, '0').toUpperCase()}` : 'FC ?';
       return {
-        headline: `Polling Modbus slave ${slave ?? '?'} (FC 0x${(fc ?? 0).toString(16).padStart(2, '0').toUpperCase()} @ ${addr ?? 0})`,
+        headline: `Polling Modbus slave ${slave ?? '?'} (${fcLabel}${addr !== null ? ` @ ${addr}` : ''})`,
         targetLabel: target,
         domain,
         busBadge: 'MODBUS',
@@ -393,7 +410,7 @@ export function narrateOperation(op: ActiveOperation, workspaceDir?: string): Ac
       const br = num(args.can_bitrate);
       const dur = num(args.duration_sec);
       return {
-        headline: `Listening on CAN bus${br ? ` @ ${friendlyBaud(br)}` : ''} (silent${dur ? `, ${dur}s` : ''})`,
+        headline: `Listening on CAN bus${br ? ` @ ${friendlyBaud(br)}` : ''} (silent requested${dur ? `, ${dur}s` : ''})`,
         targetLabel: str(args.device_alias_or_port) || 'waveshare_can_a',
         domain,
         busBadge: 'RX ← CAN',
@@ -405,7 +422,7 @@ export function narrateOperation(op: ActiveOperation, workspaceDir?: string): Ac
       const frames = Array.isArray(args.frames) ? args.frames.length : 0;
       const br = num(args.can_bitrate);
       return {
-        headline: `Transmitting ${frames || ''} CAN frame${frames === 1 ? '' : 's'}${br ? ` @ ${friendlyBaud(br)}` : ''}`,
+        headline: `Transmitting ${frames > 0 ? `${frames} ` : ''}CAN frame${frames === 1 ? '' : 's'}${br ? ` @ ${friendlyBaud(br)}` : ''}`,
         targetLabel: str(args.device_alias_or_port) || 'waveshare_can_a',
         domain,
         busBadge: 'TX → CAN',
@@ -469,15 +486,17 @@ export function narrateOperation(op: ActiveOperation, workspaceDir?: string): Ac
         busTone: 'crimson',
         handoffTab,
       };
-    case 'erase_spi_flash_chip':
+    case 'erase_spi_flash_chip': {
+      const chip = str(args.chip_name);
       return {
-        headline: `Erasing SPI flash chip ${str(args.chip_name)}`,
-        targetLabel: str(args.chip_name) || 'ch347_spi',
+        headline: chip ? `Erasing SPI flash chip ${chip}` : 'Erasing SPI flash chip',
+        targetLabel: chip || 'ch347_spi',
         domain,
         busBadge: 'ERASE SPI',
         busTone: 'crimson',
         handoffTab,
       };
+    }
     case 'jtag_probe_and_dump': {
       const mode = str(args.mode) || 'probe_only';
       const targetCfg = str(args.target_cfg);
@@ -736,10 +755,10 @@ export function narrateOperation(op: ActiveOperation, workspaceDir?: string): Ac
     }
     case 're_annotate_function': {
       const newName = str(args.new_name);
-      const target = str(args.address_or_name);
+      const target = str(args.address_or_name) || 'function';
       return {
         headline: newName ? `Renaming ${target} → ${newName} in Ghidra` : `Saving comment on ${target} in Ghidra`,
-        targetLabel: newName || target || 'Ghidra',
+        targetLabel: newName || target,
         domain,
         busBadge: 'ANNOTATE',
         busTone: 'violet',
@@ -871,6 +890,12 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
   let handoffLabel = `Open ${domainLabel(domain)}`;
   let handoffArtifact: string | undefined = entry.artifact_paths?.[0];
 
+  const pathA = entry.tool === 'diff_workspace_binaries' ? str(res.path_a) || str(args.path_a) : '';
+  const pathB = entry.tool === 'diff_workspace_binaries' ? str(res.path_b) || str(args.path_b) : '';
+  const handoffDiff = pathA && pathB
+    ? { pathA, pathB, padByte: res.pad_byte === null ? null : num(res.pad_byte) ?? num(args.pad_byte) }
+    : undefined;
+
   if (!entry.ok) {
     const active = narrateOperation(
       {
@@ -888,6 +913,8 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
     headline = `${errDesc?.headline ?? 'Failed'}: ${active.headline}`;
     detail = entry.error_message || null;
     targetLabel = active.targetLabel;
+    handoffTab = active.handoffTab;
+    handoffLabel = `Open ${tabLabel[handoffTab]}`;
     episodeKey = `${domain}:${targetLabel}`;
     episodeTitle = domainLabel(domain);
     episodeSubtitle = targetLabel;
@@ -954,16 +981,19 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
       }
 
       case 'modbus_rtu_poll': {
-        const slave = num(res.slave_id);
-        const fc = num(res.function_code) ?? 0;
-        const start = num(res.start_address) ?? 0;
+        const slave = num(res.slave_id) ?? num(args.slave_id);
+        const fc = num(res.function_code) ?? num(args.function_code);
+        const start = num(res.start_address) ?? num(args.start_address);
         const vals = Array.isArray(res.values) ? res.values : [];
         const exc = res.exception_code;
+        const fcLabel = fc !== null ? `FC 0x${fc.toString(16).padStart(2, '0').toUpperCase()}` : 'FC ?';
         headline =
           exc !== null && exc !== undefined
-            ? `Modbus slave ${slave} returned exception ${String(exc)} (${str(res.exception_name)})`
-            : `Polled Modbus slave ${slave} FC 0x${fc.toString(16).padStart(2, '0').toUpperCase()} @ ${start} · ${vals.length} value${vals.length === 1 ? '' : 's'}`;
-        metrics.push({ label: res.crc_valid ? 'CRC OK' : 'CRC BAD', tone: res.crc_valid ? 'emerald' : 'crimson' });
+            ? `Modbus slave ${slave ?? '?'} returned exception ${String(exc)}${str(res.exception_name) ? ` (${str(res.exception_name)})` : ''}`
+            : `Polled Modbus slave ${slave ?? '?'} ${fcLabel}${start !== null ? ` @ ${start}` : ''} · ${vals.length} value${vals.length === 1 ? '' : 's'}`;
+        if (typeof res.crc_valid === 'boolean') {
+          metrics.push({ label: res.crc_valid ? 'CRC OK' : 'CRC BAD', tone: res.crc_valid ? 'emerald' : 'crimson' });
+        }
         if (res.echo_stripped) metrics.push({ label: 'echo stripped', tone: 'cyan' });
         targetLabel = str(args.device_alias_or_port) || 'isolated_multibus';
         episodeKey = `uart:${targetLabel}`;
@@ -974,12 +1004,14 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
       }
 
       case 'listen_can': {
-        const br = num(res.bitrate);
+        const br = num(res.bitrate) ?? num(args.can_bitrate);
         const total = num(res.total_frames) ?? 0;
         const ids = Array.isArray(res.unique_arbitration_ids) ? res.unique_arbitration_ids.length : 0;
-        headline = `Monitored CAN ${friendlyBaud(br)} (silent) · ${total} frames across ${ids} ID${ids === 1 ? '' : 's'}`;
+        const idsAreLowerBound = res.ids_truncated === true || ids >= 256 || entry.result_truncated === true;
+        const idLabel = idsAreLowerBound ? `≥${ids} IDs` : `${ids} ID${ids === 1 ? '' : 's'}`;
+        headline = `Monitored CAN${br ? ` ${friendlyBaud(br)}` : ''} (silent requested) · ${total} frame${total === 1 ? '' : 's'} across ${idLabel}`;
         metrics.push({ label: `${total} frames`, tone: total > 0 ? 'emerald' : '' });
-        if (ids > 0) metrics.push({ label: `${ids} IDs`, tone: 'cyan' });
+        metrics.push({ label: idLabel, tone: 'cyan' });
         targetLabel = str(args.device_alias_or_port) || 'waveshare_can_a';
         episodeKey = `can:${targetLabel}`;
         episodeTitle = 'CAN Bus';
@@ -989,14 +1021,16 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
       }
 
       case 'send_can_frames': {
-        const br = num(res.bitrate);
+        const br = num(res.bitrate) ?? num(args.can_bitrate);
         const count = num(res.frames_submitted) ?? 0;
-        headline = `Sent ${count} CAN frame${count === 1 ? '' : 's'} @ ${friendlyBaud(br)}`;
+        headline = `Submitted ${count} CAN frame${count === 1 ? '' : 's'}${br ? ` @ ${friendlyBaud(br)}` : ''}`;
         metrics.push({ label: `${count} TX`, tone: 'amber' });
-        metrics.push({
-          label: res.adapter_restored_silent ? 'silent restored' : 'restore failed',
-          tone: res.adapter_restored_silent ? 'emerald' : 'crimson',
-        });
+        if (typeof res.adapter_restored_silent === 'boolean') {
+          metrics.push({
+            label: res.adapter_restored_silent ? 'silent restore queued (unconfirmed)' : 'silent restore command failed',
+            tone: res.adapter_restored_silent ? 'amber' : 'crimson',
+          });
+        }
         targetLabel = str(args.device_alias_or_port) || 'waveshare_can_a';
         episodeKey = `can:${targetLabel}`;
         episodeTitle = 'CAN Bus';
@@ -1009,15 +1043,16 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
         const sid = str(res.service_id || args.service_id);
         const txId = str(res.tx_id || args.tx_id);
         const rxId = str(res.rx_id || args.rx_id);
+        const route = txId || rxId ? ` (${txId || '?'} → ${rxId || '?'})` : '';
         const pos = res.positive_response === true;
         headline = pos
-          ? `UDS ${sid} (${txId} → ${rxId}) succeeded`
-          : `UDS ${sid} (${txId} → ${rxId}) rejected: NRC ${str(res.nrc_code)} ${str(res.nrc_name)}`.trim();
-        metrics.push({ label: pos ? 'Positive' : `NRC ${str(res.nrc_code)}`, tone: pos ? 'emerald' : 'crimson' });
+          ? `UDS${sid ? ` ${sid}` : ''}${route} succeeded`
+          : `UDS${sid ? ` ${sid}` : ''}${route} rejected: NRC ${str(res.nrc_code)} ${str(res.nrc_name)}`.trim();
+        metrics.push({ label: pos ? 'Positive' : `NRC ${str(res.nrc_code)}`.trim(), tone: pos ? 'emerald' : 'crimson' });
         targetLabel = txId || 'waveshare_can_a';
         episodeKey = `can:${str(args.device_alias_or_port) || 'waveshare_can_a'}`;
         episodeTitle = 'CAN / UDS Diagnostics';
-        episodeSubtitle = `${txId} ↔ ${rxId}`;
+        episodeSubtitle = txId || rxId ? `${txId || '?'} ↔ ${rxId || '?'}` : targetLabel;
         handoffLabel = 'Open in CAN / UDS';
         break;
       }
@@ -1070,7 +1105,8 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
 
       case 'write_spi_flash_verified': {
         const ok = res.verified === true;
-        headline = `Programmed SPI flash (${baseName(str(res.image_path || args.image_path))}) · ${ok ? 'readback verified' : 'verify failed'}`;
+        const img = baseName(str(res.image_path || args.image_path)) || 'image';
+        headline = `Programmed SPI flash (${img}) · ${ok ? 'readback verified' : 'verify failed'}`;
         metrics.push({ label: ok ? 'Verified' : 'Failed', tone: ok ? 'emerald' : 'crimson' });
         targetLabel = str(args.chip_name) || 'ch347_spi';
         episodeKey = 'spi:ch347_spi';
@@ -1082,9 +1118,10 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
 
       case 'erase_spi_flash_chip': {
         const ok = res.blank_verified === true;
-        headline = `Erased SPI flash ${str(args.chip_name)} · ${ok ? 'blank 0xFF verified' : 'blank check failed'}`;
+        const chip = str(args.chip_name);
+        headline = `Erased SPI flash${chip ? ` ${chip}` : ''} · ${ok ? 'blank 0xFF verified' : 'blank check failed'}`;
         metrics.push({ label: ok ? 'Blank 0xFF' : 'Verify failed', tone: ok ? 'emerald' : 'crimson' });
-        targetLabel = str(args.chip_name) || 'ch347_spi';
+        targetLabel = chip || 'ch347_spi';
         episodeKey = 'spi:ch347_spi';
         episodeTitle = 'SPI Flash';
         episodeSubtitle = targetLabel;
@@ -1097,9 +1134,10 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
       case 'jtag_write_image': {
         const taps = Array.isArray(res.tap_ids) ? res.tap_ids : [];
         if (entry.tool === 'control_jtag_target') {
-          headline = `JTAG target action "${str(res.action || args.action)}" completed`;
+          headline = `JTAG target action "${str(res.action || args.action) || 'control'}" completed`;
         } else if (entry.tool === 'jtag_write_image') {
-          headline = `Wrote ${baseName(str(args.image_path))} over JTAG/SWD (${str(res.target_mode || args.target_mode) || 'write'})`;
+          const img = baseName(str(args.image_path)) || 'image';
+          headline = `Wrote ${img} over JTAG/SWD (${str(res.target_mode || args.target_mode) || 'write'})`;
         } else if (str(res.mode || args.mode) === 'dump_memory') {
           headline = `Dumped target memory over JTAG/SWD`;
         } else {
@@ -1253,26 +1291,29 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
       }
 
       case 'diff_workspace_binaries': {
-        const a = baseName(str(args.path_a)) || 'A';
-        const b = baseName(str(args.path_b)) || 'B';
+        const a = baseName(pathA) || 'A';
+        const b = baseName(pathB) || 'B';
         const changed = num(res.total_differing_bytes) ?? 0;
         const identical = res.identical === true;
+        const exact = res.exact_same_bytes !== false;
         headline = identical
-          ? `Verified ${a} and ${b} are byte-identical`
+          ? `Verified ${a} and ${b} are ${exact ? 'byte-identical' : 'identical (padded)'}`
           : `Diffed ${a} vs ${b} · ${formatBytes(changed)} differ across ${num(res.total_regions) ?? 0} region(s)`;
-        metrics.push({ label: identical ? 'identical' : `${changed} B diff`, tone: identical ? 'emerald' : 'amber' });
+        metrics.push({
+          label: identical ? (exact ? 'identical' : 'padded match') : `${formatBytes(changed)} diff`,
+          tone: identical ? 'emerald' : 'amber',
+        });
         targetLabel = `${a} ↔ ${b}`;
         episodeKey = `triage:diff:${a}:${b}`;
         episodeTitle = 'Binary Diff';
         episodeSubtitle = targetLabel;
         handoffTab = 'artifacts';
-        handoffLabel = 'Open Binary Diff';
         break;
       }
 
       case 'diff_can_logs': {
-        const base = baseName(str(args.baseline_path)) || 'baseline';
-        const act = baseName(str(args.action_path)) || 'action';
+        const base = baseName(str(res.baseline_path || args.baseline_path)) || 'baseline';
+        const act = baseName(str(res.action_path || args.action_path)) || 'action';
         const changed = Array.isArray(res.changed_candidates) ? res.changed_candidates.length : 0;
         const added = Array.isArray(res.only_in_action) ? res.only_in_action.length : 0;
         const cands = changed + added;
@@ -1311,15 +1352,25 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
           : Array.isArray(res.mounted_inputs)
             ? res.mounted_inputs
             : [];
-        const inputs = rawInputs.map((x) => baseName(str(x))).filter(Boolean);
+        const inputs = rawInputs
+          .map((x) => {
+            if (typeof x === 'string') return baseName(x);
+            const rec = asRec(x);
+            return baseName(str(rec?.workspace_path || rec?.sandbox_path));
+          })
+          .filter(Boolean);
         const outs = Array.isArray(res.saved_outputs) ? res.saved_outputs : [];
         const code = num(res.exit_code);
         const target = inputs.length === 1 ? inputs[0] : inputs.length > 1 ? `${inputs.length} inputs` : 'workspace';
-        headline =
-          outs.length > 0
+        const failed = isDisplayError(entry);
+        headline = failed
+          ? `Sandboxed Python script failed on ${target}`
+          : outs.length > 0
             ? `Ran Python on ${target} → saved ${outs.length} file${outs.length === 1 ? '' : 's'}`
             : `Ran sandboxed Python script on ${target}`;
-        metrics.push({ label: `exit ${code ?? 0}`, tone: code === 0 ? 'emerald' : 'crimson' });
+        if (code !== null || failed) {
+          metrics.push({ label: code === null ? 'failed' : `exit ${code}`, tone: failed || code !== 0 ? 'crimson' : 'emerald' });
+        }
         if (outs.length > 0) metrics.push({ label: `${outs.length} saved`, tone: 'cyan' });
         targetLabel = target;
         episodeKey = `sandbox:${target}`;
@@ -1374,7 +1425,7 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
           ? `Found ${total} Ghidra function${total === 1 ? '' : 's'} matching "${clipText(nf, 24)}"`
           : `Listed ${total} Ghidra function${total === 1 ? '' : 's'}`;
         metrics.push({ label: `${total} fns`, tone: 'violet' });
-        const pid = str(args.program_id);
+        const pid = str(res.program_id || args.program_id);
         targetLabel = pid ? `proj ${pid.slice(0, 8)}` : 'Ghidra';
         episodeKey = `ghidra:${pid || 'session'}`;
         episodeTitle = 'Ghidra RE';
@@ -1387,24 +1438,24 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
         const fnName = str(res.resolved_function || res.target || args.address_or_name);
         const inc = Array.isArray(res.refs_to) ? res.refs_to.length : 0;
         const out = Array.isArray(res.refs_from) ? res.refs_from.length : 0;
-        headline = `Traced xrefs for ${fnName} · ${inc} incoming, ${out} outgoing`;
+        headline = `Traced xrefs for ${fnName || 'symbol'} · ${inc} incoming, ${out} outgoing`;
         metrics.push({ label: `${inc} in`, tone: 'emerald' });
         metrics.push({ label: `${out} out`, tone: 'cyan' });
-        const pid = str(args.program_id);
-        targetLabel = fnName;
+        const pid = str(res.program_id || args.program_id);
+        targetLabel = fnName || 'Ghidra';
         episodeKey = `ghidra:${pid || 'session'}`;
         episodeTitle = 'Ghidra RE';
-        episodeSubtitle = pid ? `proj ${pid.slice(0, 8)}` : fnName;
+        episodeSubtitle = pid ? `proj ${pid.slice(0, 8)}` : targetLabel;
         handoffLabel = 'Open in Ghidra';
         break;
       }
 
       case 're_decompile_function': {
-        const name = str(res.name || args.address_or_name);
+        const name = str(res.name || args.address_or_name) || 'function';
         const addr = str(res.address);
         headline = `Decompiled ${name}${addr && addr !== name ? ` @ ${addr}` : ''}`;
         if (addr) metrics.push({ label: addr, tone: 'violet' });
-        const pid = str(args.program_id);
+        const pid = str(res.program_id || args.program_id);
         targetLabel = name;
         episodeKey = `ghidra:${pid || 'session'}`;
         episodeTitle = 'Ghidra RE';
@@ -1414,11 +1465,11 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
       }
 
       case 're_disassemble_function': {
-        const name = str(res.name || args.address_or_name);
+        const name = str(res.name || args.address_or_name) || 'function';
         const count = num(res.instruction_count) ?? (Array.isArray(res.instructions) ? res.instructions.length : 0);
         headline = `Disassembled ${name} · ${count} instruction${count === 1 ? '' : 's'}`;
         metrics.push({ label: `${count} insns`, tone: 'violet' });
-        const pid = str(args.program_id);
+        const pid = str(res.program_id || args.program_id);
         targetLabel = name;
         episodeKey = `ghidra:${pid || 'session'}`;
         episodeTitle = 'Ghidra RE';
@@ -1434,7 +1485,7 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
           ? `Found ${count} Ghidra string xref${count === 1 ? '' : 's'} for "${clipText(q, 24)}"`
           : `Found ${count} Ghidra string xref${count === 1 ? '' : 's'}`;
         metrics.push({ label: `${count} xrefs`, tone: 'violet' });
-        const pid = str(args.program_id);
+        const pid = str(res.program_id || args.program_id);
         targetLabel = q || 'Ghidra strings';
         episodeKey = `ghidra:${pid || 'session'}`;
         episodeTitle = 'Ghidra RE';
@@ -1446,9 +1497,9 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
       case 're_annotate_function': {
         const oldName = str(res.old_name);
         const newName = str(res.name);
-        headline = oldName && newName && oldName !== newName ? `Renamed ${oldName} → ${newName} in Ghidra` : `Annotated ${newName || str(args.address_or_name)} in Ghidra`;
+        headline = oldName && newName && oldName !== newName ? `Renamed ${oldName} → ${newName} in Ghidra` : `Annotated ${newName || str(args.address_or_name) || 'function'} in Ghidra`;
         metrics.push({ label: 'saved', tone: 'emerald' });
-        const pid = str(args.program_id);
+        const pid = str(res.program_id || args.program_id);
         targetLabel = newName || oldName || 'Ghidra';
         episodeKey = `ghidra:${pid || 'session'}`;
         episodeTitle = 'Ghidra RE';
@@ -1461,9 +1512,9 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
         const label = str(res.label || args.label);
         const addr = str(res.address || args.address);
         const dt = str(res.data_type);
-        headline = `Labeled ${addr} as ${label}${dt ? ` (${dt})` : ''} in Ghidra`;
+        headline = `Labeled ${addr || 'address'} as ${label || 'symbol'}${dt ? ` (${dt})` : ''} in Ghidra`;
         metrics.push({ label: 'saved', tone: 'emerald' });
-        const pid = str(args.program_id);
+        const pid = str(res.program_id || args.program_id);
         targetLabel = label || addr || 'Ghidra';
         episodeKey = `ghidra:${pid || 'session'}`;
         episodeTitle = 'Ghidra RE';
@@ -1475,9 +1526,9 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
       case 're_define_struct': {
         const name = str(res.struct_name || args.name);
         const size = num(res.size_bytes);
-        headline = `Defined struct ${name}${size !== null ? ` (${size} B)` : ''} in Ghidra`;
+        headline = `Defined struct ${name || 'type'}${size !== null ? ` (${size} B)` : ''} in Ghidra`;
         metrics.push({ label: 'saved', tone: 'emerald' });
-        const pid = str(args.program_id);
+        const pid = str(res.program_id || args.program_id);
         targetLabel = name || 'Ghidra';
         episodeKey = `ghidra:${pid || 'session'}`;
         episodeTitle = 'Ghidra RE';
@@ -1489,10 +1540,10 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
       case 're_retype_function': {
         const fn = str(res.name || args.address_or_name);
         const sig = str(res.signature);
-        headline = `Retyped ${fn} in Ghidra`;
+        headline = `Retyped ${fn || 'function'} in Ghidra`;
         if (sig) detail = sig;
         metrics.push({ label: 'saved', tone: 'emerald' });
-        const pid = str(args.program_id);
+        const pid = str(res.program_id || args.program_id);
         targetLabel = fn || 'Ghidra';
         episodeKey = `ghidra:${pid || 'session'}`;
         episodeTitle = 'Ghidra RE';
@@ -1505,10 +1556,11 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
         const name = str(res.name || args.name);
         const addr = str(res.address || args.address);
         const insns = num(res.instruction_count);
-        headline = `${res.created ? 'Defined' : 'Updated'} function ${name || addr} @ ${addr} in Ghidra`;
+        const fnLabel = name && addr && name !== addr ? `${name} @ ${addr}` : name || addr || 'address';
+        headline = `${res.created ? 'Defined' : 'Updated'} function ${fnLabel} in Ghidra`;
         if (insns !== null) metrics.push({ label: `${insns} insns`, tone: 'violet' });
         metrics.push({ label: 'saved', tone: 'emerald' });
-        const pid = str(args.program_id);
+        const pid = str(res.program_id || args.program_id);
         targetLabel = name || addr || 'Ghidra';
         episodeKey = `ghidra:${pid || 'session'}`;
         episodeTitle = 'Ghidra RE';
@@ -1521,9 +1573,9 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
         const addr = str(res.address || args.address);
         const len = num(res.length) ?? 0;
         const blk = str(res.block_name);
-        headline = `Read ${formatBytes(len)} from Ghidra memory @ ${addr}${blk ? ` (${blk})` : ''}`;
-        metrics.push({ label: addr, tone: 'violet' });
-        const pid = str(args.program_id);
+        headline = `Read ${formatBytes(len)} from Ghidra memory @ ${addr || 'address'}${blk ? ` (${blk})` : ''}`;
+        if (addr) metrics.push({ label: addr, tone: 'violet' });
+        const pid = str(res.program_id || args.program_id);
         targetLabel = addr || 'Ghidra';
         episodeKey = `ghidra:${pid || 'session'}`;
         episodeTitle = 'Ghidra RE';
@@ -1535,10 +1587,10 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
       case 're_search_bytes': {
         const pat = str(res.pattern || args.pattern_hex);
         const count = num(res.returned) ?? (Array.isArray(res.matches) ? res.matches.length : 0);
-        headline = `Found ${count}${res.truncated ? '+' : ''} byte match${count === 1 ? '' : 'es'} for ${clipText(pat, 24)}`;
+        headline = `Found ${count}${res.truncated ? '+' : ''} byte match${count === 1 ? '' : 'es'} for ${clipText(pat || 'pattern', 24)}`;
         metrics.push({ label: `${count} hits`, tone: count > 0 ? 'emerald' : '' });
         if (res.timed_out === true) metrics.push({ label: 'timed out', tone: 'amber' });
-        const pid = str(args.program_id);
+        const pid = str(res.program_id || args.program_id);
         targetLabel = clipText(pat || 'Ghidra', 20);
         episodeKey = `ghidra:${pid || 'session'}`;
         episodeTitle = 'Ghidra RE';
@@ -1551,10 +1603,10 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
         const start = str(res.start_address || args.start_address);
         const rangeBytes = num(res.range_bytes) ?? 0;
         const added = num(res.functions_added) ?? 0;
-        headline = `Analyzed ${formatBytes(rangeBytes)} at ${start} · +${added} function${added === 1 ? '' : 's'}`;
+        headline = `Analyzed ${formatBytes(rangeBytes)} at ${start || 'address'} · +${added} function${added === 1 ? '' : 's'}`;
         metrics.push({ label: `${num(res.functions_in_range) ?? 0} in range`, tone: 'violet' });
         if (res.timed_out === true) metrics.push({ label: 'timed out', tone: 'amber' });
-        const pid = str(args.program_id);
+        const pid = str(res.program_id || args.program_id);
         targetLabel = start || 'Ghidra';
         episodeKey = `ghidra:${pid || 'session'}`;
         episodeTitle = 'Ghidra RE';
@@ -1562,10 +1614,14 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
         handoffLabel = 'Open in Ghidra';
         break;
       }
-
       default:
         break;
     }
+  }
+
+  if (entry.tool === 'diff_workspace_binaries') {
+    handoffLabel = handoffDiff ? 'Open Binary Diff' : 'Open Artifacts';
+    handoffArtifact = undefined;
   }
 
   const narrated: ActivityNarration = {
@@ -1580,6 +1636,7 @@ export function narrateActivity(entry: ActivityEntry, workspaceDir?: string): Ac
     handoffTab,
     handoffLabel,
     handoffArtifact,
+    handoffDiff,
     errorHeadline: errDesc?.headline ?? null,
     errorGuidance: errDesc?.guidance ?? null,
   };
@@ -1596,7 +1653,7 @@ export function groupIntoEpisodes(entries: ActivityEntry[], workspaceDir?: strin
       prev.entries.push(entry);
       // Anchor episode ID to its oldest entry so arriving newer steps preserve expand/collapse state.
       prev.id = `${info.episodeKey}::${entry.op_id}`;
-      if (!entry.ok) prev.errCount += 1;
+      if (isDisplayError(entry)) prev.errCount += 1;
       prev.totalDurationMs += Math.max(0, entry.duration_ms || 0);
       prev.artifactCount += entry.artifact_paths?.length ?? 0;
     } else {
@@ -1607,7 +1664,7 @@ export function groupIntoEpisodes(entries: ActivityEntry[], workspaceDir?: strin
         title: info.episodeTitle,
         subtitle: info.episodeSubtitle,
         entries: [entry],
-        errCount: entry.ok ? 0 : 1,
+        errCount: isDisplayError(entry) ? 1 : 0,
         totalDurationMs: Math.max(0, entry.duration_ms || 0),
         artifactCount: entry.artifact_paths?.length ?? 0,
       });
@@ -1629,8 +1686,9 @@ export function matchDeviceActiveCue(
 
     if (dev.device_class === 'uart') {
       if (
-        (aliasOrPort && (aliasOrPort === dev.alias || aliasOrPort === dev.serial_port)) ||
-        (narrated.domain === 'uart' && !aliasOrPort && dev.alias === 'isolated_multibus')
+        narrated.domain === 'uart' &&
+        ((aliasOrPort && (aliasOrPort === dev.alias || aliasOrPort === dev.serial_port)) ||
+          (!aliasOrPort && dev.alias === 'isolated_multibus'))
       ) {
         return { verb: narrated.busBadge, tone: narrated.busTone, opId: op.op_id, headline: narrated.headline };
       }

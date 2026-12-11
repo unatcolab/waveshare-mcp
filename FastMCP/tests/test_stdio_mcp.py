@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from threading import Event, get_ident
 
@@ -131,6 +133,32 @@ async def test_memory_transport_owns_audit_lease(tmp_path, monkeypatch) -> None:
             tools = await session.list_tools()
             assert {tool.name for tool in tools.tools} == READ_TOOLS | WRITE_TOOLS
     AuditLog(settings).close()
+
+
+@pytest.mark.parametrize("initially_pending", [False, True])
+async def test_memory_transport_does_not_repeat_startup_clearance(tmp_path, monkeypatch, initially_pending) -> None:
+    monkeypatch.setattr(server.BenchContext, "inventory", lambda self: [])
+    monkeypatch.setattr(server, "tool_inventory", lambda: (ToolsAvailable(), ToolsDetail()))
+    settings = make_settings(tmp_path, all_caps_policy())
+    args = {"tool": "fixture", "capability": "serial_tx", "target": {}, "invocations": [], "input_sha256": None}
+    if initially_pending:
+        with closing(AuditLog(settings)) as prior:
+            prior.started(**args)
+    app = server.build_server(replace(settings, resolve_indeterminate=True))
+    async with create_connected_server_and_client_session(app) as session:
+        inventory = json.loads((await session.call_tool("list_hardware", {})).content[0].text)
+        assert not inventory["write_audit_latched"] and "serial_tx" in inventory["effective_write_capabilities"]
+
+    with closing(AuditLog(settings)) as other:
+        active_id = other.started(**args)
+        marker = other.directory / f".write_audit.outstanding.{active_id}"
+        history = other.path.read_bytes()
+
+    async with create_connected_server_and_client_session(app) as session:
+        inventory = json.loads((await session.call_tool("list_hardware", {})).content[0].text)
+        assert inventory["write_audit_latched"] and not inventory["effective_writes_enabled"]
+        assert marker.exists()
+        assert (settings.audit_dir / "write_audit.jsonl").read_bytes() == history
 
 
 async def test_memory_transport_cancellation_joins_audit_replay(settings, monkeypatch) -> None:

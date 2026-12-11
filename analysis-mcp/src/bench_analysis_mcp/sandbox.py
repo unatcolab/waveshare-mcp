@@ -7,6 +7,7 @@ or cannot initialize its namespaces.
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -20,10 +21,12 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Iterable, Iterator, Sequence
-from contextlib import ExitStack, closing
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
+from threading import Event
 from typing import Any, BinaryIO
 
 from .byte_stats import shannon_entropy
@@ -34,15 +37,19 @@ from .errors import (
     ToolInputError,
     WorkspaceViolation,
 )
+from .lifecycle import _check_cancelled
 from .workspace import (
     BLOCKED_SEGMENTS,
     _copy_open_workspace_file,
+    _file_version,
     _hash_open_file,
+    _normalize_relative_parts,
+    _open_workspace_fd_at,
     _pending_output_dir,
+    _pin_workspace_root,
     _read_exact_into,
-    canonical_workspace,
-    ensure_cache_dir,
-    open_workspace_ro,
+    _workspace_stream,
+    _WorkspaceRoot,
 )
 
 DEFAULT_TIMEOUT_SEC = 10.0
@@ -73,6 +80,9 @@ NOBODY_GID = 65534
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_MOUNT_NAME_BYTES = 255
 _MAX_OUTPUT_ENTRIES = 16_384
+_QUOTA_CHECK_INTERVAL_SEC = 0.25
+_CANCEL_CHECK_INTERVAL_SEC = 0.05
+_LEADER_WAIT_FLAGS = os.WEXITED | os.WNOHANG | os.WNOWAIT
 _MAX_OUTPUT_DEPTH = 32
 _OUTPUT_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _BWRAP_NS_ERR_MARKERS = (
@@ -81,6 +91,8 @@ _BWRAP_NS_ERR_MARKERS = (
     "setting up uid map",
     "no permissions to create new namespace",
     "operation not permitted",
+    "cannot open /proc/sys/user/max_user_namespaces",
+    "sysctl user.max_user_namespaces = 1",
 )
 
 # Bootstrapper executed inside the bwrap namespace; applies strict kernel RLIMITs
@@ -346,85 +358,98 @@ def build_bwrap_base_args(
     return cmd
 
 
-def _check_staging_quota(staging_dir: Path, max_bytes: int) -> None:
-    """Enforce cumulative byte and entry quotas on host-backed /work/out during execution.
+@contextmanager
+def _pin_staging_output(path: Path | _WorkspaceRoot) -> Iterator[_WorkspaceRoot]:
+    if isinstance(path, _WorkspaceRoot):
+        yield path
+        return
+    try:
+        fd = os.open(path, _OUTPUT_DIR_FLAGS)
+    except OSError as exc:
+        raise SandboxFailedError(f"cannot open sandbox output root: {exc}") from exc
+    try:
+        yield _WorkspaceRoot(path, fd)
+    finally:
+        os.close(fd)
 
-    Because /work/out is a host bind-mount rather than /work's tmpfs, RLIMIT_FSIZE alone caps
-    only single files (allowing 64 * 128 MiB). Polling with O_NOFOLLOW stops bombs early and
-    fails closed if a sandboxed script chmods a directory unreadable (e.g. 0o300).
-    """
+
+def _check_staging_quota(
+    stage: _WorkspaceRoot, max_bytes: int, *, live: bool, checkpoint: Callable[[], object] | None = None,
+) -> None:
+    """Bound logical file bytes and verify that the original staging root is still current."""
     entries_left = _MAX_OUTPUT_ENTRIES
     total_bytes = 0
-    seen_inodes: set[tuple[int, int]] = set()
+    inode_sizes: dict[tuple[int, int], int] = {}
 
-    def walk(dir_fd: int, depth: int) -> None:
+    def walk(directory: int, depth: int, before: os.stat_result) -> None:
         nonlocal entries_left, total_bytes
         if depth > _MAX_OUTPUT_DEPTH:
             raise SandboxFailedError(f"sandbox output nesting exceeds {_MAX_OUTPUT_DEPTH} directories")
-        dirs: list[str] = []
-        try:
-            with os.scandir(dir_fd) as it:
-                for entry in it:
-                    if not entries_left:
-                        raise SandboxFailedError(f"sandbox output tree exceeds {_MAX_OUTPUT_ENTRIES} entries")
-                    entries_left -= 1
+        if checkpoint is not None:
+            checkpoint()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not entries_left:
+                    raise SandboxFailedError(f"sandbox output tree exceeds {_MAX_OUTPUT_ENTRIES} entries")
+                entries_left -= 1
+                if checkpoint is not None and entries_left % 64 == 0:
+                    checkpoint()
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    if live:
+                        continue
+                    raise
+                if stat.S_ISDIR(info.st_mode):
                     try:
-                        st = entry.stat(follow_symlinks=False)
-                    except FileNotFoundError:
-                        continue
-                    except PermissionError as exc:
-                        raise SandboxFailedError(
-                            f"sandbox output entry became unreadable during quota check: {exc}"
-                        ) from exc
-                    except OSError:
-                        continue
-                    if stat.S_ISDIR(st.st_mode):
-                        dirs.append(entry.name)
-                    elif stat.S_ISREG(st.st_mode):
-                        inode_key = (st.st_dev, st.st_ino)
-                        if inode_key not in seen_inodes:
-                            seen_inodes.add(inode_key)
-                            total_bytes += st.st_size
-                            if total_bytes > max_bytes:
-                                raise SandboxFailedError(
-                                    f"sandbox output exceeded quota of {max_bytes} bytes"
-                                )
-        except FileNotFoundError:
-            return
-        except PermissionError as exc:
-            raise SandboxFailedError(
-                f"sandbox output directory became unreadable during quota check: {exc}"
-            ) from exc
-        for name in dirs:
-            try:
-                child = os.open(name, _OUTPUT_DIR_FLAGS, dir_fd=dir_fd)
-            except FileNotFoundError:
-                continue
-            except PermissionError as exc:
-                raise SandboxFailedError(
-                    f"sandbox output subdirectory {name!r} became unreadable during quota check: {exc}"
-                ) from exc
-            except OSError:
-                continue
-            try:
-                walk(child, depth + 1)
-            finally:
-                os.close(child)
+                        child = os.open(entry.name, _OUTPUT_DIR_FLAGS, dir_fd=directory)
+                    except OSError as exc:
+                        # A running tool can remove a directory or replace it with
+                        # another entry type. Never follow the replacement.
+                        if live and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                            continue
+                        raise
+                    try:
+                        walk(child, depth + 1, info)
+                    finally:
+                        os.close(child)
+                elif stat.S_ISREG(info.st_mode):
+                    key = (info.st_dev, info.st_ino)
+                    previous_size = inode_sizes.get(key, 0)
+                    if info.st_size > previous_size:
+                        inode_sizes[key] = info.st_size
+                        total_bytes += info.st_size - previous_size
+                        if total_bytes > max_bytes:
+                            raise SandboxFailedError(f"sandbox output exceeded quota of {max_bytes} bytes")
+        if not live and _file_version(os.fstat(directory)) != _file_version(before):
+            raise SandboxFailedError("sandbox output directory changed during final quota check")
 
     try:
-        root_fd = os.open(staging_dir, _OUTPUT_DIR_FLAGS)
-    except FileNotFoundError:
-        return
-    except PermissionError as exc:
-        raise SandboxFailedError(
-            f"sandbox output root became unreadable during quota check: {exc}"
-        ) from exc
-    except OSError:
-        return
+        walk(stage.fd, 0, stage.require_current())
+        stage.require_current()
+    except (OSError, WorkspaceViolation) as exc:
+        raise SandboxFailedError(f"cannot verify sandbox output quota: {exc}") from exc
+
+
+def _require_waitable_children() -> None:
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise SandboxUnavailableError("Subprocess supervision requires default SIGCHLD handling")
     try:
-        walk(root_fd, 0)
-    finally:
-        os.close(root_fd)
+        # Check syscall availability without waiting for any actual child.
+        os.waitid(os.P_PID, os.getpid(), _LEADER_WAIT_FLAGS)
+    except ChildProcessError:
+        pass
+    except OSError as exc:
+        raise SandboxUnavailableError(f"Subprocess supervision requires waitid(WNOWAIT): {exc}") from exc
+
+
+def _leader_exited(proc: subprocess.Popen[bytes]) -> bool:
+    try:
+        return os.waitid(os.P_PID, proc.pid, _LEADER_WAIT_FLAGS) is not None
+    except ChildProcessError as exc:
+        # Stop Popen's finalizer from attempting to wait on a released PID.
+        proc._child_created = False
+        raise SandboxFailedError("Lost subprocess group ownership: leader is no longer waitable") from exc
 
 
 def _run_bounded_subprocess(
@@ -433,15 +458,38 @@ def _run_bounded_subprocess(
     stdin_bytes: bytes | None,
     timeout_sec: float,
     max_stream_bytes: int = MAX_OUTPUT_STREAM_BYTES,
+    max_stderr_bytes: int | None = None,
     env: dict[str, str] | None = None,
     pass_fds: tuple[int, ...] = (),
-    quota_dir: Path | None = None,
-    quota_bytes: int | None = None,
+    output_quota: tuple[_WorkspaceRoot, int] | None = None,
+    cancel: Event | None = None,
 ) -> tuple[int, bytes, bytes, bool, bool, float]:
     """Bound capture and the full pipe/child lifetime without blocking on pipe cleanup."""
     started = time.monotonic()
     deadline = started + timeout_sec
-    last_quota_check = started
+    next_quota_check = deadline if output_quota is None else started + _QUOTA_CHECK_INTERVAL_SEC
+
+    def active_time() -> float:
+        _check_cancelled(cancel)
+        now = time.monotonic()
+        if now >= deadline:
+            raise SandboxTimeoutError(f"sandbox execution exceeded wall-clock limit of {timeout_sec:.1f}s")
+        return now
+
+    def wait_budget() -> float:
+        nonlocal next_quota_check
+        now = active_time()
+        if output_quota is not None and next_quota_check <= now:
+            _check_staging_quota(*output_quota, live=True, checkpoint=active_time)
+            now = active_time()
+            next_quota_check = now + _QUOTA_CHECK_INTERVAL_SEC
+        remaining = min(deadline, next_quota_check) - now
+        return min(remaining, _CANCEL_CHECK_INTERVAL_SEC) if cancel is not None else remaining
+
+    active_time()
+    _require_waitable_children()
+    if output_quota is not None:
+        output_quota[0].require_current()
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
@@ -454,6 +502,7 @@ def _run_bounded_subprocess(
         pass_fds=pass_fds,
     )
     stdout, stderr = bytearray(), bytearray()
+    caps = (max_stream_bytes, max_stream_bytes if max_stderr_bytes is None else max_stderr_bytes)
     truncated = [False, False]
     pipes = (proc.stdout, proc.stderr)
     try:
@@ -469,15 +518,10 @@ def _run_bounded_subprocess(
                     proc.stdin.close()
 
             while selector.get_map():
-                now = time.monotonic()
-                remaining = deadline - now
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(cmd, timeout_sec)
-                if quota_dir is not None and quota_bytes is not None and (now - last_quota_check) >= 0.25:
-                    _check_staging_quota(quota_dir, quota_bytes)
-                    last_quota_check = now
-                select_timeout = min(remaining, 0.25) if quota_dir is not None else remaining
-                for key, event in selector.select(select_timeout):
+                ready = selector.select(wait_budget())
+                if ready:
+                    active_time()
+                for key, event in ready:
                     if event == selectors.EVENT_WRITE:
                         try:
                             pending = pending[os.write(key.fd, pending[:65536]):]
@@ -493,7 +537,7 @@ def _run_bounded_subprocess(
                         if chunk:
                             index = key.data
                             capture = stdout if index == 0 else stderr
-                            space = max_stream_bytes - len(capture)
+                            space = caps[index] - len(capture)
                             if len(chunk) <= space:
                                 capture.extend(chunk)
                             else:
@@ -504,29 +548,44 @@ def _run_bounded_subprocess(
                     selector.unregister(key.fd)
                     key.fileobj.close()
 
-        rc = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-        if quota_dir is not None and quota_bytes is not None:
-            _check_staging_quota(quota_dir, quota_bytes)
-    except subprocess.TimeoutExpired:
-        raise SandboxTimeoutError(
-            f"sandbox execution exceeded wall-clock limit of {timeout_sec:.1f}s and was killed"
-        ) from None
+        # Closing all pipes doesn't imply exit. Observe without reaping so
+        # the leader's PID still identifies the group during teardown.
+        pause = 0.0005
+        while not _leader_exited(proc):
+            remaining = wait_budget()
+            interval = min(remaining, pause)
+            if cancel is None:
+                time.sleep(interval)
+            else:
+                cancel.wait(interval)
+            pause = min(2 * pause, 0.05)
     finally:
         try:
-            if proc.returncode is None:
-                # The leader may have exited while a descendant still holds a pipe.
+            if proc._child_created:
+                _leader_exited(proc)
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                proc.wait(timeout=5.0)
+                except PermissionError:
+                    if hasattr(proc, "kill"):
+                        with suppress(OSError):
+                            proc.kill()
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired as exc:
+                    raise SandboxFailedError("Could not reap subprocess leader after stopping its group") from exc
         finally:
             for pipe in (proc.stdin, *pipes):
                 if pipe is not None:
                     pipe.close()
 
-    elapsed = round(time.monotonic() - started, 3)
-    return rc, bytes(stdout), bytes(stderr), truncated[0], truncated[1], elapsed
+    if output_quota is not None:
+        active_time()
+        _check_staging_quota(*output_quota, live=False, checkpoint=active_time)
+    elapsed = round(active_time() - started, 3)
+    assert proc.returncode is not None
+    return proc.returncode, bytes(stdout), bytes(stderr), truncated[0], truncated[1], elapsed
 
 
 def _is_bwrap_namespace_error(stderr_text: str) -> bool:
@@ -537,17 +596,18 @@ def _is_bwrap_namespace_error(stderr_text: str) -> bool:
     return False
 
 
-def probe_bwrap() -> SandboxProbe:
+def probe_bwrap(*, cancel: Event | None = None) -> SandboxProbe:
     """Check whether bubblewrap is installed and permitted by the host kernel."""
+    _check_cancelled(cancel)
     bwrap_bin = shutil.which("bwrap")
     if not bwrap_bin:
         return SandboxProbe(False, None, "bwrap binary not found on PATH; install bubblewrap")
     cmd = [*build_bwrap_base_args(bwrap_bin), "--", "/bin/true"]
     try:
         rc, _out, err, _ot, _et, _el = _run_bounded_subprocess(
-            cmd, stdin_bytes=None, timeout_sec=5.0, max_stream_bytes=4096
+            cmd, stdin_bytes=None, timeout_sec=5.0, max_stream_bytes=4096, cancel=cancel,
         )
-    except Exception as exc:
+    except (OSError, SandboxTimeoutError, SandboxUnavailableError) as exc:
         return SandboxProbe(False, bwrap_bin, f"bwrap probe failed: {exc}")
     if rc == 0:
         return SandboxProbe(True, bwrap_bin, None)
@@ -564,18 +624,22 @@ def _require_bwrap() -> str:
     return bwrap_bin
 
 
-def _walk_output_files(staging_dir: Path) -> Iterator[tuple[int, Path, str]]:
+def _walk_output_files(root_fd: int, checkpoint: Callable[[], None] | None) -> Iterator[tuple[int, Path, str]]:
     """Walk pinned directories, pruning non-files and bounding scan work."""
     entries_left = _MAX_OUTPUT_ENTRIES
 
     def walk(directory_fd: int, relative: Path, depth: int) -> Iterator[tuple[int, Path, str]]:
         nonlocal entries_left
+        if checkpoint is not None:
+            checkpoint()
         dirs, files = [], []
         with os.scandir(directory_fd) as entries:
             for entry in entries:
                 if not entries_left:
                     raise SandboxFailedError(f"sandbox output tree exceeds {_MAX_OUTPUT_ENTRIES} entries")
                 entries_left -= 1
+                if checkpoint is not None and entries_left % 64 == 0:
+                    checkpoint()
                 if entry.is_dir(follow_symlinks=False):
                     dirs.append(entry.name)
                 elif entry.is_file(follow_symlinks=False):
@@ -595,29 +659,29 @@ def _walk_output_files(staging_dir: Path) -> Iterator[tuple[int, Path, str]]:
             finally:
                 os.close(child)
 
-    root = os.open(staging_dir, _OUTPUT_DIR_FLAGS)
-    try:
-        yield from walk(root, Path(), 0)
-    finally:
-        os.close(root)
+    yield from walk(root_fd, Path(), 0)
 
 
-def _copy_with_entropy(fin: BinaryIO, st: os.stat_result, rel: str, fout: BinaryIO) -> tuple[str, float]:
+def _copy_with_entropy(
+    fin: BinaryIO, st: os.stat_result, rel: str, fout: BinaryIO, checkpoint: Callable[[], None] | None,
+) -> tuple[str, float]:
     prefix = bytearray(min(st.st_size, 1024 * 1024))
     _read_exact_into(fin, memoryview(prefix), rel)
-    digest = _hash_open_file(fin, st, rel, fout, prefix=prefix)
+    digest = _hash_open_file(fin, st, rel, fout, prefix=prefix, checkpoint=checkpoint)
     return digest, shannon_entropy(prefix)
 
 
 def _stage_validated_outputs(
-    staging_dir: Path,
+    staging_dir: Path | _WorkspaceRoot,
     dest_dir: Path,
     *,
     max_total_bytes: int,
     max_files: int,
     measure_entropy: bool = False,
+    cancel: Event | None = None,
 ) -> list[dict[str, Any]]:
     """Copy accepted files into a private generation and return generation-relative paths."""
+    checkpoint = partial(_check_cancelled, cancel) if cancel is not None else None
     saved: list[dict[str, Any]] = []
     total_bytes = 0
 
@@ -653,8 +717,10 @@ def _stage_validated_outputs(
 
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
-        with closing(_walk_output_files(staging_dir)) as candidates:
+        with _pin_staging_output(staging_dir) as stage, closing(_walk_output_files(stage.fd, checkpoint)) as candidates:
+            stage.require_current()
             for parent_fd, directory, name in candidates:
+                _check_cancelled(cancel)
                 st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
                 if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or total_bytes + st.st_size > max_total_bytes:
                     continue
@@ -682,9 +748,11 @@ def _stage_validated_outputs(
                             os.fdopen(fd_out, "wb", closefd=False) as fout,
                         ):
                             if measure_entropy:
-                                item["sha256"], item["entropy"] = _copy_with_entropy(fin, opened, rel, fout)
+                                item["sha256"], item["entropy"] = _copy_with_entropy(
+                                    fin, opened, rel, fout, checkpoint
+                                )
                             else:
-                                item["sha256"] = _hash_open_file(fin, opened, rel, fout)
+                                item["sha256"] = _hash_open_file(fin, opened, rel, fout, checkpoint=checkpoint)
                     finally:
                         os.close(fd_out)
                 finally:
@@ -694,36 +762,41 @@ def _stage_validated_outputs(
                 saved.append(item)
                 if len(saved) == max_files:
                     break
+            stage.require_current()
     except OSError as exc:
         raise SandboxFailedError(f"cannot stage sandbox outputs: {exc}") from exc
     return saved
 
 
-def _publish_script_outputs(workspace: Path, staged: Path) -> tuple[str | None, list[dict[str, Any]]]:
-    workspace = canonical_workspace(workspace)
-    cache_root = ensure_cache_dir(workspace, "scripts")
-    with _pending_output_dir(cache_root) as pending:
+def _publish_script_outputs(
+    workspace: Path | _WorkspaceRoot, staged: Path | _WorkspaceRoot, *, cancel: Event | None = None,
+) -> tuple[str | None, list[dict[str, Any]]]:
+    _check_cancelled(cancel)
+    with _pin_workspace_root(workspace) as root, _pending_output_dir(root, "scripts") as pending:
         saved = _stage_validated_outputs(
-            staged, pending, max_total_bytes=MAX_SAVED_OUTPUT_BYTES, max_files=MAX_SAVED_OUTPUT_FILES
+            staged, pending.path, max_total_bytes=MAX_SAVED_OUTPUT_BYTES, max_files=MAX_SAVED_OUTPUT_FILES,
+            cancel=cancel,
         )
         if not saved:
             return None, saved
         tag = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{uuid.uuid4().hex}"
-        destination = cache_root / tag
-        output_dir = destination.relative_to(workspace).as_posix()
-        for item in saved:
-            item["rel_path"] = f"{output_dir}/{item['rel_path']}"
         try:
-            pending.rename(destination)
+            before_rename = (lambda: _check_cancelled(cancel)) if cancel is not None else None
+            destination = pending.publish(tag, before_rename=before_rename)
         except OSError as exc:
             raise SandboxFailedError(f"cannot publish sandbox outputs: {exc}") from exc
+        output_dir = destination.relative_to(root.path).as_posix()
+        for item in saved:
+            item["rel_path"] = f"{output_dir}/{item['rel_path']}"
     return output_dir, saved
 
 
 def _stage_workspace_inputs(
-    workspace: Path,
+    root: _WorkspaceRoot,
     raw_inputs: list[str],
     cleanup: ExitStack,
+    *,
+    cancel: Event | None = None,
 ) -> tuple[list[tuple[Path, str]], dict[str, str], list[dict[str, str]]]:
     binds: list[tuple[Path, str]] = []
     inputs: dict[str, str] = {}
@@ -732,24 +805,28 @@ def _stage_workspace_inputs(
         return binds, inputs, mounted
 
     with ExitStack() as opened:
-        sources: dict[str, tuple[BinaryIO, os.stat_result]] = {}
+        sources: dict[tuple[str, ...], tuple[BinaryIO, os.stat_result]] = {}
         total_input_bytes = 0
         for path in raw_inputs:
-            source, st, rel = opened.enter_context(open_workspace_ro(workspace, path))
-            if rel not in sources:
-                if total_input_bytes + st.st_size > MAX_INPUT_TOTAL_BYTES:
-                    raise ToolInputError(
-                        f"total input_files size exceeds {MAX_INPUT_TOTAL_BYTES} bytes"
-                    )
-                total_input_bytes += st.st_size
-                sources[rel] = (source, st)
+            _check_cancelled(cancel)
+            parts = _normalize_relative_parts(root.path, path)
+            if parts in sources:
+                continue
+            fd, st = _open_workspace_fd_at(root.fd, parts)
+            source = opened.enter_context(_workspace_stream(fd))
+            total_input_bytes += st.st_size
+            if total_input_bytes > MAX_INPUT_TOTAL_BYTES:
+                raise ToolInputError(f"total input_files size exceeds {MAX_INPUT_TOTAL_BYTES} bytes")
+            sources[parts] = (source, st)
 
         staging = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="bench_py_in_")))
         used: set[str] = set()
         # Keep basename aliases only when exactly one mounted input owns them.
         aliases: dict[str, str | None] = {}
-        for rel, (source, st) in sources.items():
-            basename = rel.rpartition("/")[2]
+        for parts, (source, st) in sources.items():
+            _check_cancelled(cancel)
+            rel = "/".join(parts)
+            basename = parts[-1]
             name = _sanitize_input_name(basename, used)
             snapshot = staging / name
             try:
@@ -775,8 +852,10 @@ def run_analysis_python(
     input_files: list[str] | None = None,
     timeout_sec: float = DEFAULT_TIMEOUT_SEC,
     allow_save_outputs: bool = False,
+    cancel: Event | None = None,
 ) -> dict[str, Any]:
     """Execute Python analysis code inside a kernel-enforced bubblewrap sandbox."""
+    _check_cancelled(cancel)
     if not isinstance(code, str) or not code.strip():
         raise ToolInputError("code must be a nonempty Python script string")
     try:
@@ -803,7 +882,10 @@ def run_analysis_python(
     output_dir_rel: str | None = None
 
     with ExitStack() as stack:
-        ro_binds, inputs_map, mounted_inputs = _stage_workspace_inputs(workspace, raw_inputs, stack)
+        root = stack.enter_context(_pin_workspace_root(workspace)) if raw_inputs or allow_save_outputs else None
+        ro_binds, inputs_map, mounted_inputs = (
+            _stage_workspace_inputs(root, raw_inputs, stack, cancel=cancel) if root is not None else ([], {}, [])
+        )
         payload = json.dumps(
             {
                 "code": code,
@@ -816,20 +898,21 @@ def run_analysis_python(
             }
         ).encode("ascii")
 
-        out_stage: Path | None = None
+        out_stage: _WorkspaceRoot | None = None
         if allow_save_outputs:
             tmp_root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="bench_py_out_")))
             os.chmod(tmp_root, 0o700)
-            out_stage = tmp_root / "out"
-            out_stage.mkdir(mode=0o777)
-            os.chmod(out_stage, 0o777)
+            out_path = tmp_root / "out"
+            out_path.mkdir(mode=0o777)
+            os.chmod(out_path, 0o777)
+            out_stage = stack.enter_context(_pin_staging_output(out_path))
 
         # -I isolates Python from user site/env while preserving venv site-packages (capstone/Crypto).
         cmd = [
             *build_bwrap_base_args(
                 bwrap_bin,
                 ro_binds=ro_binds,
-                rw_out_dir=out_stage,
+                rw_out_dir=out_stage.path if out_stage is not None else None,
                 work_tmpfs_bytes=WORK_TMPFS_BYTES,
             ),
             "--",
@@ -838,15 +921,18 @@ def run_analysis_python(
             "-c",
             _RUNNER_BOOTSTRAP,
         ]
+        if root is not None:
+            root.require_current()
 
         rc, stdout_b, stderr_b, stdout_trunc, stderr_trunc, elapsed = _run_bounded_subprocess(
             cmd,
             stdin_bytes=payload,
             timeout_sec=timeout,
             max_stream_bytes=MAX_OUTPUT_STREAM_BYTES,
-            quota_dir=out_stage,
-            quota_bytes=MAX_SAVED_OUTPUT_BYTES if out_stage is not None else None,
+            output_quota=(out_stage, MAX_SAVED_OUTPUT_BYTES) if out_stage is not None else None,
+            cancel=cancel,
         )
+        _check_cancelled(cancel)
 
         stdout_text = stdout_b.decode("utf-8", errors="replace")
         stderr_text = stderr_b.decode("utf-8", errors="replace")
@@ -859,7 +945,8 @@ def run_analysis_python(
             )
 
         if rc == 0 and out_stage is not None:
-            output_dir_rel, saved_outputs = _publish_script_outputs(workspace, out_stage)
+            assert root is not None
+            output_dir_rel, saved_outputs = _publish_script_outputs(root, out_stage, cancel=cancel)
 
     return {
         "exit_code": rc,
@@ -881,8 +968,10 @@ def run_binwalk_extract_sandboxed(
     *,
     max_extract_mb: int = 64,
     timeout_sec: float = 30.0,
+    cancel: Event | None = None,
 ) -> tuple[list[dict[str, Any]], str, str]:
     """Run `binwalk --extract` in bwrap and return a manifest relative to the private destination."""
+    _check_cancelled(cancel)
     bwrap_bin = _require_bwrap()
     binwalk_bin = shutil.which("binwalk")
     if not binwalk_bin:
@@ -921,18 +1010,19 @@ def run_binwalk_extract_sandboxed(
         }
     ).encode("ascii")
 
-    with tempfile.TemporaryDirectory(prefix="bench_bw_out_") as tmp_out:
+    with tempfile.TemporaryDirectory(prefix="bench_bw_out_") as tmp_out, ExitStack() as stack:
         tmp_root = Path(tmp_out)
         os.chmod(tmp_root, 0o700)
-        out_stage = tmp_root / "out"
-        out_stage.mkdir(mode=0o777)
-        os.chmod(out_stage, 0o777)
+        out_path = tmp_root / "out"
+        out_path.mkdir(mode=0o777)
+        os.chmod(out_path, 0o777)
+        out_stage = stack.enter_context(_pin_staging_output(out_path))
 
         cmd = [
             *build_bwrap_base_args(
                 bwrap_bin,
                 ro_binds=ro_binds,
-                rw_out_dir=out_stage,
+                rw_out_dir=out_stage.path,
                 work_tmpfs_bytes=WORK_TMPFS_BYTES,
             ),
             "--",
@@ -949,8 +1039,8 @@ def run_binwalk_extract_sandboxed(
             stdin_bytes=bw_payload,
             timeout_sec=bounded_timeout,
             max_stream_bytes=MAX_OUTPUT_STREAM_BYTES,
-            quota_dir=out_stage,
-            quota_bytes=min(max_bytes * 2, 256 * 1024 * 1024),
+            output_quota=(out_stage, min(max_bytes * 2, 256 * 1024 * 1024)),
+            cancel=cancel,
         )
         stdout_text = stdout_b.decode("utf-8", errors="replace")
         stderr_text = stderr_b.decode("utf-8", errors="replace")
@@ -969,6 +1059,7 @@ def run_binwalk_extract_sandboxed(
             max_total_bytes=max_bytes,
             max_files=256,
             measure_entropy=True,
+            cancel=cancel,
         )
         return saved, stdout_text, stderr_text
 
@@ -980,8 +1071,10 @@ def run_readonly_probe_sandboxed(
     ro_bind_dirs: Sequence[Path] = (),
     timeout_sec: float = 10.0,
     max_stream_bytes: int = 32 * 1024,
+    cancel: Event | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Run a read-only external probe (file/readelf/binwalk) inside bwrap."""
+    _check_cancelled(cancel)
     bwrap_bin = _require_bwrap()
     if not argv:
         raise ToolInputError("probe argv must not be empty")
@@ -1033,14 +1126,18 @@ def run_readonly_probe_sandboxed(
         stdin_bytes=payload,
         timeout_sec=bounded_timeout,
         max_stream_bytes=max_stream_bytes,
+        # Namespace setup diagnostics must survive even when the requested preview is tiny.
+        max_stderr_bytes=max(max_stream_bytes, 4096),
         pass_fds=(fd,) if fd is not None else (),
+        cancel=cancel,
     )
-    stderr_text = stderr_b.decode("utf-8", errors="replace")
-    if rc != 0 and _is_bwrap_namespace_error(stderr_text):
-        raise SandboxUnavailableError(
-            f"bwrap namespace initialization failed for probe ({stderr_text.strip()})"
-        )
-    return rc, stdout_b, stderr_b
+    if rc != 0:
+        stderr_text = stderr_b.decode("utf-8", errors="replace")
+        if _is_bwrap_namespace_error(stderr_text):
+            raise SandboxUnavailableError(
+                f"bwrap namespace initialization failed for probe ({stderr_text.strip()})"
+            )
+    return rc, stdout_b, stderr_b[:max_stream_bytes]
 
 
 def build_ghidra_bwrap_args(

@@ -9,7 +9,7 @@ import re
 import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import islice
@@ -22,8 +22,11 @@ _MAX_NESTED_COLLECTION_BYTES = 10_240
 _MAX_RECURSION_DEPTH = 12
 _MAX_COLLECTION_ITEMS = 256
 _MAX_MCP_SESSIONS = 64
+_MAX_MCP_PENDING_PER_SESSION = 32
+_MAX_MCP_PENDING_REQUESTS = 256
 _MAX_SSE_SUBSCRIBERS = 32
 _MAX_SSE_PENDING_FRAMES = 256
+_MAX_SSE_PENDING_BYTES = 4 * 1024 * 1024
 _PLAIN_JSON_STR_RE = re.compile(r"[\x20\x21\x23-\x5b\x5d-\x7e]*+")
 _OMITTED = object()
 
@@ -151,6 +154,10 @@ def safe_json_dumps(payload: Any) -> str:
             allow_nan=False,
             default=str,
         )
+
+
+def encode_sse_frame(event_type: str, payload: dict[str, Any]) -> bytes:
+    return f"event: {event_type}\ndata: {safe_json_dumps(payload)}\n\n".encode()
 
 
 def _bound_value(value: Any, budget: _Budget, depth: int = 0) -> Any:
@@ -281,6 +288,7 @@ class ActiveOperation:
     arguments: Any = None
     arguments_truncated: bool = False
     session_id: str | None = None
+    _activity_sink: _ActivitySink | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -342,6 +350,9 @@ class ActivityEntry:
         }
 
 
+_ActivitySink = Callable[[ActivityEntry], Awaitable[None]]
+
+
 def summarize_arguments(tool: str, arguments: dict[str, Any]) -> str:
     """Create a short human-readable summary without leaking raw payloads."""
     if not arguments:
@@ -395,19 +406,129 @@ def summarize_arguments(tool: str, arguments: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
-class EventSubscription(asyncio.Queue[str | None]):
+@dataclass(slots=True)
+class _McpSession:
+    client_name: str
+    client_version: str
+    protocol_version: str
+    connected_at: str
+    last_seen_at: str
+    call_count: int = 0
+    forwarded_calls: int = 0
+
+    request_ids: set[str | int] = field(default_factory=set)
+
+    def to_dict(self, session_id: str) -> dict[str, Any]:
+        return {
+            "session_id": session_id,
+            "client_name": self.client_name,
+            "client_version": self.client_version,
+            "connected_at": self.connected_at,
+            "last_seen_at": self.last_seen_at,
+            "call_count": self.call_count,
+        }
+
+
+class McpRequestConflict(Exception):
+    """The request ID is already reserved by this session."""
+
+
+class McpRequestCapacity(Exception):
+    """No slot is available for another outstanding request."""
+
+
+@dataclass(slots=True)
+class McpRequest:
+    """Keep an ID and admission slot until both the HTTP handler and upstream worker finish."""
+
+    session_id: str
+    _id: str | int
+    _session: _McpSession
+    _hub: EventHub
+    _http_pending: bool = True
+    _worker_pending: bool = False
+    _forwarded: bool = False
+
+    def own_worker(self, worker: asyncio.Task[Any], *, forwarded: bool) -> None:
+        self._worker_pending = True
+        if forwarded:
+            self.mark_forwarded()
+        worker.add_done_callback(self._worker_done)
+
+    def mark_forwarded(self) -> None:
+        self._forwarded = True
+        self._session.forwarded_calls += 1
+
+    def _worker_done(self, _worker: asyncio.Task[Any]) -> None:
+        if self._forwarded:
+            self._session.forwarded_calls -= 1
+        self._worker_pending = False
+        if not self._http_pending:
+            self._hub._release_mcp_request(self._session, self._id)
+
+    def finish_http(self) -> None:
+        self._http_pending = False
+        if not self._worker_pending:
+            self._hub._release_mcp_request(self._session, self._id)
+
+
+class EventSubscription:
     """Bounded stream inbox; None tells the consumer to reconnect for fresh state."""
 
     def __init__(self) -> None:
-        super().__init__(maxsize=_MAX_SSE_PENDING_FRAMES)
-        self.overflowed = False
+        self._frames: deque[bytes | None] = deque()
+        self._ready = asyncio.Event()
+        self._pending_bytes = 0
+        self._closed_future: asyncio.Future[None] | None = None
+        self.closed = False
 
-    def mark_overflowed(self) -> None:
-        self.overflowed = True
-        while not self.empty():
-            self.get_nowait()
-            self.task_done()
-        self.put_nowait(None)
+    def full(self) -> bool:
+        return len(self._frames) >= _MAX_SSE_PENDING_FRAMES
+
+    def empty(self) -> bool:
+        return not self._frames
+
+    def offer(self, frame: bytes) -> None:
+        pending = self._pending_bytes + len(frame)
+        if pending > _MAX_SSE_PENDING_BYTES:
+            self.close()
+        else:
+            self._frames.append(frame)
+            self._ready.set()
+            self._pending_bytes = pending
+
+    async def get(self) -> bytes | None:
+        while not self._frames:
+            await self._ready.wait()
+        return self.get_nowait()
+
+    def get_nowait(self) -> bytes | None:
+        if not self._frames:
+            raise asyncio.QueueEmpty
+        frame = self._frames.popleft()
+        if frame is not None:
+            self._pending_bytes -= len(frame)
+        if not self._frames:
+            self._ready.clear()
+        return frame
+
+    def when_closed(self) -> asyncio.Future[None]:
+        if self._closed_future is None:
+            self._closed_future = asyncio.get_running_loop().create_future()
+            if self.closed:
+                self._closed_future.set_result(None)
+        return self._closed_future
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if self._closed_future is not None:
+            self._closed_future.set_result(None)
+        self._frames.clear()
+        self._pending_bytes = 0
+        self._frames.append(None)
+        self._ready.set()
 
 
 class EventHub:
@@ -417,12 +538,13 @@ class EventHub:
         self._subscribers: set[EventSubscription] = set()
         self._active_ops: dict[str, ActiveOperation] = {}
         self._recent_activity: deque[ActivityEntry] = deque(maxlen=max_activity)
-        self._mcp_sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self._mcp_session_protocols: dict[str, str] = {}
-        self._activity_sink: Callable[[ActivityEntry], Any] | None = None
+        self._mcp_sessions: OrderedDict[str, _McpSession] = OrderedDict()
+        self._pending_mcp_requests = 0
+        self._mcp_session_closed: Callable[[str], None] | None = None
+        self._select_activity_sink: Callable[[], _ActivitySink | None] | None = None
 
-    def set_activity_sink(self, sink: Callable[[ActivityEntry], Any] | None) -> None:
-        self._activity_sink = sink
+    def set_activity_sink_selector(self, select: Callable[[], _ActivitySink | None] | None) -> None:
+        self._select_activity_sink = select
 
     def hydrate_activity(self, entries: list[ActivityEntry]) -> None:
         """Seed in-memory recent activity (newest-first) from persisted journal without duplicating op_ids."""
@@ -440,21 +562,25 @@ class EventHub:
 
     def has_live_subscribers(self) -> bool:
         for queue in self._subscribers:
-            if not queue.overflowed:
+            if not queue.closed:
                 return True
         return False
 
     def active_operations(self) -> list[dict[str, Any]]:
         return [op.to_dict() for op in reversed(self._active_ops.values())]
 
+    def activity_snapshot(self) -> tuple[ActivityEntry, ...]:
+        return tuple(self._recent_activity)
+
     def recent_activity(self) -> list[dict[str, Any]]:
         return [entry.to_dict() for entry in self._recent_activity]
 
     def mcp_session_protocol(self, session_id: str) -> str | None:
-        return self._mcp_session_protocols.get(session_id)
+        session = self._mcp_sessions.get(session_id)
+        return session.protocol_version if session is not None else None
 
     def mcp_sessions(self) -> list[dict[str, Any]]:
-        return [dict(session) for session in reversed(self._mcp_sessions.values())]
+        return [session.to_dict(sid) for sid, session in reversed(self._mcp_sessions.items())]
 
     def wch_lock_active(self) -> bool:
         return any(op.adapter_group == "wch" for op in self._active_ops.values())
@@ -463,66 +589,91 @@ class EventHub:
         if self.has_live_subscribers():
             self.publish_nowait("mcp_sessions", {"mcp_sessions": self.mcp_sessions()})
 
+    def set_mcp_session_closed_handler(self, handler: Callable[[str], None]) -> None:
+        self._mcp_session_closed = handler
+
+    def _remove_mcp_session(self, session_id: str) -> bool:
+        if self._mcp_sessions.pop(session_id, None) is None:
+            return False
+        if self._mcp_session_closed is not None:
+            self._mcp_session_closed(session_id)
+        return True
+
     def register_mcp_session(
         self,
         *,
         client_name: str,
         client_version: str,
-        protocol_version: str = "2025-11-25",
-    ) -> str:
+        protocol_version: str,
+        pending_approval_sessions: Callable[[], set[str]] | None = None,
+    ) -> str | None:
         if len(self._mcp_sessions) >= _MAX_MCP_SESSIONS:
-            # Prefer evicting idle sessions so an active long-running Ghidra/flash call cannot
-            # lose its Mcp-Session-Id to concurrent initialize requests.
-            busy = {op.session_id for op in self._active_ops.values() if op.session_id}
-            evict_id = next((sid for sid in self._mcp_sessions if sid not in busy), None)
+            approvals = pending_approval_sessions() if pending_approval_sessions is not None else ()
+            evict_id = None
+            for sid, session in self._mcp_sessions.items():
+                if session.forwarded_calls:
+                    continue
+                if sid not in approvals:
+                    evict_id = sid
+                    break
+                if evict_id is None:
+                    evict_id = sid
             if evict_id is None:
-                evicted_id, _ = self._mcp_sessions.popitem(last=False)
-            else:
-                evicted_id = evict_id
-                del self._mcp_sessions[evicted_id]
-            self._mcp_session_protocols.pop(evicted_id, None)
+                return None  # Backpressure: never evict work already forwarded upstream.
+            self._remove_mcp_session(evict_id)
         session_id = str(uuid.uuid4())
         now = datetime.now(UTC).isoformat()
-        self._mcp_sessions[session_id] = {
-            "session_id": session_id,
-            "client_name": client_name,
-            "client_version": client_version,
-            "connected_at": now,
-            "last_seen_at": now,
-            "call_count": 0,
-        }
-        self._mcp_session_protocols[session_id] = protocol_version
+        self._mcp_sessions[session_id] = _McpSession(client_name, client_version, protocol_version, now, now)
         self._publish_mcp_sessions()
         return session_id
 
+    def admit_mcp_request(self, session_id: str, request_id: str | int, *, own_work: bool) -> McpRequest | None:
+        session = self._mcp_sessions[session_id]
+        if request_id in session.request_ids:
+            raise McpRequestConflict
+        if not own_work:
+            # Synchronous RPCs cannot outlive this turn, but still cannot reuse a pending ID.
+            return None
+        if (
+            len(session.request_ids) >= _MAX_MCP_PENDING_PER_SESSION
+            or self._pending_mcp_requests >= _MAX_MCP_PENDING_REQUESTS
+        ):
+            raise McpRequestCapacity
+        session.request_ids.add(request_id)
+        self._pending_mcp_requests += 1
+        return McpRequest(session_id, request_id, session, self)
+
+    def _release_mcp_request(self, session: _McpSession, request_id: str | int) -> None:
+        session.request_ids.remove(request_id)
+        self._pending_mcp_requests -= 1
+
     def touch_mcp_session(self, session_id: str, *, increment_calls: bool = False) -> None:
         session = self._mcp_sessions[session_id]
-        session["last_seen_at"] = datetime.now(UTC).isoformat()
+        session.last_seen_at = datetime.now(UTC).isoformat()
         if increment_calls:
-            session["call_count"] += 1
+            session.call_count += 1
         self._mcp_sessions.move_to_end(session_id)
         self._publish_mcp_sessions()
 
     def unregister_mcp_session(self, session_id: str) -> None:
-        self._mcp_session_protocols.pop(session_id, None)
-        if self._mcp_sessions.pop(session_id, None) is not None:
+        if self._remove_mcp_session(session_id):
             self._publish_mcp_sessions()
 
     def publish_nowait(self, event_type: str, payload: dict[str, Any]) -> None:
         """Serialize the SSE frame once and fan out non-blockingly to all connected tabs."""
         if not self._subscribers:
             return
-        frame: str | None = None
+        frame: bytes | None = None
         for queue in self._subscribers:
-            if queue.overflowed:
+            if queue.closed:
                 continue
             if queue.full():
                 # Losing a delta can strand stale audit, inventory, or operation state.
-                queue.mark_overflowed()
+                queue.close()
                 continue
             if frame is None:
-                frame = f"event: {event_type}\ndata: {safe_json_dumps(payload)}\n\n"
-            queue.put_nowait(frame)
+                frame = encode_sse_frame(event_type, payload)
+            queue.offer(frame)
 
     def start_op(
         self,
@@ -544,6 +695,7 @@ class EventHub:
             arguments=bounded_args,
             arguments_truncated=args_truncated,
             session_id=session_id,
+            _activity_sink=self._select_activity_sink() if self._select_activity_sink is not None else None,
         )
         self._active_ops[op.op_id] = op
         if self.has_live_subscribers():
@@ -552,7 +704,7 @@ class EventHub:
             )
         return op
 
-    def finish_op(
+    async def finish_op(
         self,
         op: ActiveOperation,
         *,
@@ -587,15 +739,12 @@ class EventHub:
         )
         self._active_ops.pop(op.op_id, None)
         self._recent_activity.appendleft(entry)
-        if self._activity_sink is not None:
-            try:
-                self._activity_sink(entry)
-            except Exception:
-                pass
         if self.has_live_subscribers():
             self.publish_nowait(
                 "op_finished", {"activity": entry.to_dict(), "wch_lock_active": self.wch_lock_active()}
             )
+        if op._activity_sink is not None:
+            await op._activity_sink(entry)
         return entry
 
     def subscribe(self) -> EventSubscription:
@@ -608,3 +757,7 @@ class EventHub:
 
     def unsubscribe(self, queue: EventSubscription) -> None:
         self._subscribers.discard(queue)
+
+    def close_streams(self) -> None:
+        for queue in self._subscribers:
+            queue.close()

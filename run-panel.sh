@@ -32,7 +32,7 @@ ensure_venv() {
     exit 1
   fi
   echo "Syncing $(basename "$dir") environment with uv..." >&2
-  uv sync --locked --directory "$dir"
+  UV_PROJECT_ENVIRONMENT="$dir/.venv" uv sync --locked --directory "$dir"
 }
 
 # The panel parses the full CLI. Only inspect the exact flags that affect

@@ -7,9 +7,10 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from threading import Event, get_ident
 from uuid import UUID
@@ -29,7 +30,7 @@ from waveshare_bench_mcp.models import SerialCaptureResult, ToolsAvailable, Tool
 from waveshare_bench_mcp.safety import JSON_MAX_DEPTH
 from waveshare_bench_mcp.settings import WritePolicy, load_settings
 
-from .conftest import ch347, jtag_census, make_settings
+from .conftest import ch347, jtag_census, make_qualified_openocd, make_settings
 
 
 def records(path):
@@ -313,6 +314,41 @@ def test_missing_marker_preserves_unresolved_start_and_other_running_terminal(tm
             reopened.require_admission()
     finally:
         reopened.close()
+
+
+@pytest.mark.parametrize("boundary", ["start", "dispatch"])
+@pytest.mark.parametrize("change", ["added", "removed", "edited"])
+def test_audit_checks_other_markers_before_new_hardware_io(tmp_path, monkeypatch, boundary, change) -> None:
+    # Exercise the settled directory cache as well as namespace rescans.
+    monkeypatch.setattr(audit_module, "_marker_directory_settled", lambda stamp: True)
+    args = {"tool": "fixture", "capability": "serial_tx", "target": {}, "invocations": [], "input_sha256": None}
+    with closing(AuditLog(make_settings(tmp_path))) as audit:
+        active = audit.started(**args)
+        with audit.dispatch(active):
+            pass
+        queued = audit.started(**args)
+        (audit.directory / "unrelated").touch()
+        audit.require_admission()  # A stable non-marker addition is not itself a latch.
+        marker = audit.directory / f".write_audit.outstanding.{active}"
+        if change == "added":
+            unexpected = audit.directory / f".write_audit.outstanding.{_fixture_audit_id(10)}"
+            unexpected.touch(mode=0o600)
+        elif change == "removed":
+            marker.unlink()
+        else:
+            marker.chmod(0o644)
+        history = audit.path.read_bytes()
+        with pytest.raises(IndeterminateAuditError, match="outstanding audit marker changed"):
+            if boundary == "start":
+                audit.started(**args)
+            else:
+                with audit.dispatch(queued):
+                    pytest.fail("hardware dispatch allowed against a changed marker set")
+        assert audit.path.read_bytes() == history and audit.admission_state() == "latched"
+        # Other operations can retain terminal evidence even though new dispatch is blocked.
+        audit.failed(queued, tool="fixture", capability="serial_tx", error="not dispatched")
+        terminal = records(audit.path)[-1]
+        assert (terminal["audit_id"], terminal["phase"]) == (queued, "failed")
 
 
 @pytest.mark.parametrize("fault", ["oversize", "fsync"])
@@ -1440,6 +1476,59 @@ def test_audit_rejects_nonempty_outstanding_marker_without_clearance(tmp_path, r
     assert audit.path.read_bytes() == ledger
 
 
+@pytest.mark.parametrize("resolve", [False, True])
+@pytest.mark.parametrize("checkpoint", ["replay", "listing"])
+def test_audit_startup_refuses_marker_set_changed_during_replay(tmp_path, monkeypatch, resolve, checkpoint) -> None:
+    settings = make_settings(tmp_path)
+    with closing(AuditLog(settings)) as before:
+        ledger = before.path
+    original = settings.audit_dir / f".write_audit.outstanding.{_fixture_audit_id(1)}"
+    original.touch(mode=0o600)
+    introduced = settings.audit_dir / f".write_audit.outstanding.{_fixture_audit_id(2)}"
+    method = "_replay" if checkpoint == "replay" else "_read_outstanding"
+    read = getattr(AuditLog, method)
+
+    def introduce_after_read(audit, fd):
+        result = read(audit, fd)
+        introduced.touch(mode=0o600)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AuditLog, method, introduce_after_read)
+        with pytest.raises(StartupError, match="audit marker directory .* changed during startup replay"):
+            AuditLog(replace(settings, resolve_indeterminate=resolve)).close()
+    assert original.is_file() and introduced.is_file()
+    assert records(ledger) == []
+    with closing(AuditLog(settings)) as replayed:
+        assert replayed.admission_state() == "latched"
+
+
+def test_audit_does_not_admit_with_marker_added_during_clearance(tmp_path, monkeypatch) -> None:
+    settings = make_settings(tmp_path)
+    with closing(AuditLog(settings)) as before:
+        ledger = before.path
+    original_id, introduced_id = _fixture_audit_id(1), _fixture_audit_id(2)
+    original = settings.audit_dir / f".write_audit.outstanding.{original_id}"
+    introduced = settings.audit_dir / f".write_audit.outstanding.{introduced_id}"
+    original.touch(mode=0o600)
+    append = AuditLog._append
+
+    def append_before_addition(audit, record):
+        append(audit, record)
+        if record["phase"] == "operator_cleared":
+            introduced.touch(mode=0o600)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AuditLog, "_append", append_before_addition)
+        with pytest.raises(IndeterminateAuditError, match="outstanding audit marker changed"):
+            AuditLog(replace(settings, resolve_indeterminate=True)).close()
+    assert not original.exists() and introduced.is_file()
+    assert [(row["audit_id"], row["phase"]) for row in records(ledger)] == [(original_id, "operator_cleared")]
+    with closing(AuditLog(settings)) as replayed:
+        with pytest.raises(IndeterminateAuditError, match=introduced_id):
+            replayed.require_admission()
+
+
 def test_audit_replays_locked_ledger_not_replacement_path(tmp_path, monkeypatch) -> None:
     settings = make_settings(tmp_path)
     settings.audit_dir.mkdir(parents=True)
@@ -1455,6 +1544,8 @@ def test_audit_replays_locked_ledger_not_replacement_path(tmp_path, monkeypatch)
 
     def replace_after_lock(fd, operation):
         flock(fd, operation)
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            return
         ledger.rename(original)
         ledger.symlink_to(outside)
 
@@ -1516,6 +1607,55 @@ def test_audit_refuses_new_operation_if_public_ledger_was_replaced(tmp_path) -> 
         assert not list(settings.audit_dir.glob(".write_audit.outstanding.*"))
     finally:
         audit.close()
+
+
+@pytest.mark.parametrize("replace_directory", [False, True])
+def test_audit_workspace_lease_survives_history_replacement(tmp_path, replace_directory) -> None:
+    settings = make_settings(tmp_path)
+    action = {"tool": "fixture", "capability": "serial_tx"}
+    with closing(AuditLog(settings)) as owner, closing(
+        AuditLog(replace(settings, resolve_indeterminate=True), open_now=False)
+    ) as contender:
+        active = owner.started(**action, target={}, invocations=[], input_sha256=None)
+        with owner.dispatch(active):
+            pass  # No hardware needed; keep ownership and the durable marker.
+        active_marker = f".write_audit.outstanding.{active}"
+        if replace_directory:
+            original = owner.directory.rename(settings.workspace / "original")
+            owner.directory.mkdir(mode=0o700)
+            prior_marker = original / active_marker
+        else:
+            owner.path.rename(owner.path.with_name("original.jsonl"))
+            prior_marker = owner.directory / active_marker
+        owner.path.touch(mode=0o600)
+        pending = _fixture_audit_id(5)
+        new_marker = owner.directory / f".write_audit.outstanding.{pending}"
+        new_marker.touch(mode=0o600)
+
+        with pytest.raises(StartupError, match="workspace lease"):
+            contender.open()
+        assert owner.path.read_bytes() == b"" and prior_marker.exists() and new_marker.exists()
+
+        owner.close()
+        contender.open()
+        assert contender.admission_state() == "ready"
+        assert not new_marker.exists()
+        cleared = records(contender.path)
+        expected = {pending} if replace_directory else {pending, active}
+        assert {row["audit_id"] for row in cleared if row["phase"] == "operator_cleared"} == expected
+        assert prior_marker.exists() is replace_directory
+
+
+def test_audit_keeps_ledger_flock_and_releases_workspace_if_it_fails(tmp_path) -> None:
+    settings = make_settings(tmp_path)
+    with closing(AuditLog(settings)) as initialized:
+        path = initialized.path
+    with path.open("r+b") as external:
+        fcntl.flock(external, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(StartupError, match="ledger lease"):
+            AuditLog(settings)
+    with closing(AuditLog(settings)) as audit:
+        assert audit.admission_state() == "ready"
 
 
 @pytest.mark.parametrize("change", ["rewrite", "truncate", "chmod"])
@@ -1644,6 +1784,8 @@ def test_startup_refuses_detached_audit_directory(tmp_path, monkeypatch, checkpo
     if checkpoint == "lock":
         def replace_directory_after_lock(fd, operation):
             flock(fd, operation)
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                return
             replace_directory()
 
         monkeypatch.setattr(fcntl, "flock", replace_directory_after_lock)
@@ -1769,6 +1911,18 @@ async def test_inventory_distinguishes_startup_policy_from_live_audit_latch(
     assert secret not in repr((content, latched))
     write_context.audit.close()
     read_only_context.audit.close()
+
+
+async def test_inventory_reports_unknown_marker_before_any_write_attempt(write_context, monkeypatch):
+    monkeypatch.setattr(server_module, "tool_inventory", lambda: (ToolsAvailable(), ToolsDetail()))
+    app = server_module.build_server(context=write_context)
+    _, before = await app.call_tool("list_hardware", {})
+    assert before["effective_writes_enabled"] is True
+    marker = write_context.audit.directory / f".write_audit.outstanding.{_fixture_audit_id(1)}"
+    marker.touch(mode=0o600)
+    _, after = await app.call_tool("list_hardware", {})
+    assert after["write_audit_latched"] is True
+    assert after["effective_write_capabilities"] == [] and marker.is_file()
 
 
 async def test_inventory_reports_ledger_drift_before_any_write_attempt(write_context, monkeypatch, request):
@@ -2461,10 +2615,7 @@ async def test_cancelled_before_io_finishes_audit_without_latch(
         executable.touch()
 
         def qualify_test_target(**kwargs):
-            return openocd_reader.QualifiedOpenOcd(
-                executable=str(executable), config_text="exact config",
-                request=openocd_reader.OpenOcdRequest(**kwargs), executable_stat=executable.stat(),
-            )
+            return make_qualified_openocd(executable, openocd_reader.OpenOcdRequest(**kwargs), text="exact config")
 
         monkeypatch.setattr(openocd_reader, "qualify_target", qualify_test_target)
     else:

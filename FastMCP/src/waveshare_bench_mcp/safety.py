@@ -15,11 +15,11 @@ import stat
 import time
 import uuid
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
 from pathlib import Path
 from threading import Lock
-from typing import IO, TYPE_CHECKING, Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from .errors import (
     AdapterBusyError,
@@ -154,20 +154,6 @@ def ensure_workspace(settings: Settings) -> Path:
         return settings.workspace
 
 
-@contextlib.contextmanager
-def open_new_workspace_file(workspace: Path, name: str, *, binary: bool = False) -> Iterator[IO]:
-    """Exclusively create a private output for sequential writes in a pinned workspace.
-
-    On successful exit, flush and validate the completed file and its name
-    in the current private workspace. Never remove an entry on failure.
-    """
-    with pin_private_directory(workspace) as directory, directory.open_new_file(name, binary=binary) as handle:
-        yield handle
-        handle.flush()
-        directory.require_written_file(name, handle.fileno())
-        directory.require_current()
-
-
 def open_regular_file_fd(name: str, *, dir_fd: int) -> int:
     """Open a regular basename in a pinned directory; the caller owns the returned FD."""
     return _open_regular_file_fd(name, dir_fd=dir_fd, state_flags=None)
@@ -273,22 +259,6 @@ class PinnedDirectory:
             raise WorkspaceViolation(f"artifact directory {self.path} is closed")
         return self.fd
 
-    def open_new_file(self, name: str, *, binary: bool = False) -> IO:
-        """Exclusively create a private artifact relative to this descriptor."""
-        dir_fd = self._require_open()
-        name = _require_bare_filename(name)
-
-        def create(basename: str, flags: int) -> int:
-            fd = os.open(basename, flags | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
-            try:
-                os.fchmod(fd, 0o600)
-            except BaseException:
-                os.close(fd)
-                raise
-            return fd
-
-        return open(name, "xb" if binary else "x", encoding=None if binary else "utf-8", opener=create)
-
     def require_current(self) -> None:
         pinned_fd = self._require_open()
         try:
@@ -323,6 +293,13 @@ class PinnedDirectory:
     def stat_entry(self, name: str) -> os.stat_result:
         return os.stat(name, dir_fd=self._require_open(), follow_symlinks=False)
 
+    def require_absent(self, name: str) -> None:
+        try:
+            self.stat_entry(name)
+        except FileNotFoundError:
+            return
+        raise WorkspaceViolation(f"artifact path {self.path / name} already exists; choose a new filename")
+
     def require_entry(self, name: str, fd: int) -> os.stat_result:
         try:
             entry = self.stat_entry(name)
@@ -332,22 +309,6 @@ class PinnedDirectory:
         except FileNotFoundError:
             pass
         raise WorkspaceViolation(f"artifact {self.path / name} changed")
-
-    def require_written_file(self, name: str, fd: int) -> None:
-        """Validate a newly created file after its sequential writes are flushed."""
-        # The kernel offset counts bytes, unlike a text stream's opaque tell cookie.
-        expected_size = os.lseek(fd, 0, os.SEEK_CUR)
-        metadata = self.require_entry(name, fd)
-        uid = os.geteuid()
-        if not is_private_regular_file(metadata, uid):
-            raise WorkspaceViolation(
-                f"artifact {self.path / name} changed: expected a singly linked regular file "
-                f"owned by UID {uid} with mode 0600"
-            )
-        if metadata.st_size != expected_size:
-            raise WorkspaceViolation(
-                f"artifact {self.path / name} changed: size is {metadata.st_size} bytes, expected {expected_size}"
-            )
 
     def sync(self) -> None:
         os.fsync(self._require_open())
@@ -420,7 +381,7 @@ class PinnedArtifact:
         self._frozen_image: tuple[str, os.stat_result] | None = None
         self.fd = os.open(
             self.path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600, dir_fd=directory.fd,
+            0o600, dir_fd=directory._require_open(),
         )
         try:
             os.fchmod(self.fd, 0o600)
@@ -580,7 +541,7 @@ class PinnedArtifact:
             os.link(self.backend_path, name, dst_dir_fd=directory.fd, follow_symlinks=True)
         except FileExistsError as exc:
             raise WorkspaceViolation(
-                f"dump path {directory.path / name} already exists; choose a new filename"
+                f"artifact path {directory.path / name} already exists; choose a new filename"
             ) from exc
 
 
@@ -605,6 +566,102 @@ def same_file_contents(first: os.stat_result, second: os.stat_result, *, check_c
         and first.st_mode == second.st_mode
         and (not check_ctime or first.st_ctime_ns == second.st_ctime_ns)
     )
+
+
+class ArtifactReceipt:
+    """Recheck public names against snapshots from still-open evidence."""
+
+    def __init__(self, directory: PinnedDirectory, *entries: tuple[str, os.stat_result]) -> None:
+        self.directory = directory
+        self.entries = entries
+
+    @property
+    def path(self) -> Path:
+        return self.directory.path / self.entries[0][0]
+
+    def require_current(self) -> None:
+        uid = os.geteuid()
+        for name, before in self.entries:
+            try:
+                current = self.directory.stat_entry(name)
+            except FileNotFoundError:
+                pass
+            else:
+                if is_private_regular_file(current, uid) and same_file_contents(current, before):
+                    continue
+            raise WorkspaceViolation(f"artifact {self.directory.path / name} changed")
+        self.directory.require_current()
+
+
+def publish_artifact_files(
+    directory: PinnedDirectory | ArtifactReceipt,
+    *files: tuple[str, PinnedArtifact, os.stat_result],
+    reserved_name: str | None = None,
+) -> ArtifactReceipt:
+    """Publish durable links and roll back only the new links, retaining any prerequisite receipt."""
+    published: list[tuple[str, int]] = []
+    entries: list[tuple[str, os.stat_result]] = []
+    directory.require_current()
+    if isinstance(directory, ArtifactReceipt):
+        entries.extend(directory.entries)
+        directory = directory.directory
+    uid = os.geteuid()
+    # Reject already-invalid stamps before making any output name visible.
+    for _, source, verified in files:
+        if not is_private_regular_file(verified, uid):
+            raise WorkspaceViolation(f"artifact {source.path} changed before publication")
+    try:
+        for name, source, verified in files:
+            source.publish(directory, name, verified)
+            published.append((name, source.fd))
+            source.remove_private_link()
+            # Linking and dropping our private name both change ctime, not
+            # content metadata. Record the new stamp only after checking it.
+            current = os.fstat(source.fd)
+            if (
+                not is_private_regular_file(current, uid)
+                or not same_file_contents(current, verified, check_ctime=False)
+            ):
+                raise WorkspaceViolation(f"artifact {directory.path / name} changed during publication")
+            entries.append((name, current))
+            # Each entry must be durable before a following dependent entry.
+            directory.sync()
+        if reserved_name is not None:
+            directory.require_absent(reserved_name)
+        receipt = ArtifactReceipt(directory, *entries)
+        receipt.require_current()
+        return receipt
+    except BaseException as exc:
+        for name, fd in reversed(published):
+            try:
+                if os.path.samestat(directory.stat_entry(name), os.fstat(fd)):
+                    os.unlink(name, dir_fd=directory.fd)
+                    directory.sync()
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup_error:
+                exc.add_note(f"could not roll back artifact path {directory.path / name}: {cleanup_error}")
+        raise
+
+
+def publish_workspace_file(workspace: Path, name: str, chunks: Iterable[bytes | bytearray]) -> str:
+    """Stage, verify and exclusively publish one file; return its SHA-256."""
+    name = _require_bare_filename(name)
+    expected = hashlib.sha256()
+    with (
+        pin_private_directory(workspace) as directory,
+        PinnedArtifact(directory, "wire_log", publishable=True) as stage,
+    ):
+        with os.fdopen(stage.fd, "wb", closefd=False) as handle:
+            for chunk in chunks:
+                handle.write(chunk)
+                expected.update(chunk)
+            size = handle.tell()
+        digest, verified = stage.sha256(size)
+        if digest != expected.hexdigest():
+            raise WorkspaceViolation(f"artifact {directory.path / name} does not match the staged bytes")
+        publish_artifact_files(directory, (name, stage, verified))
+    return digest
 
 
 def bounded_file_sha256(

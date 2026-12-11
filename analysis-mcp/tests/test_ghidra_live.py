@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import shutil
 import subprocess
@@ -467,11 +468,9 @@ main()
 
 
 @pytest.mark.asyncio
-async def test_ghidra_heap_defaults_fatal_oom_detection_and_analyze_false_upgrade(
+async def test_ghidra_heap_defaults_and_analyze_false_upgrade(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from bench_analysis_mcp.ghidra_worker import _is_fatal_jvm_error
-
     monkeypatch.delenv("BENCH_GHIDRA_MAX_HEAP", raising=False)
     monkeypatch.setattr(ghidra_client, "_host_total_ram_mb", lambda: 8192)
     assert ghidra_client.default_ghidra_max_heap() == "4096m"
@@ -480,9 +479,6 @@ async def test_ghidra_heap_defaults_fatal_oom_detection_and_analyze_false_upgrad
     monkeypatch.setenv("BENCH_GHIDRA_MAX_HEAP", "6g")
     assert ghidra_client.default_ghidra_max_heap() == "6g"
     monkeypatch.delenv("BENCH_GHIDRA_MAX_HEAP", raising=False)
-
-    assert _is_fatal_jvm_error(RuntimeError("java.lang.OutOfMemoryError: Java heap space"))
-    assert not _is_fatal_jvm_error(ValueError("invalid address"))
 
     try:
         ghidra_dir = discover_ghidra_dir()
@@ -514,6 +510,131 @@ async def test_ghidra_heap_defaults_fatal_oom_detection_and_analyze_false_upgrad
         assert upgraded["cached"] is True
         assert upgraded["analyzed"] is True
         assert upgraded["analysis_timed_out"] is False
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_live_ghidra_cache_recovers_after_failed_metadata_write_or_lost_reply(tmp_path: Path) -> None:
+    try:
+        ghidra_dir = discover_ghidra_dir()
+    except GhidraUnavailableError:
+        pytest.skip("Ghidra not installed at /opt/ghidra or GHIDRA_INSTALL_DIR")
+
+    raw = b"\xb8\x34\x12\x00\x00\xc3"
+    (tmp_path / "original.bin").write_bytes(raw)
+    (tmp_path / "blocked.bin").write_bytes(raw)
+    lost = tmp_path / "lost.bin"
+    lost.write_bytes(raw + b"\x90")
+    language, base = "x86:LE:64:default", "0x100000"
+    lost_id = f"{hashlib.sha256(lost.read_bytes()).hexdigest()}_{ghidra_client._options_hash(language, base)}"
+
+    script = """
+import errno
+import os
+from unittest.mock import patch
+
+from bench_analysis_mcp import ghidra_worker
+
+open_binary = ghidra_worker._WorkerState.op_open_binary
+
+def open_then_interrupt(self, params):
+    name = params["rel_path"]
+    if name == "blocked.bin":
+        with patch("bench_analysis_mcp.ghidra_cache.os.replace", side_effect=OSError(errno.ENOSPC, "disk full")):
+            return open_binary(self, params)
+    result = open_binary(self, params)
+    if name == "lost.bin":
+        os._exit(42)
+    return result
+
+ghidra_worker._WorkerState.op_open_binary = open_then_interrupt
+ghidra_worker.main()
+"""
+    client = GhidraWorkerClient(workspace=tmp_path, ghidra_dir=ghidra_dir)
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", script, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=MAX_RESPONSE_BYTES,
+        env={**os.environ, "GHIDRA_INSTALL_DIR": str(ghidra_dir)},
+    )
+    client._proc = proc
+    client._start_stderr_drain(proc)
+    try:
+        image = await client.open_binary("original.bin", language_id=language, base_address=base, analyze=False)
+        pid = image["program_id"]
+        await client.define_function(pid, image["image_base"], name="saved_function")
+        with pytest.raises(GhidraError, match="Cannot save Ghidra project metadata.*disk full"):
+            await client.open_binary(
+                "blocked.bin", language_id=language, base_address=base, analyze=False, force_reanalyze=True,
+            )
+        assert (await client.decompile_function(pid, "saved_function"))["name"] == "saved_function"
+
+        with pytest.raises(GhidraError, match="exited unexpectedly"):
+            await client.open_binary(lost.name, language_id=language, base_address=base, analyze=False)
+        assert proc.returncode == 42
+        lost.unlink()
+        recovered = await client.read_memory(lost_id, base, length=7)
+        assert recovered["raw_hex"] == (raw + b"\x90").hex()
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_live_ghidra_mutations_do_not_expose_or_acknowledge_aborted_edits(tmp_path: Path) -> None:
+    try:
+        ghidra_dir = discover_ghidra_dir()
+    except GhidraUnavailableError:
+        pytest.skip("Ghidra not installed at /opt/ghidra or GHIDRA_INSTALL_DIR")
+
+    raw = tmp_path / "mini.bin"
+    raw.write_bytes(b"\xb8\x34\x12\xc3")  # mov ax, 0x1234; ret
+    script = """
+from bench_analysis_mcp.ghidra_worker import _WorkerState, main
+
+annotate_function = _WorkerState.op_annotate_function
+
+def annotate(self, params):
+    if params["comment"] != "rollback fixture":
+        return annotate_function(self, params)
+    loaded = self._get(params["program_id"])
+
+    def apply():
+        func = self._resolve_function(loaded, params["address_or_name"])
+        tx = loaded.program.startTransaction("nested transaction")
+        func.setComment(params["comment"])
+        loaded.program.endTransaction(tx, False)
+
+    self._mutate_and_save(loaded, "fixture annotation", apply)
+    return {"saved": True}
+
+_WorkerState.op_annotate_function = annotate
+main()
+"""
+    client = GhidraWorkerClient(workspace=tmp_path, ghidra_dir=ghidra_dir)
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", script, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=MAX_RESPONSE_BYTES,
+        env={**os.environ, "GHIDRA_INSTALL_DIR": str(ghidra_dir)},
+    )
+    client._proc = proc
+    client._start_stderr_drain(proc)
+    try:
+        image = await client.open_binary(
+            raw.name, language_id="x86:LE:16:Real Mode", base_address="0x10000", analyze=False,
+        )
+        pid, addr = image["program_id"], image["image_base"]
+        with pytest.raises(ToolInputError, match="invalid function name"):
+            await client.define_function(pid, addr, name="invalid name")
+        assert (await client.list_functions(pid, name_filter="FUN_"))["functions"] == []
+        assert (await client.define_function(pid, addr, name="read_id"))["created"] is True
+        assert (await client.annotate_function(pid, "read_id", comment="last saved"))["saved"] is True
+        assert (await client.decompile_function(pid, "read_id"))["comment"] == "last saved"
+
+        with pytest.raises(GhidraError, match="transaction was not committed"):
+            await client.annotate_function(pid, "read_id", comment="rollback fixture")
+        assert (await client.decompile_function(pid, "read_id"))["comment"] == "last saved"
+        assert (await client.annotate_function(pid, "read_id", comment="next saved"))["saved"] is True
+        assert (await client.decompile_function(pid, "read_id"))["comment"] == "next saved"
     finally:
         await client.shutdown()
 

@@ -8,16 +8,6 @@
 
   const severity = $derived.by(() => {
     if (!err) return 'amber';
-    if (
-      [
-        'post_transmit_error',
-        'indeterminate_hardware',
-        'indeterminate_audit',
-        'can_restore_failed',
-      ].includes(err.error_code)
-    ) {
-      return 'crimson';
-    }
     if (['wrong_adapter_mode', 'write_not_permitted', 'adapter_busy', 'observer_mode', 'spectator_locked', 'sandbox_unavailable', 'ghidra_unavailable'].includes(err.error_code)) {
       return 'amber';
     }
@@ -26,11 +16,12 @@
 
   const requiredDip = $derived.by(() => {
     if (!err || err.error_code !== 'wrong_adapter_mode') return null;
-    const msg = err.message.toUpperCase();
-    if (msg.includes('M3') || msg.includes('JTAG') || msg.includes('55DD')) return 'M3';
-    if (msg.includes('M1') || msg.includes('SPI') || msg.includes('55DB')) return 'M1';
-    if (msg.includes('M0')) return 'M0';
-    return null;
+    const tool = err.tool?.toLowerCase() ?? '';
+    if (tool.includes('spi')) return 'M1';
+    if (tool.includes('jtag')) return 'M3';
+    if (/uart|serial|modbus/.test(tool)) return 'M0';
+    const requirement = /(?:\bSWITCH(?:\s+THE\s+DIP)?\s+TO|\bREQUIRES?|\bNEED(?:S|ED)?|\bSET\s+TO|\bEXPECT(?:S|ED)?)\s+[^\n]*?\b(M[0-3])\b/i;
+    return requirement.exec(err.message)?.[1].toUpperCase() ?? null;
   });
 
   const errorCopy = $derived(err ? describeErrorCode(err.error_code) : null);
@@ -65,7 +56,9 @@
         <button class="amber" onclick={() => { bench.spectatorLocked = false; bench.clearError(); }}>Unlock</button>
       {/if}
       {#if err.error_code === 'wrong_adapter_mode'}
-        <button class="amber" onclick={() => void bench.refreshHardware()}>Re-scan USB</button>
+        <button class="amber" disabled={!bench.isBridge || bench.refreshingHardware || bench.spectatorLocked} onclick={() => void bench.refreshHardware()}>
+          {bench.refreshingHardware ? 'Scanning…' : 'Re-scan USB'}
+        </button>
       {/if}
       {#if err.error_code === 'analysis_error' && bench.canReconnectAnalysis}
         <button class="amber" disabled={bench.reconnectingAnalysis} onclick={() => void bench.reconnectAnalysis()}>

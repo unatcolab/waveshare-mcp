@@ -176,6 +176,9 @@ def test_capture_renders_a_bounded_prefix_across_chunks(tmp_path, monkeypatch, e
 
     def render_prefix(prefix, encoding, limit):
         assert ser.closed
+        (raw,) = tmp_path.glob("serial_*.bin")
+        assert raw.read_bytes() == data
+        assert not list(tmp_path.glob("serial_*.log"))
         assert data.startswith(prefix)
         prefix_lengths.append(len(prefix))
         return render(prefix, encoding, limit)
@@ -189,8 +192,8 @@ def test_capture_renders_a_bounded_prefix_across_chunks(tmp_path, monkeypatch, e
         encoding_preview=encoding_preview,
     )
 
-    assert len(prefix_lengths) == 1
-    assert 0 < prefix_lengths[0] <= 4 * preview_limit + 1
+    limit_bytes = (preview_limit + 1) // 3 + 1 if encoding_preview == "hex" else 4 * preview_limit + 1
+    assert prefix_lengths == [limit_bytes]
     rendered = data.hex(" ") if encoding_preview == "hex" else data.decode("utf-8")
     assert result.preview == rendered[:preview_limit] and result.preview_truncated
     assert result.bytes_captured == len(data) and not result.capture_truncated
@@ -270,13 +273,15 @@ def test_capture_artifact_does_not_overwrite_or_follow_symlinks(tmp_path, monkey
         capture(endpoint=_UART_ENDPOINT, baudrate=115200, duration_sec=0.01, workspace=workspace)
     assert destination.is_symlink() == symlink
     assert victim.read_bytes() == b"keep"
+    assert not list(workspace.glob(".serial_*.tmp"))
     if suffix == ".log":
         assert destination.with_suffix(".bin").read_bytes() == b"hello"
     else:
         assert not destination.with_suffix(".log").exists()
 
 
-def test_capture_refuses_receipt_after_workspace_is_replaced_between_artifacts(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("at", ["raw_link", "between_outputs", "preview_link"])
+def test_capture_rolls_back_only_uncommitted_output_after_workspace_swap(tmp_path, monkeypatch, at) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir(mode=0o700)
     original = tmp_path / "original"
@@ -285,52 +290,61 @@ def test_capture_refuses_receipt_after_workspace_is_replaced_between_artifacts(t
     monkeypatch.setattr(serial_capture, "open_port", lambda *args, **kwargs: _TimedReadSerial(clock))
     monkeypatch.setattr(serial_capture, "artifact_tag", lambda: "fixed")
     base = "serial_fixed"
-    open_fd = safety.os.open
+    link = os.link
+    render = serial_capture.preview_text
 
-    def replace_workspace(path, flags, mode=0o777, *, dir_fd=None):
-        fd = open_fd(path, flags, mode, dir_fd=dir_fd)
-        if path == f"{base}.bin":
-            assert dir_fd is not None
-            workspace.rename(original)
-            workspace.mkdir(mode=0o700)
-            (workspace / "sentinel").write_bytes(b"keep")
-        return fd
+    def swap_workspace():
+        workspace.rename(original)
+        workspace.mkdir(mode=0o700)
+        (workspace / "sentinel").write_bytes(b"keep")
 
-    monkeypatch.setattr(safety.os, "open", replace_workspace)
+    def link_then_maybe_swap(source, name, **kwargs):
+        link(source, name, **kwargs)
+        if (at == "raw_link" and name == f"{base}.bin") or (at == "preview_link" and name == f"{base}.log"):
+            swap_workspace()
+
+    def render_then_maybe_swap(*args):
+        if at == "between_outputs":
+            swap_workspace()
+        return render(*args)
+
+    monkeypatch.setattr(os, "link", link_then_maybe_swap)
+    monkeypatch.setattr(serial_capture, "preview_text", render_then_maybe_swap)
     with pytest.raises(WorkspaceViolation, match="artifact directory .* changed"):
         capture(endpoint=_UART_ENDPOINT, baudrate=115200, duration_sec=0.1, workspace=workspace)
 
-    assert (original / f"{base}.bin").read_bytes() == b"hello"
-    assert (original / f"{base}.log").read_bytes() == b"hello\n"
+    raw = original / f"{base}.bin"
+    if at == "raw_link":
+        assert not list(original.iterdir())
+    else:
+        assert list(original.iterdir()) == [raw]
+        assert raw.read_bytes() == b"hello"
     assert list(workspace.iterdir()) == [workspace / "sentinel"]
     assert (workspace / "sentinel").read_bytes() == b"keep"
 
 
 @pytest.mark.parametrize("suffix", [".bin", ".log"])
-@pytest.mark.parametrize(
-    ("change", "reason"),
-    [
-        ("replace", ""),
-        ("mode", ": .*mode 0600"),
-        ("link", ": .*singly linked.*"),
-        ("truncate", ": size is 0 bytes, expected [1-9][0-9]*"),
-    ],
-)
-def test_capture_refuses_receipt_after_artifact_changes(tmp_path, monkeypatch, suffix, change, reason) -> None:
+@pytest.mark.parametrize("change", ["replace", "mode", "link", "truncate", "rewrite"])
+def test_capture_refuses_receipt_after_artifact_changes(tmp_path, monkeypatch, suffix, change) -> None:
     clock = _Clock()
     monkeypatch.setattr(serial_capture, "time", clock)
     monkeypatch.setattr(serial_capture, "open_port", lambda *args, **kwargs: _TimedReadSerial(clock))
     monkeypatch.setattr(serial_capture, "artifact_tag", lambda: "fixed")
     base = "serial_fixed"
-    artifact = tmp_path / f"{base}{suffix}"
+    raw = tmp_path / f"{base}.bin"
+    preview = tmp_path / f"{base}.log"
+    artifact = raw if suffix == ".bin" else preview
     original = tmp_path / "original"
     extra_link = tmp_path / "extra"
-    require_written_file = safety.PinnedDirectory.require_written_file
+    sync = safety.PinnedDirectory.sync
+    changed = False
 
-    def change_artifact(directory, name, fd):
-        if name == artifact.name:
-            assert (tmp_path / f"{base}.bin").read_bytes() == b"hello"
-            assert (tmp_path / f"{base}.log").read_bytes() == b"hello\n"
+    def change_after_preview_link(directory):
+        nonlocal changed
+        if preview.exists() and not changed:
+            changed = True
+            assert raw.read_bytes() == b"hello"
+            assert preview.read_bytes() == b"hello\n"
             if change == "replace":
                 artifact.rename(original)
                 artifact.write_bytes(b"keep")
@@ -338,24 +352,68 @@ def test_capture_refuses_receipt_after_artifact_changes(tmp_path, monkeypatch, s
                 artifact.chmod(0o644)
             elif change == "link":
                 os.link(artifact, extra_link)
+            elif change == "truncate":
+                artifact.write_bytes(b"")
             else:
-                os.truncate(artifact, 0)
-        require_written_file(directory, name, fd)
+                artifact.write_bytes(b"X" + artifact.read_bytes()[1:])
+        sync(directory)
 
-    monkeypatch.setattr(safety.PinnedDirectory, "require_written_file", change_artifact)
-    with pytest.raises(WorkspaceViolation, match=rf"artifact {re.escape(str(artifact))} changed{reason}$"):
+    monkeypatch.setattr(safety.PinnedDirectory, "sync", change_after_preview_link)
+    with pytest.raises(WorkspaceViolation, match=rf"artifact {re.escape(str(artifact))} changed$"):
         capture(endpoint=_UART_ENDPOINT, baudrate=115200, duration_sec=0.1, workspace=tmp_path)
 
+    assert not list(tmp_path.glob(".serial_*.tmp"))
     expected = b"hello" if suffix == ".bin" else b"hello\n"
     if change == "replace":
         assert artifact.read_bytes() == b"keep"
         assert original.read_bytes() == expected
-    else:
-        assert artifact.read_bytes() == (b"" if change == "truncate" else expected)
-    if change == "mode":
-        assert stat.S_IMODE(artifact.stat().st_mode) == 0o644
+    elif suffix == ".bin":
+        data = {"truncate": b"", "rewrite": b"Xello"}.get(change, expected)
+        assert raw.read_bytes() == data
+        if change == "mode":
+            assert stat.S_IMODE(raw.stat().st_mode) == 0o644
+    if suffix == ".log":
+        assert raw.read_bytes() == b"hello"
+    if suffix == ".bin" or change != "replace":
+        assert not preview.exists()
     if change == "link":
-        assert extra_link.samefile(artifact)
+        assert extra_link.read_bytes() == expected
+
+
+@pytest.mark.parametrize("failure", ["raw", "preview", "render"])
+def test_capture_rejects_mismatched_stage_or_failed_preview_but_retains_verified_raw(tmp_path, monkeypatch, failure):
+    clock = _Clock()
+    monkeypatch.setattr(serial_capture, "time", clock)
+    monkeypatch.setattr(serial_capture, "open_port", lambda *args, **kwargs: _TimedReadSerial(clock))
+    monkeypatch.setattr(serial_capture, "artifact_tag", lambda: "fixed")
+    raw = tmp_path / "serial_fixed.bin"
+    preview = tmp_path / "serial_fixed.log"
+    hash_stage = safety.PinnedArtifact.sha256
+
+    def hash_with_rewrite(stage, expected_size):
+        if stage.path.name.startswith(f".serial_{failure}_"):
+            assert not (raw if failure == "raw" else preview).exists()
+            os.pwrite(stage.fd, b"X", 0)
+        return hash_stage(stage, expected_size)
+
+    def fail_render(*_args):
+        assert raw.read_bytes() == b"hello"
+        raise OSError("preview rendering failed")
+
+    monkeypatch.setattr(safety.PinnedArtifact, "sha256", hash_with_rewrite)
+    if failure == "render":
+        monkeypatch.setattr(serial_capture, "preview_text", fail_render)
+    reason = {
+        "raw": "staged UART raw file does not match",
+        "preview": "staged UART preview does not match",
+        "render": "preview rendering failed",
+    }[failure]
+    with pytest.raises(WorkspaceViolation, match=reason):
+        capture(endpoint=_UART_ENDPOINT, baudrate=115200, duration_sec=0.1, workspace=tmp_path)
+
+    assert sorted(tmp_path.iterdir()) == ([] if failure == "raw" else [raw])
+    if failure != "raw":
+        assert raw.read_bytes() == b"hello"
 
 
 @pytest.mark.parametrize("baudrate", [300, 600])
@@ -611,6 +669,7 @@ def test_readback_keeps_buffered_rx_and_clamps_window_after_drain(tmp_path, monk
     ser = _TimedReadSerial(clock)
     monkeypatch.setattr(serial_writer, "time", clock)
     monkeypatch.setattr(serial_writer, "open_port", lambda *args, **kwargs: ser)
+    monkeypatch.setattr(serial_capture, "time", clock)
 
     def wait_for_queue(port, deadline):
         assert port is ser
@@ -1043,6 +1102,8 @@ async def test_mcp_serial_write_separates_captured_bytes_from_preview_evidence(
     assert result["read_back_notice"] == notice
     assert result["read_back_capture_truncated"] is capture_truncated
     assert result["read_back_preview_truncated"] is preview_truncated
+    terminal = json.loads(write_context.audit.path.read_text().splitlines()[-1])
+    assert terminal["outcome"]["log_path"] == result["log_path"]
 
 
 @pytest.mark.parametrize(("seconds", "reason"), [
@@ -1191,6 +1252,7 @@ def test_serial_capture_and_write_idle_timeout_and_stop_regex(tmp_path, monkeypa
     # 2. stop_on_regex stops immediately on prompt without waiting for full read_back_sec
     clock_re = _Clock()
     monkeypatch.setattr(serial_writer, "time", clock_re)
+    monkeypatch.setattr(serial_capture, "time", clock_re)
 
     class RegexSerial(ChunkedClockSerial):
         def read(self, size):
@@ -1243,9 +1305,7 @@ def test_serial_capture_and_write_idle_timeout_and_stop_regex(tmp_path, monkeypa
             idle_timeout_sec=0.01,
         )
 
-    # 4. ReDoS-prone stop_on_regex patterns (including grouped wildcards, negated classes, adjacent
-    #    repeats, and non-ASCII) rejected while valid CLI prompt patterns pass, oversized chunks never
-    #    splice non-adjacent bytes, and read_back_sec <= 0 + stop condition fails closed.
+    # Reject unsupported regex and readback options before opening the port.
     for evil in (
         "(a+)+$",
         "(a?)+$",
@@ -1275,16 +1335,96 @@ def test_serial_capture_and_write_idle_timeout_and_stop_regex(tmp_path, monkeypa
             stop_on_regex="Switch#",
         )
 
-    tail = bytearray()
-    serial_capture._append_regex_tail(tail, b"X" * 4091 + b"BOOT_")
-    serial_capture._append_regex_tail(tail, b"COMPLETE" + b"Y" * 4088)
-    assert serial_capture.compile_stop_regex(b"BOOT_COMPLETE".decode("ascii")).search(tail) is not None
 
-    # Oversized >4 KiB chunk replaces tail contiguously rather than splicing across a dropped gap
-    gap_tail = bytearray(b"HEAD")
-    serial_capture._append_regex_tail(gap_tail, b"A" * 5000 + b"TAIL")
-    assert b"HEADTAIL" not in gap_tail
-    assert gap_tail.endswith(b"TAIL")
+@pytest.fixture(params=["capture", "readback"])
+def uart_receive(request, tmp_path, monkeypatch):
+    clock = _Clock()
+    port = _TimedReadSerial(clock)
+    monkeypatch.setattr(serial_capture, "time", clock)
+    monkeypatch.setattr(serial_writer, "time", clock)
+    monkeypatch.setattr(serial_capture, "open_port", lambda *a, **kw: port)
+    monkeypatch.setattr(serial_writer, "open_port", lambda *a, **kw: port)
+    is_capture = request.param == "capture"
+
+    def receive(duration, *, limit=None, **options):
+        args = dict(endpoint=_UART_ENDPOINT, baudrate=115200, workspace=tmp_path, **options)
+        if is_capture:
+            if limit is not None:
+                monkeypatch.setattr(serial_capture, "MAX_CAPTURE_BYTES", limit)
+            result = capture(duration_sec=duration, **args)
+            return Path(result.raw_path).read_bytes(), result.stop_reason, result.capture_truncated
+        if limit is not None:
+            monkeypatch.setattr(serial_writer, "READBACK_LIMIT", limit)
+        result = write(payload=b"ping", policy=all_caps_policy(), read_back_sec=duration, **args)
+        assert result.log_path is not None and result.log_path.read_bytes() == result.readback
+        return result.readback, result.stop_reason, result.truncated
+
+    return port, clock, is_capture, receive
+
+
+@pytest.mark.parametrize(
+    ("duration", "idle", "expected"),
+    [(0.125, 0.125, "timeout"), (0.125, 0.25, "timeout"), (0.25, 0.125, "idle_timeout")],
+    ids=["overall-wins-tie", "overall-expires-first", "idle-expires-first"],
+)
+def test_uart_read_reports_first_deadline_even_if_poll_wakes_late(
+    uart_receive, monkeypatch, duration, idle, expected,
+) -> None:
+    port, clock, _, receive = uart_receive
+    read = port.read
+
+    def late_poll(size):
+        data = read(size)
+        if not data:
+            clock.sleep(0.25)
+        return data
+
+    monkeypatch.setattr(port, "read", late_poll)
+    assert receive(duration, idle_timeout_sec=idle) == (b"hello", expected, False)
+    assert len(port.reads) == 2 and port.reads[-1][1] == serial_capture.SERIAL_READ_TIMEOUT
+
+
+def test_uart_idle_budget_includes_time_spent_examining_received_bytes(uart_receive, monkeypatch) -> None:
+    port, clock, _, receive = uart_receive
+    search = serial_capture._stop_regex_matches
+
+    def slow_search(*args):
+        clock.sleep(0.0625)
+        return search(*args)
+
+    monkeypatch.setattr(serial_capture, "_stop_regex_matches", slow_search)
+    assert receive(0.5, idle_timeout_sec=0.125, stop_on_regex="READY>") == (b"hello", "idle_timeout", False)
+    assert port.reads[-1] == (0.0625, 0.0625)
+    assert clock.elapsed == 0.125
+
+
+@pytest.mark.parametrize("pattern", [r"\AREADY>", r"^READY>", r"(?m)^READY>", r"\bREADY>"])
+def test_uart_read_does_not_match_a_synthetic_boundary(uart_receive, pattern) -> None:
+    port, _, _, receive = uart_receive
+    chunks = [b"x" * 4096, b"READY>" + b"x" * 4090, b"later", b"tail"]
+    port.chunks = chunks.copy()
+    assert receive(0.125, stop_on_regex=pattern) == (b"".join(chunks), "timeout", False)
+
+
+@pytest.mark.parametrize("pattern", ["READY>", r"(?m)^READY>", r"\bREADY>"])
+def test_uart_read_matches_real_prompt_across_read_boundaries(uart_receive, pattern) -> None:
+    port, clock, _, receive = uart_receive
+    chunks = [b"x" * 4096, b"x" * 4092 + b"\nREA", b"DY>"]
+    port.chunks = [*chunks, b"unread"]
+    assert receive(0.125, stop_on_regex=pattern) == (b"".join(chunks), "regex_match", False)
+    assert clock.elapsed == 0 and port.chunks == [b"unread"]
+
+
+@pytest.mark.parametrize(
+    ("data", "pattern", "readback_reason"),
+    [(b"done", None, "timeout"), (b"done", r"done$", "regex_match"), (b"done!", "done", "byte_limit")],
+    ids=["exact-limit-no-match", "exact-limit-match", "excess-and-match"],
+)
+def test_uart_read_reports_byte_cap_precedence(uart_receive, data, pattern, readback_reason) -> None:
+    port, _, is_capture, receive = uart_receive
+    port.chunks = [data]
+    reason = "byte_limit" if is_capture else readback_reason
+    assert receive(0.125, limit=4, stop_on_regex=pattern) == (b"done", reason, reason == "byte_limit")
 
 
 def test_bound_serial_close_cleans_abort_pipes_and_marks_iobase_closed(monkeypatch) -> None:

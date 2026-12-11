@@ -511,7 +511,9 @@ def test_direct_can_capture_clamps_preview_without_clipping_log(
     def decode(dbc, frame):
         if not decoded:
             assert port.closed
-            assert len(next(tmp_path.glob("*.jsonl")).read_bytes().splitlines()) == len(frames)
+            assert not list(tmp_path.glob("can_*.jsonl"))
+            (stage,) = tmp_path.glob(".can_capture_*.tmp")
+            assert len(stage.read_bytes().splitlines()) == len(frames)
         decoded.append(frame)
         return decode_frame(dbc, frame)
 
@@ -543,6 +545,7 @@ def test_direct_can_capture_clamps_preview_without_clipping_log(
     assert [(record["id"], record["data"]) for record in records] == [
         (frame.id_hex, frame.data.hex()) for frame in frames
     ]
+    assert not list(tmp_path.glob(".can_capture_*.tmp"))
 
 
 @pytest.mark.parametrize("wait_until_timeout", [False, True])
@@ -655,17 +658,19 @@ def test_capture_reuses_cached_ids_and_keeps_log_and_preview_past_unique_limit(
         return id_hex(frame)
 
     chunks = iter((
-        encode_frame(standard) + encode_frame(extended),
-        b"".join(encode_frame(frame) for frame in [*frames[2:], dropped]),
+        (1.25e-7, encode_frame(standard) + encode_frame(extended)),
+        (2.5, b"".join(encode_frame(frame) for frame in [*frames[2:], dropped])),
     ))
-    timestamps = iter((1.25e-7, 2.5))
+    elapsed = 0.0
 
     class CapturePort(FakeCanSerial):
         def read(self, size):
-            return next(chunks)
+            nonlocal elapsed
+            elapsed, data = next(chunks)
+            return data
 
     monkeypatch.setattr(CanFrame, "id_hex", property(format_id))
-    monkeypatch.setattr(can_adapter, "time", SimpleNamespace(monotonic=lambda: 0.0, time=lambda: next(timestamps)))
+    monkeypatch.setattr(can_adapter, "time", SimpleNamespace(monotonic=lambda: elapsed, time=lambda: 0.0))
     monkeypatch.setattr(can_adapter, "MAX_CAPTURE_FRAMES", len(frames))
     monkeypatch.setattr(can_adapter, "MAX_UNIQUE_IDS", unique_limit)
     monkeypatch.setattr(can_adapter, "open_port", lambda *args: CapturePort())
@@ -677,7 +682,7 @@ def test_capture_reuses_cached_ids_and_keeps_log_and_preview_past_unique_limit(
         bitrate=500_000,
         frame_mode="variable",
         silent_mode_code=2,
-        duration_sec=1,
+        duration_sec=3.0,
         workspace=tmp_path,
         max_preview_frames=len(frames),
     )
@@ -886,12 +891,15 @@ async def test_mcp_can_preview_reuses_decodes_without_merging_rows(read_only_con
         (remote, None),
         (unmapped, None),
     ]
-    timestamps = [float(i) for i in range(1, len(expected) + 1)]
+    timestamps = [1.0 + i / 8 for i in range(1, len(expected) + 1)]
     clock = iter(timestamps)
+    elapsed = 0.0
     chunks = iter(encode_frame(frame) for frame, _ in expected)
 
     class CapturePort(FakeCanSerial):
         def read(self, size: int) -> bytes:
+            nonlocal elapsed
+            elapsed = next(clock) - 1.0
             return next(chunks)
 
     calls: list[CanFrame] = []
@@ -901,7 +909,7 @@ async def test_mcp_can_preview_reuses_decodes_without_merging_rows(read_only_con
         calls.append(frame)
         return real_decode(dbc, frame)
 
-    monkeypatch.setattr(can_adapter, "time", SimpleNamespace(monotonic=lambda: 0.0, time=lambda: next(clock)))
+    monkeypatch.setattr(can_adapter, "time", SimpleNamespace(monotonic=lambda: elapsed, time=lambda: 1.0))
     monkeypatch.setattr(can_adapter, "open_port", lambda *_: CapturePort())
     monkeypatch.setattr(can_adapter, "drain", lambda *_: True)
     monkeypatch.setattr(can_adapter, "MAX_CAPTURE_FRAMES", len(expected))
@@ -1054,11 +1062,16 @@ async def test_mcp_can_preview_preserves_integer_precision_and_raw_log(read_only
     )
     unsigned_value = (1 << 64) - 1
     signed_value = -(1 << 63) + 1
+    max_safe_integer = (1 << 53) - 1
     frames = [
         CanFrame(0x123, False, False, pack("<Q", (1 << 63) | ((1 << 62) - 1))),
         CanFrame(0x123, False, False, pack("<Q", 1 << 62)),
         CanFrame(0x124, False, False, pack("<Q", unsigned_value)),
         CanFrame(0x125, False, False, pack("<q", signed_value)),
+        CanFrame(0x124, False, False, pack("<Q", max_safe_integer)),
+        CanFrame(0x125, False, False, pack("<q", -max_safe_integer)),
+        CanFrame(0x124, False, False, pack("<Q", max_safe_integer + 1)),
+        CanFrame(0x125, False, False, pack("<q", -max_safe_integer - 1)),
     ]
     wire = b"".join(encode_frame(frame) for frame in frames)
 
@@ -1079,8 +1092,12 @@ async def test_mcp_can_preview_preserves_integer_precision_and_raw_log(read_only
     assert [entry["decoded"] for entry in preview] == [
         {"scaled": None, "neighbor": 1},
         {"scaled": None, "neighbor": 0},
-        {"unsigned_value": unsigned_value},
-        {"signed_value": signed_value},
+        {"unsigned_value": str(unsigned_value)},
+        {"signed_value": str(signed_value)},
+        {"unsigned_value": max_safe_integer},
+        {"signed_value": -max_safe_integer},
+        {"unsigned_value": str(max_safe_integer + 1)},
+        {"signed_value": str(-max_safe_integer - 1)},
     ]
     assert [entry["data_hex"] for entry in preview] == [frame.data.hex(" ").upper() for frame in frames]
     contents = Path(result["log_path"]).read_bytes()

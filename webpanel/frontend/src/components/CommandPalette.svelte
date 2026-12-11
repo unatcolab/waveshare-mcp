@@ -24,7 +24,7 @@
         run: () => (bench.activeTab = t.id),
       })),
       { id: 'act-spectator', label: bench.spectatorLocked ? 'Disable Spectator Lock' : 'Enable Spectator Lock', detail: 'Safety · lock/unlock web UI tool triggers while watching AI', run: () => (bench.spectatorLocked = !bench.spectatorLocked) },
-      { id: 'act-rescan', label: 'Re-scan USB Hardware', detail: 'Action · list_hardware', run: () => void bench.refreshHardware() },
+      ...(bench.isBridge ? [{ id: 'act-rescan', label: 'Re-scan USB Hardware', detail: 'Action · list_hardware', run: () => void bench.refreshHardware() }] : []),
       { id: 'act-artifacts', label: 'Refresh Workspace Artifacts', detail: 'Action · rescan workspace/', run: () => void bench.refreshArtifacts() },
       { id: 'act-rail', label: 'Toggle Hardware Rail', detail: 'Layout · collapse or expand left sidebar', run: () => (bench.railCollapsed = !bench.railCollapsed) },
     ];
@@ -70,7 +70,7 @@
       query = '';
       selectedIdx = 0;
       dialog.showModal();
-      inputEl.focus();
+      inputEl?.focus();
     } else if (!bench.paletteOpen && dialog.open) {
       dialog.close();
     }
@@ -93,7 +93,7 @@
       return;
     }
     if (!bench.paletteOpen) {
-      if (e.altKey && !bench.railOverlayOpen) {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !bench.railOverlayOpen) {
         const hit = WORKBENCH_TABS.find((t) => t.key === e.key);
         if (hit) {
           e.preventDefault();
@@ -106,7 +106,7 @@
       e.preventDefault();
       const delta = e.key === 'ArrowDown' ? 1 : -1;
       selectedIdx = (selectedIdx + delta + items.length) % items.length;
-      const next = listEl.children.item(selectedIdx) as HTMLElement | null;
+      const next = listEl?.children.item(selectedIdx) as HTMLElement | null;
       next?.scrollIntoView({ block: 'nearest' });
       if (e.target !== inputEl) next?.focus({ preventScroll: true });
     } else if (e.key === 'Enter' && e.target === inputEl && items[selectedIdx]) {

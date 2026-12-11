@@ -11,7 +11,6 @@ from waveshare_bench_mcp.drivers.waveshare_can_a import (
     VariableParser,
     build_config,
     checksum,
-    decode_stream,
     encode_fixed20,
     encode_variable,
 )
@@ -141,14 +140,6 @@ def test_encoders_keep_zero_rtr_wire_format_and_reject_nonzero_remote_dlc(encode
     assert encode(CanFrame(0x123, False, True, b"")) == bytes.fromhex(zero_rtr_wire)
     with pytest.raises(ToolInputError, match="nonzero remote DLC is capture-only"):
         encode(CanFrame(0x123, False, True, b"", remote_dlc=1))
-
-
-def test_decode_stream_selects_parser() -> None:
-    raw = bytes.fromhex("AA C2 03 01 11 22 55")
-    assert decode_stream(raw, "variable")[0].arbitration_id == 0x103
-    packet = bytearray.fromhex("AA 55 01 01 01 23 01 00 00 09 00 00 00 00 00 00 00 00 00 00")
-    packet[19] = checksum(bytes(packet[:19]))
-    assert Fixed20Parser().feed(bytes(packet)) == []
 
 
 def test_variable_parser_discards_garbage_before_valid_frame_in_one_feed() -> None:

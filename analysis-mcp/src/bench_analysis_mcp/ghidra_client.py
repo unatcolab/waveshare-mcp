@@ -15,7 +15,10 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from anyio import CancelScope
+from anyio.lowlevel import checkpoint_if_cancelled
 
 from .errors import (
     GhidraError,
@@ -25,17 +28,23 @@ from .errors import (
     ToolInputError,
     WorkspaceViolation,
 )
+from .ghidra_cache import MAX_METADATA_BYTES, METADATA_FILENAME
 from .ghidra_protocol import MAX_RESPONSE_BYTES, decode_document, decode_response, encode_request
+from .lifecycle import finish_owned
 from .sandbox import _is_bwrap_namespace_error, _require_bwrap, build_ghidra_bwrap_args
 from .workspace import (
     CACHE_DIR_NAME,
     ArtifactFingerprint,
+    _read_workspace_bytes,
     canonical_workspace,
     ensure_cache_dir,
     file_sha256_ro,
-    open_workspace_ro,
     snapshot_workspace_file,
 )
+
+if TYPE_CHECKING:
+    from .ghidra_inputs import FunctionParameter, StructureField
+
 
 DEFAULT_GHIDRA_DIR = Path("/opt/ghidra")
 DEFAULT_IDLE_TIMEOUT_SEC = 600.0  # 10 minutes -> 0 MB RAM at rest
@@ -45,10 +54,7 @@ _MAX_ANALYSIS_TIMEOUT_SEC = 600
 _STDERR_TAIL_BYTES = 4096
 _PROGRAM_ID_RE = re.compile(r"([0-9a-f]{64})_([0-9a-f]{64})")
 _HEX_ADDR_RE = re.compile(r"^(?:0[xX])?([0-9a-fA-F]{1,16})$")
-_META_FILENAME = "meta.json"
-_META_MAX_BYTES = 32768
 _GHIDRA_CACHE_DIR = Path(CACHE_DIR_NAME, "ghidra")
-_FATAL_JVM_MARKERS = ("OutOfMemoryError", "VirtualMachineError", "StackOverflowError")
 
 
 def _cgroup_memory_limit_mb() -> int | None:
@@ -208,6 +214,7 @@ class GhidraWorkerClient:
         self._proc: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
         self._staging_lock = asyncio.Lock()
+        self._closed = False
         self._req_seq = 0
         self._last_activity = 0.0
         self._idle_task: asyncio.Task[None] | None = None
@@ -217,6 +224,10 @@ class GhidraWorkerClient:
     @property
     def running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise GhidraError("Ghidra worker client is shut down")
 
     def _start_stderr_drain(self, proc: asyncio.subprocess.Process) -> None:
         self._stderr_tail.clear()
@@ -251,6 +262,7 @@ class GhidraWorkerClient:
             return
         if self._proc is not None:
             await self._kill_locked()
+            await checkpoint_if_cancelled()
         ghidra_dir = discover_ghidra_dir(self._ghidra_dir_override)
         env = {
             k: v
@@ -262,11 +274,12 @@ class GhidraWorkerClient:
         env["BENCH_GHIDRA_MAX_HEAP"] = self.max_heap
         env["PYTHONUNBUFFERED"] = "1"
 
+        cmd = [sys.executable, "-m", "bench_analysis_mcp.ghidra_worker"]
         if self.sandbox_ghidra:
             bwrap_bin = _require_bwrap()
             ws = canonical_workspace(self.workspace)
             ghidra_cache_dir = ensure_cache_dir(ws, _GHIDRA_CACHE_DIR.name)
-            bwrap_cmd = [
+            cmd = [
                 *build_ghidra_bwrap_args(
                     bwrap_bin,
                     ghidra_dir=ghidra_dir,
@@ -274,34 +287,32 @@ class GhidraWorkerClient:
                     env=env,
                 ),
                 "--",
-                sys.executable,
-                "-m",
-                "bench_analysis_mcp.ghidra_worker",
+                *cmd,
             ]
-            self._proc = await asyncio.create_subprocess_exec(
-                *bwrap_cmd,
+
+        async def start() -> None:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                # Own the whole group, including native decompiler children.
                 start_new_session=True,
                 limit=MAX_RESPONSE_BYTES,
                 env=env,
             )
-        else:
-            self._proc = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-m",
-                "bench_analysis_mcp.ghidra_worker",
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                # Own session so killing a timed-out/OOM worker also kills native decompiler children.
-                start_new_session=True,
-                limit=MAX_RESPONSE_BYTES,
-                env=env,
-            )
-        self._last_activity = time.monotonic()
-        self._start_stderr_drain(self._proc)
+            self._proc = proc
+            self._last_activity = time.monotonic()
+            self._start_stderr_drain(proc)
+
+        try:
+            # Once spawn is in flight, obtain the process handle before
+            # cancelling the request. asyncio's spawn cleanup kills only the leader.
+            await finish_owned(asyncio.create_task(start()))
+            await checkpoint_if_cancelled()
+        except asyncio.CancelledError:
+            await self._kill_locked()
+            raise
         self._ensure_idle_watcher()
 
     def _ensure_idle_watcher(self) -> None:
@@ -325,6 +336,8 @@ class GhidraWorkerClient:
         self._idle_task = asyncio.create_task(_watch_idle(), name="ghidra-worker-idle-watchdog")
 
     async def _send_locked(self, op: str, params: dict[str, Any], *, timeout_sec: float = 300.0) -> dict[str, Any]:
+        await checkpoint_if_cancelled()
+        self._require_open()
         req_id = self._req_seq + 1
         payload = encode_request(req_id, op, params)
         await self._ensure_started()
@@ -373,11 +386,9 @@ class GhidraWorkerClient:
 
         if not resp["ok"]:
             code, msg = resp["error_code"], resp["error"]
-            # Never reuse a JVM after OutOfMemoryError/VirtualMachineError: singletons and caches
-            # stay wedged near 100% heap, causing rapid cascading OOMs on even tiny inputs.
-            if any(marker in msg for marker in _FATAL_JVM_MARKERS):
+            if resp.get("worker_exiting") is True:
                 await self._kill_locked()
-            if code == "tool_input_error":
+            if code == ToolInputError.code:
                 raise ToolInputError(msg)
             if code == GhidraProgramNotLoaded.code:
                 raise GhidraProgramNotLoaded(msg)
@@ -413,33 +424,53 @@ class GhidraWorkerClient:
 
     async def _kill_locked(self) -> None:
         proc = self._proc
+        if proc is None:
+            return
         self._proc = None
+        await finish_owned(asyncio.create_task(self._retire_worker(proc)))
+
+    async def _retire_worker(self, proc: asyncio.subprocess.Process) -> None:
         try:
-            if proc is not None:
-                # Always signal the worker's process group even when proc.returncode is already set:
-                # surviving native decompiler children can otherwise hold stdout open and stall wait().
-                with suppress(ProcessLookupError, PermissionError, OSError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                if proc.returncode is None:
-                    with suppress(ProcessLookupError, PermissionError, OSError):
-                        proc.kill()
-                with suppress(OSError, TimeoutError):
-                    async with asyncio.timeout(5.0):
-                        await self._wait_for_worker(proc)
+            # Always signal the worker's process group even when proc.returncode is already set:
+            # surviving native decompiler children can otherwise hold stdout open and stall wait().
+            with suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            if proc.returncode is None:
+                with suppress(OSError):
+                    proc.kill()
+            with suppress(OSError, TimeoutError):
+                async with asyncio.timeout(5.0):
+                    await self._wait_for_worker(proc)
         finally:
             await self._stop_stderr_drain()
 
     async def shutdown(self) -> None:
-        async with self._lock:
-            task = self._idle_task
-            self._idle_task = None
-            if task is not None:
-                task.cancel()
+        """Close the client and retire its worker after any in-flight request."""
+        self._closed = True
+        # Lifespan shutdown can run inside a cancelled AnyIO scope.
+        with CancelScope(shield=True):
+            cancellation = None
             try:
-                await self._shutdown_locked()
-            finally:
+                # Keep our place behind the active request even if this
+                # shutdown task receives direct asyncio cancellation.
+                await finish_owned(asyncio.create_task(self._lock.acquire()))
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+            try:
+                task = self._idle_task
+                self._idle_task = None
                 if task is not None:
-                    await asyncio.gather(task, return_exceptions=True)
+                    task.cancel()
+                try:
+                    if cancellation is not None:
+                        await self._kill_locked()
+                        raise cancellation
+                    await self._shutdown_locked()
+                finally:
+                    if task is not None:
+                        await asyncio.gather(task, return_exceptions=True)
+            finally:
+                self._lock.release()
 
     def _load_known_from_disk_cache(self, program_id: str) -> _KnownProgram | None:
         match = _PROGRAM_ID_RE.fullmatch(program_id)
@@ -447,12 +478,9 @@ class GhidraWorkerClient:
             return None
         ws_resolved = canonical_workspace(self.workspace)
         cache_rel = _GHIDRA_CACHE_DIR.joinpath(*match.groups())
-        meta_rel = str(cache_rel / _META_FILENAME)
+        meta_rel = str(cache_rel / METADATA_FILENAME)
         try:
-            with open_workspace_ro(ws_resolved, meta_rel, max_bytes=_META_MAX_BYTES) as (fh, _, _):
-                raw = fh.read(_META_MAX_BYTES + 1)
-            if len(raw) > _META_MAX_BYTES:
-                return None
+            raw, _ = _read_workspace_bytes(ws_resolved, meta_rel, max_bytes=MAX_METADATA_BYTES)
             meta = decode_document(raw)
         except (OSError, ValueError, RecursionError, WorkspaceViolation):
             return None
@@ -477,46 +505,6 @@ class GhidraWorkerClient:
             base_address=base_address,
         )
 
-    def _save_known_metadata(self, known: _KnownProgram) -> None:
-        meta_path = Path(known.project_dir) / _META_FILENAME
-        tmp_path: Path | None = None
-        payload = json.dumps(
-            {
-                "program_id": known.program_id,
-                "rel_path": known.rel_path,
-                "language_id": known.language_id,
-                "base_address": known.base_address,
-            }
-        )
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", prefix="meta-tmp-", dir=meta_path.parent, delete=False
-            ) as fh:
-                tmp_path = Path(fh.name)
-                fh.write(payload)
-            tmp_path.replace(meta_path)
-        except OSError as exc:
-            if tmp_path is not None:
-                with suppress(OSError):
-                    tmp_path.unlink(missing_ok=True)
-            raise WorkspaceViolation(f"cannot save Ghidra project metadata: {exc}") from exc
-
-    async def _commit_metadata_locked(self, known: _KnownProgram) -> None:
-        pending = asyncio.get_running_loop().run_in_executor(None, self._save_known_metadata, known)
-        cancellation = None
-        while not pending.done():
-            try:
-                await asyncio.wait((pending,))
-            except asyncio.CancelledError as exc:
-                # Keep the request lock until replace() finishes, including
-                # when the caller cancels, so a newer save cannot overtake it.
-                cancellation = exc
-        if cancellation is not None:
-            if not pending.cancelled():
-                pending.exception()
-            raise cancellation
-        pending.result()
-
     @asynccontextmanager
     async def _stage_source(self, workspace: Path, path: str) -> AsyncIterator[tuple[Path, ArtifactFingerprint]]:
         await self._staging_lock.acquire()
@@ -534,6 +522,7 @@ class GhidraWorkerClient:
                 self._staging_lock.release()
 
         try:
+            self._require_open()
             if self.sandbox_ghidra:
                 stage_parent = ensure_cache_dir(workspace, _GHIDRA_CACHE_DIR.name, "staging")
                 staging = tempfile.TemporaryDirectory(prefix="in_", dir=stage_parent)
@@ -557,7 +546,7 @@ class GhidraWorkerClient:
         source: Path | None = None,
         *,
         force_reanalyze: bool = False,
-        include_summary: bool = True,
+        reopen_by_id: bool = False,
         analyze: bool = True,
         analysis_timeout_sec: int = DEFAULT_ANALYSIS_TIMEOUT_SEC,
     ) -> dict[str, Any]:
@@ -574,7 +563,7 @@ class GhidraWorkerClient:
                 "language_id": known.language_id,
                 "base_address": known.base_address,
                 "force_reanalyze": force_reanalyze,
-                "include_summary": include_summary,
+                "reopen_by_id": reopen_by_id,
                 "analyze": analyze,
                 "analysis_timeout_sec": analysis_timeout_sec,
             },
@@ -585,6 +574,7 @@ class GhidraWorkerClient:
         self, op: str, params: dict[str, Any], *, timeout_sec: float = 60.0
     ) -> dict[str, Any]:
         async with self._lock:
+            self._require_open()
             if self.running:
                 try:
                     return await self._send_locked(op, params, timeout_sec=timeout_sec)
@@ -596,7 +586,7 @@ class GhidraWorkerClient:
             if known is None:
                 raise ToolInputError(f"unknown program_id {program_id!r}; call re_open_binary(path=...) first")
             # Query reopens should never kick off surprise auto-analysis on unanalyzed imports.
-            res = await self._open_program_locked(known, include_summary=False, analyze=False)
+            res = await self._open_program_locked(known, reopen_by_id=True, analyze=False)
             if res.get("needs_source"):
                 raise ToolInputError(f"saved project {program_id!r} is missing; reopen the source binary")
             return await self._send_locked(op, params, timeout_sec=timeout_sec)
@@ -617,6 +607,7 @@ class GhidraWorkerClient:
         analyze: bool = True,
         analysis_timeout_sec: int = DEFAULT_ANALYSIS_TIMEOUT_SEC,
     ) -> dict[str, Any]:
+        self._require_open()
         if type(analyze) is not bool:
             raise ToolInputError("analyze must be a boolean")
         if (
@@ -639,24 +630,22 @@ class GhidraWorkerClient:
             async with self._lock:
                 res = await self._open_program_locked(known, **open_options)
                 if not res.get("needs_source"):
-                    await self._commit_metadata_locked(known)
                     return res
 
         async with self._stage_source(workspace, path if known is None else known.rel_path) as (snapshot, source):
+            self._require_open()
             if known is None:
                 known = _describe_program(workspace, source, lang, base)
             elif source.sha256 != known.program_id.partition("_")[0]:
                 raise WorkspaceViolation(f"file {known.rel_path!r} changed before Ghidra import")
             await asyncio.to_thread(_ensure_project_dir, workspace, known)
             async with self._lock:
-                res = await self._open_program_locked(
+                return await self._open_program_locked(
                     known,
                     snapshot,
                     force_reanalyze=force_reanalyze,
                     **open_options,
                 )
-                await self._commit_metadata_locked(known)
-                return res
 
     async def list_functions(
         self,
@@ -786,7 +775,7 @@ class GhidraWorkerClient:
         self,
         program_id: str,
         name: str,
-        fields: list[dict[str, Any]],
+        fields: list[StructureField],
         *,
         category: str = "/bench",
         packing: bool = True,
@@ -810,7 +799,7 @@ class GhidraWorkerClient:
         address_or_name: str,
         *,
         return_type: str | None = None,
-        parameters: list[dict[str, Any]] | None = None,
+        parameters: list[FunctionParameter] | None = None,
         calling_convention: str | None = None,
         local_renames: dict[str, str] | None = None,
     ) -> dict[str, Any]:

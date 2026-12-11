@@ -199,9 +199,10 @@ use a `device_class: uart` row with a tty for serial calls, not the CH347 USB al
   Missing scripts, an unsupported CH347 selector dialect, a missing native
   reset hook, or an unavailable sandbox refuse the call without latching
   writes. There is no unsandboxed fallback. Live target sessions execute the
-  qualified file through a pinned descriptor; this does not freeze installed
-  scripts or libraries. Adapter-only probing does not require qualification.
-  Live target operations require both dispatch and completion receipts.
+  qualified file through a pinned descriptor and recheck the selected target
+  script and scripts-root identity. Keep transitive scripts and runtime libraries
+  operator-controlled. Adapter-only probing does not require qualification.
+  Live target operations require ordered dispatch and completion receipts on stdout.
   Incomplete or conflicting evidence leaves the target state unknown and
   latches writes.
 - `spispeed` takes only `60M 30M 15M 7.5M 3.75M 1.875M 937.5K 468.75K`.
@@ -348,10 +349,10 @@ Historical measurements are in [the multibus qualification record](docs/isolated
 - Write tools are **not registered** when their capability is off; they are
   absent from `tools/list`. Driver functions also check the policy, so a direct
   Python call fails with `WriteNotPermittedError`.
-- One server process owns a workspace: the audit log is exclusively locked, so a
-  second process fails startup rather than racing writes. Stdio replays the
-  ledger on a worker before serving requests and joins in-flight workers before
-  releasing the ledger on shutdown.
+- One server process owns a workspace. Exclusive locks on the workspace directory
+  and audit ledger prevent another server from taking ownership even if the
+  audit file or directory is replaced. Stdio replays on a worker before serving
+  and joins in-flight workers before releasing both locks on shutdown.
   A latched ledger rejects gated requests before discovery or image staging;
   passive diagnostics remain available. An early admission check never
   replaces the durable `started` record under the device lock.
@@ -385,6 +386,7 @@ Historical measurements are in [the multibus qualification record](docs/isolated
   one-time restart with `--resolve-indeterminate` or
   `HWBENCH_RESOLVE_INDETERMINATE=1`. Remove the switch afterward, or pass
   `--no-resolve-indeterminate` to override a stale environment setting.
+  Reopening the same embedded server's transport does not acknowledge new records.
   Keep the same workspace for recovery.
   Storage failures stop further admissions. `list_hardware` distinguishes configured
   policy (`writes_enabled`, `write_capabilities`) from audit admission
@@ -422,12 +424,13 @@ Historical measurements are in [the multibus qualification record](docs/isolated
   or matching bytes alone do not establish the erased value; all other parts or
   ECC/OOB/OTP regions are refused.
 - The audit directory cannot be a symlink. Capture and transmit logs are
-  created exclusively in an existing server-owned `0700` workspace.
-  Before returning a log path, the server checks the flushed file's size,
-  owner, private mode and single link, and that its name still resolves in
-  the pinned workspace.
-  UART capture verifies both files in the same pinned directory before returning
-  `raw_path` (whose bytes match `sha256`) and `preview_log_path`.
+  staged privately in an existing server-owned `0700` workspace, verified
+  against their expected SHA-256 bytes before exclusive durable publication,
+  and rechecked for owner, private `0600` mode, single link, and pinned
+  workspace binding before returning a log path.
+  For UART capture, raw bytes are verified and published before preview
+  generation; if preview publication fails, the completed raw capture is
+  retained.
   Generated artifact names include a UTC timestamp and a UUID suffix.
   An explicit destination name is never changed or overwritten.
   Workspace and dump directories are provisioned at startup, not repaired
@@ -455,8 +458,9 @@ Historical measurements are in [the multibus qualification record](docs/isolated
   a missing status is reported as unknown, never as success.
   If recovery also reports an error, the error includes that detail and
   distinguishes a collected exit status from unconfirmed termination.
-  After timeout cleanup succeeds, truncated or unreadable diagnostics are
-  noted without replacing the timeout result.
+  After timeout or output overflow, drain both pipes during SIGTERM grace
+  so the backend can finish cleanup even when diagnostics exceed the budget.
+  Truncated or unreadable diagnostics are noted without replacing the timeout result.
 - Adapter locks are shared across workspaces for processes running as the same
   OS user with the same `/tmp` mount. Use a dedicated account for a shared
   bench; separate users or private container mounts are not coordinated.

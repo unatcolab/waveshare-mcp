@@ -11,14 +11,15 @@ from pathlib import Path
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8745
+AUTH_TOKEN_MAX_LENGTH = 512
 
 
 @dataclass(frozen=True)
 class McpCommandSpec:
     command: str
-    args: tuple[str, ...]
+    args: tuple[str, ...] = field(repr=False)
     cwd: Path | None
-    env: dict[str, str]
+    env: dict[str, str] = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -44,8 +45,22 @@ class PanelConfig:
     resolve_indeterminate: bool | None = None
     extra_env: dict[str, str] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if self.auth_token is not None:
+            if len(self.auth_token) > AUTH_TOKEN_MAX_LENGTH:
+                raise ValueError(f"auth_token must be at most {AUTH_TOKEN_MAX_LENGTH} characters")
+            if "\r" in self.auth_token or "\n" in self.auth_token:
+                raise ValueError("auth_token must not contain line breaks")
+            try:
+                self.auth_token.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError("auth_token must be valid UTF-8") from exc
+
     def resolve_mcp_command(self, *, allow_resolve_indeterminate: bool = True) -> McpCommandSpec | None:
         """Resolve the exact stdio command for launching waveshare-bench-mcp."""
+        if self.observe_only:
+            return None
+
         env = os.environ.copy()
         env.update(self.extra_env)
         env.pop("BENCH_PANEL_AUTH_TOKEN", None)
@@ -71,79 +86,7 @@ class PanelConfig:
         elif self.resolve_indeterminate is False:
             cli_flags.append("--no-resolve-indeterminate")
 
-        # 1. Explicit custom command override
-        if self.mcp_cmd:
-            parts = shlex.split(self.mcp_cmd)
-            if not parts:
-                return None
-            return McpCommandSpec(
-                command=parts[0],
-                args=(*parts[1:], *cli_flags),
-                cwd=self.mcp_dir,
-                env=env,
-            )
-
-        # 2. Explicit or auto-discovered --mcp-dir checkout folder
-        candidate_dirs: list[Path] = []
-        if self.mcp_dir is not None:
-            candidate_dirs.append(self.mcp_dir)
-            candidate_dirs.append(self.mcp_dir / "FastMCP")
-        else:
-            env_dir = os.environ.get("BENCH_PANEL_MCP_DIR")
-            if env_dir:
-                p = Path(env_dir).expanduser()
-                candidate_dirs.append(p)
-                candidate_dirs.append(p / "FastMCP")
-            # Sibling FastMCP/ directory inside the hardware-decomp repository
-            repo_sibling = Path(__file__).resolve().parents[4] / "FastMCP"
-            candidate_dirs.extend(
-                [
-                    repo_sibling,
-                    Path.cwd().parent / "FastMCP",
-                    Path.cwd() / "FastMCP",
-                    Path.home() / "hardware-decomp" / "FastMCP",
-                ]
-            )
-
-        for directory in candidate_dirs:
-            directory = directory.absolute()
-            if not directory.is_dir():
-                continue
-            venv_bin = directory / ".venv" / "bin" / "waveshare-bench-mcp"
-            if venv_bin.is_file() and os.access(venv_bin, os.X_OK):
-                return McpCommandSpec(
-                    command=str(venv_bin),
-                    args=tuple(cli_flags),
-                    cwd=directory,
-                    env=env,
-                )
-            if (directory / "pyproject.toml").is_file() and (uv_bin := shutil.which("uv")):
-                return McpCommandSpec(
-                    command=os.path.abspath(uv_bin),
-                    args=("run", "--locked", "--directory", str(directory), "waveshare-bench-mcp", *cli_flags),
-                    cwd=directory,
-                    env=env,
-                )
-            venv_python = directory / ".venv" / "bin" / "python"
-            if venv_python.is_file() and os.access(venv_python, os.X_OK) and (directory / "src").is_dir():
-                return McpCommandSpec(
-                    command=str(venv_python),
-                    args=("-m", "waveshare_bench_mcp", *cli_flags),
-                    cwd=directory,
-                    env=env,
-                )
-
-        # 3. Binary on PATH
-        on_path = shutil.which("waveshare-bench-mcp")
-        if on_path:
-            return McpCommandSpec(
-                command=on_path,
-                args=tuple(cli_flags),
-                cwd=None,
-                env=env,
-            )
-
-        return None
+        return _resolve_provider("waveshare-bench-mcp", "FastMCP", self.mcp_cmd, self.mcp_dir, cli_flags, env)
 
     def resolve_analysis_command(self) -> McpCommandSpec | None:
         """Resolve the stdio command for the unprivileged bench-analysis-mcp companion."""
@@ -160,85 +103,75 @@ class PanelConfig:
         if self.sandbox_ghidra:
             cli_flags.append("--sandbox-ghidra")
 
-        if self.analysis_cmd:
-            parts = shlex.split(self.analysis_cmd)
-            if not parts:
-                return None
+        return _resolve_provider(
+            "bench-analysis-mcp", "analysis-mcp", self.analysis_cmd, self.analysis_dir, cli_flags, env,
+        )
+
+
+def _resolve_provider(
+    executable: str,
+    project: str,
+    command: str | None,
+    checkout: Path | None,
+    flags: list[str],
+    env: dict[str, str],
+) -> McpCommandSpec | None:
+    if command is not None:
+        parts = shlex.split(command)
+        if not parts:
+            return None
+        return McpCommandSpec(parts[0], (*parts[1:], *flags), checkout, env)
+
+    if checkout is not None:
+        candidates = (checkout / project, checkout)
+    else:
+        cwd = Path.cwd()
+        candidates = (
+            Path(__file__).resolve().parents[4] / project,
+            cwd.parent / project,
+            cwd / project,
+            Path.home() / "hardware-decomp" / project,
+        )
+
+    args = tuple(flags)
+    for directory in candidates:
+        directory = directory.absolute()
+        venv = directory / ".venv"
+        binary = venv / "bin" / executable
+        if binary.is_file() and os.access(binary, os.X_OK):
+            return McpCommandSpec(str(binary), args, directory, env)
+        if (directory / "pyproject.toml").is_file() and (uv := shutil.which("uv")):
+            env["UV_PROJECT_ENVIRONMENT"] = str(venv)
+            # After syncing, run this checkout's entry point, not a same-named PATH executable.
             return McpCommandSpec(
-                command=parts[0],
-                args=(*parts[1:], *cli_flags),
-                cwd=self.analysis_dir,
-                env=env,
+                os.path.abspath(uv),
+                ("run", "--locked", "--directory", str(directory), str(binary), *args),
+                directory,
+                env,
             )
 
-        candidate_dirs: list[Path] = []
-        if self.analysis_dir is not None:
-            candidate_dirs.append(self.analysis_dir)
-            candidate_dirs.append(self.analysis_dir / "analysis-mcp")
-        else:
-            env_dir = os.environ.get("BENCH_PANEL_ANALYSIS_DIR")
-            if env_dir:
-                p = Path(env_dir).expanduser()
-                candidate_dirs.append(p)
-                candidate_dirs.append(p / "analysis-mcp")
-            repo_sibling = Path(__file__).resolve().parents[4] / "analysis-mcp"
-            candidate_dirs.extend(
-                [
-                    repo_sibling,
-                    Path.cwd().parent / "analysis-mcp",
-                    Path.cwd() / "analysis-mcp",
-                    Path.home() / "hardware-decomp" / "analysis-mcp",
-                ]
-            )
-
-        for directory in candidate_dirs:
-            directory = directory.absolute()
-            if not directory.is_dir():
-                continue
-            venv_bin = directory / ".venv" / "bin" / "bench-analysis-mcp"
-            if venv_bin.is_file() and os.access(venv_bin, os.X_OK):
-                return McpCommandSpec(
-                    command=str(venv_bin),
-                    args=tuple(cli_flags),
-                    cwd=directory,
-                    env=env,
-                )
-            if (directory / "pyproject.toml").is_file() and (uv_bin := shutil.which("uv")):
-                return McpCommandSpec(
-                    command=os.path.abspath(uv_bin),
-                    args=("run", "--locked", "--directory", str(directory), "bench-analysis-mcp", *cli_flags),
-                    cwd=directory,
-                    env=env,
-                )
-            venv_python = directory / ".venv" / "bin" / "python"
-            if venv_python.is_file() and os.access(venv_python, os.X_OK) and (directory / "src").is_dir():
-                return McpCommandSpec(
-                    command=str(venv_python),
-                    args=("-m", "bench_analysis_mcp", *cli_flags),
-                    cwd=directory,
-                    env=env,
-                )
-
-        on_path = shutil.which("bench-analysis-mcp")
-        if on_path:
-            return McpCommandSpec(
-                command=on_path,
-                args=tuple(cli_flags),
-                cwd=None,
-                env=env,
-            )
-
-        return None
+    if checkout is None and (on_path := shutil.which(executable)):
+        return McpCommandSpec(os.path.abspath(on_path), args, None, env)
+    return None
 
 
-def _env_default_port() -> int:
-    raw = (os.environ.get("BENCH_PANEL_PORT") or "").strip()
-    if not raw:
-        return DEFAULT_PORT
-    try:
-        return int(raw)
-    except ValueError:
-        return DEFAULT_PORT
+def _provider_selection(
+    parser: argparse.ArgumentParser, provider: str, command: str | None, directory: str | None,
+) -> tuple[str | None, Path | None]:
+    if command is None and directory is None:
+        prefix = f"BENCH_PANEL_{provider.upper()}"
+        command = os.environ.get(f"{prefix}_CMD") or None
+        directory = os.environ.get(f"{prefix}_DIR") or None
+    if command is not None:
+        try:
+            parts = shlex.split(command)
+            if not parts or not parts[0]:
+                parser.error(f"--{provider}-cmd must contain an executable")
+        except ValueError as exc:
+            parser.error(f"Invalid --{provider}-cmd: {exc}")
+    if directory == "":
+        parser.error(f"--{provider}-dir must not be empty")
+    return command, Path(directory).expanduser().resolve() if directory is not None else None
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -255,7 +188,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--port",
         type=int,
-        default=_env_default_port(),
+        default=(os.environ.get("BENCH_PANEL_PORT") or "").strip() or DEFAULT_PORT,
         help=f"Listen port (default: {DEFAULT_PORT})",
     )
     parser.add_argument(
@@ -270,23 +203,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mcp-dir",
-        default=os.environ.get("BENCH_PANEL_MCP_DIR"),
         help="Path to permanent hardware-decomp (or FastMCP/) checkout directory",
     )
     parser.add_argument(
         "--mcp-cmd",
-        default=os.environ.get("BENCH_PANEL_MCP_CMD"),
-        help="Explicit command to launch waveshare-bench-mcp (overrides --mcp-dir)",
+        help="Explicit waveshare-bench-mcp command (use --mcp-dir to set its working directory)",
     )
     parser.add_argument(
         "--analysis-dir",
-        default=os.environ.get("BENCH_PANEL_ANALYSIS_DIR"),
         help="Path to analysis-mcp checkout directory",
     )
     parser.add_argument(
         "--analysis-cmd",
-        default=os.environ.get("BENCH_PANEL_ANALYSIS_CMD"),
-        help="Explicit command to launch bench-analysis-mcp (overrides --analysis-dir)",
+        help="Explicit bench-analysis-mcp command (use --analysis-dir to set its working directory)",
     )
     parser.add_argument(
         "--disable-analysis",
@@ -389,8 +318,13 @@ def parse_config(argv: list[str] | None = None) -> PanelConfig:
     # workspace or device symlink here would hide it from that validation.
     workspace = Path(ns.workspace).expanduser().absolute()
     devices = Path(ns.devices).expanduser().absolute() if ns.devices else None
-    mcp_dir = Path(ns.mcp_dir).expanduser().resolve() if ns.mcp_dir else None
-    analysis_dir = Path(ns.analysis_dir).expanduser().resolve() if ns.analysis_dir else None
+    mcp_cmd, mcp_dir = (
+        (None, None) if ns.observe_only else _provider_selection(parser, "mcp", ns.mcp_cmd, ns.mcp_dir)
+    )
+    analysis_cmd, analysis_dir = (
+        (None, None) if ns.disable_analysis
+        else _provider_selection(parser, "analysis", ns.analysis_cmd, ns.analysis_dir)
+    )
     allowed_hosts = tuple(
         host.strip().lower()
         for host in (ns.allowed_hosts or "").split(",")
@@ -402,9 +336,9 @@ def parse_config(argv: list[str] | None = None) -> PanelConfig:
         workspace=workspace,
         devices=devices,
         mcp_dir=mcp_dir,
-        mcp_cmd=ns.mcp_cmd,
+        mcp_cmd=mcp_cmd,
         analysis_dir=analysis_dir,
-        analysis_cmd=ns.analysis_cmd,
+        analysis_cmd=analysis_cmd,
         disable_analysis=bool(ns.disable_analysis),
         sandbox_ghidra=bool(ns.sandbox_ghidra),
         copilot_gate=bool(ns.copilot_gate),

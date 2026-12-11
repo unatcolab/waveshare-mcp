@@ -1,6 +1,7 @@
 import type {
   ArtifactsResponse,
   AuditSnapshot,
+  AuditTransactionDetail,
   BinaryDiffResponse,
   CanLogDiffResponse,
   CanLogPageResponse,
@@ -24,6 +25,23 @@ export const WORKBENCH_TABS: ReadonlyArray<{ id: TabId; label: string; key: stri
   { id: 'audit', label: 'Audit Ledger', key: '8', detail: 'Tab · live write_audit.jsonl transaction timeline' },
 ];
 
+function formatValidationDetail(details: unknown[]): string {
+  return details.flatMap((detail) => {
+    if (typeof detail !== 'object' || detail === null) return [];
+    const { loc, msg } = detail as { loc?: unknown; msg?: unknown };
+    if (typeof msg !== 'string' || !msg) return [];
+    const location = Array.isArray(loc)
+      ? loc.slice(1).filter((part) => typeof part === 'string' || typeof part === 'number').join('.')
+      : '';
+    return location ? `${location}: ${msg}` : msg;
+  }).join('; ');
+}
+
+export function httpStatus(error: unknown): number | undefined {
+  if (typeof error === 'object' && error !== null && 'status' in error &&
+    typeof error.status === 'number') return error.status;
+}
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
@@ -35,25 +53,26 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
     try {
       data = JSON.parse(text);
     } catch {
-      data = { ok: false, error_code: 'http_error', message: text };
+      data = { message: text };
     }
   }
   if (!res.ok) {
     const obj = (typeof data === 'object' && data !== null ? data : {}) as Record<string, unknown>;
-    const err = new Error(String(obj.message || obj.detail || `HTTP ${res.status}`)) as Error & {
-      status?: number;
-      error_code?: string;
-    };
+    const detail = Array.isArray(obj.detail) ? formatValidationDetail(obj.detail) : obj.detail;
+    const message = (typeof obj.message === 'string' && obj.message) ||
+      (typeof detail === 'string' && detail) || `HTTP ${res.status}`;
+    const err = new Error(message) as Error & { status: number; error_code: string };
     err.status = res.status;
-    err.error_code = String(obj.error_code || (res.status === 401 ? 'auth_required' : 'http_error'));
+    err.error_code = (typeof obj.error_code === 'string' && obj.error_code) ||
+      (res.status === 422 ? 'validation_error' : res.status === 401 ? 'auth_required' : 'http_error');
     throw err;
   }
   return data as T;
 }
 
 export const api = {
-  authStatus(): Promise<{ auth_required: boolean; authenticated: boolean }> {
-    return jsonFetch('/api/auth/status');
+  authStatus(signal?: AbortSignal): Promise<{ auth_required: boolean; authenticated: boolean }> {
+    return jsonFetch('/api/auth/status', { signal });
   },
 
   login(token: string): Promise<{ ok: boolean }> {
@@ -100,28 +119,51 @@ export const api = {
     return jsonFetch('/api/artifacts');
   },
 
-  getHexSlice(path: string, offset = 0, length = 4096): Promise<HexSliceResponse> {
+  getHexSlice(
+    path: string,
+    offset = 0,
+    length = 4096,
+    revision?: string,
+    signal?: AbortSignal,
+  ): Promise<HexSliceResponse> {
     const qs = new URLSearchParams({
       path,
       offset: String(offset),
       length: String(length),
     });
-    return jsonFetch(`/api/artifacts/hex?${qs}`);
+    if (revision) qs.set('revision', revision);
+    return jsonFetch(`/api/artifacts/hex?${qs}`, signal ? { signal } : undefined);
   },
 
-  searchStrings(path: string, query = '', minLen = 4, limit = 200): Promise<StringsResponse> {
+  searchStrings(
+    path: string,
+    query = '',
+    minLen = 4,
+    limit = 200,
+    revision?: string,
+    signal?: AbortSignal,
+  ): Promise<StringsResponse> {
     const qs = new URLSearchParams({
       path,
       q: query,
       min_len: String(minLen),
       limit: String(limit),
     });
-    return jsonFetch(`/api/artifacts/strings?${qs}`);
+    if (revision) qs.set('revision', revision);
+    return jsonFetch(`/api/artifacts/strings?${qs}`, signal ? { signal } : undefined);
   },
 
   getCanLog(
     path: string,
-    opts: { offset?: number; limit?: number; arb_id?: string; data_q?: string; dbc?: string } = {},
+    opts: {
+      offset?: number;
+      limit?: number;
+      arb_id?: string;
+      data_q?: string;
+      dbc?: string;
+      revision?: string;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<CanLogPageResponse> {
     const qs = new URLSearchParams({ path });
     if (opts.offset !== undefined) qs.set('offset', String(opts.offset));
@@ -129,7 +171,8 @@ export const api = {
     if (opts.arb_id) qs.set('arb_id', opts.arb_id);
     if (opts.data_q) qs.set('data_q', opts.data_q);
     if (opts.dbc) qs.set('dbc', opts.dbc);
-    return jsonFetch(`/api/artifacts/can?${qs}`);
+    if (opts.revision) qs.set('revision', opts.revision);
+    return jsonFetch(`/api/artifacts/can?${qs}`, opts.signal ? { signal: opts.signal } : undefined);
   },
 
   async uploadArtifact(file: File): Promise<{ ok: boolean; artifact: { path: string; size_bytes: number; sha256: string } }> {
@@ -148,29 +191,30 @@ export const api = {
   diffBinaries(
     pathA: string,
     pathB: string,
-    opts: { max_regions?: number; pad_byte?: number | null } = {},
+    opts: { max_regions?: number; pad_byte?: number | null; signal?: AbortSignal } = {},
   ): Promise<BinaryDiffResponse> {
     const qs = new URLSearchParams({ path_a: pathA, path_b: pathB });
     if (opts.max_regions !== undefined) qs.set('max_regions', String(opts.max_regions));
     if (opts.pad_byte !== undefined && opts.pad_byte !== null) qs.set('pad_byte', String(opts.pad_byte));
-    return jsonFetch(`/api/artifacts/diff?${qs}`);
+    return jsonFetch(`/api/artifacts/diff?${qs}`, opts.signal ? { signal: opts.signal } : undefined);
   },
 
   getHexDiffSlice(
     pathA: string,
     pathB: string,
-    opts: { offset?: number; length?: number; pad_byte?: number | null } = {},
+    opts: { offset?: number; length?: number; pad_byte?: number | null; revision?: string; signal?: AbortSignal } = {},
   ): Promise<HexDiffSliceResponse> {
     const qs = new URLSearchParams({ path_a: pathA, path_b: pathB });
     if (opts.offset !== undefined) qs.set('offset', String(opts.offset));
     if (opts.length !== undefined) qs.set('length', String(opts.length));
     if (opts.pad_byte !== undefined && opts.pad_byte !== null) qs.set('pad_byte', String(opts.pad_byte));
-    return jsonFetch(`/api/artifacts/hex_diff?${qs}`);
+    if (opts.revision) qs.set('revision', opts.revision);
+    return jsonFetch(`/api/artifacts/hex_diff?${qs}`, opts.signal ? { signal: opts.signal } : undefined);
   },
 
-  diffCanLogs(baseline: string, action: string): Promise<CanLogDiffResponse> {
+  diffCanLogs(baseline: string, action: string, signal?: AbortSignal): Promise<CanLogDiffResponse> {
     const qs = new URLSearchParams({ baseline, action });
-    return jsonFetch(`/api/artifacts/can/diff?${qs}`);
+    return jsonFetch(`/api/artifacts/can/diff?${qs}`, signal ? { signal } : undefined);
   },
 
   decideApproval(
@@ -189,8 +233,13 @@ export const api = {
     return `/api/session/report?download=${download ? 'true' : 'false'}`;
   },
 
-  getAudit(): Promise<AuditSnapshot> {
-    return jsonFetch('/api/audit');
+  getAudit(offset: number, phase: string, q: string): Promise<AuditSnapshot> {
+    const qs = new URLSearchParams({ offset: String(offset), phase, q });
+    return jsonFetch(`/api/audit?${qs}`);
+  },
+
+  getAuditTransaction(id: string, signal: AbortSignal): Promise<AuditTransactionDetail> {
+    return jsonFetch(`/api/audit/${encodeURIComponent(id)}`, { signal });
   },
 };
 
@@ -246,6 +295,7 @@ export function formatTime(iso: string | null | undefined): string {
   if (!iso) return '—';
   try {
     const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
     return d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
   } catch {
     return iso;

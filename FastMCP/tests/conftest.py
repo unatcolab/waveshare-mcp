@@ -7,6 +7,7 @@ import pytest
 
 from waveshare_bench_mcp.audit import AuditLog
 from waveshare_bench_mcp.drivers.discovery import DetectedDevice, DetectedDevices, DeviceSpec
+from waveshare_bench_mcp.drivers.openocd_reader import OpenOcdRequest, QualifiedOpenOcd, _TargetScript
 from waveshare_bench_mcp.safety import PinnedArtifact, stage_file
 from waveshare_bench_mcp.server import BenchContext
 from waveshare_bench_mcp.settings import CAPABILITIES, Settings, WritePolicy
@@ -28,6 +29,22 @@ def make_settings(tmp_path: Path, policy: WritePolicy | None = None) -> Settings
         workspace=tmp_path / "workspace",
         devices_path=DEVICES,
         policy=policy or read_only_policy(),
+    )
+
+
+def make_qualified_openocd(
+    executable: Path, request: OpenOcdRequest, *, text: str = "", scripts: Path | None = None
+) -> QualifiedOpenOcd:
+    assert request.target_cfg is not None
+    if scripts is None:
+        scripts = executable.parent / "fixture-scripts"
+        profile = scripts / request.target_cfg
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        if not profile.exists():
+            profile.touch()
+    return QualifiedOpenOcd(
+        executable=str(executable), config_text=text, request=request, executable_stat=executable.stat(),
+        target_script=_TargetScript.capture(request.target_cfg, scripts),
     )
 
 

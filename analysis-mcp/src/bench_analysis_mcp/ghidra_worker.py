@@ -11,7 +11,6 @@ import fcntl
 import gc
 import os
 import re
-import shutil
 import struct
 import sys
 from collections import OrderedDict
@@ -22,16 +21,23 @@ from heapq import nsmallest
 from itertools import chain, islice
 from operator import itemgetter
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, BinaryIO, TypeVar
 
-from .errors import GhidraProgramNotLoaded
-from .ghidra_protocol import MAX_REQUEST_BYTES, decode_document, encode_response
+from .errors import GhidraError, GhidraProgramNotLoaded, ToolInputError
+from .ghidra_cache import publish_project_metadata, rmtree_dir_fd
+from .ghidra_protocol import (
+    MAX_REQUEST_BYTES,
+    MAX_SIGNATURE_ITEMS,
+    MAX_STRUCT_FIELDS,
+    MAX_STRUCT_OFFSET,
+    decode_document,
+    encode_response,
+)
 
 # Cap concurrent resident ProgramDB instances at 2: keeping 4 large firmware images open
 # inside a single JVM starves analysis heap, while evicted programs reopen from disk cache fast.
 DEFAULT_MAX_OPEN_PROGRAMS = 2
 _LARGE_BINARY_FAST_ANALYSIS_BYTES = 8 * 1024 * 1024
-_FATAL_JVM_MARKERS = ("OutOfMemoryError", "VirtualMachineError", "StackOverflowError")
 _ADDRESS_OFFSET_RE = re.compile(r"(?:0[xX])?([0-9a-fA-F]{1,16})(?:\.([0-9a-fA-F]{1,3}))?")
 _SEGMENTED_OFFSET_RE = re.compile(r"(?:0[xX])?[0-9a-fA-F]{1,4}:(?:0[xX])?[0-9a-fA-F]{1,4}")
 _OFFSET_MASK = (1 << 64) - 1
@@ -43,8 +49,6 @@ _MAX_DECOMPILE_C_CHARS = 2 * 1024 * 1024
 _MAX_READ_MEMORY_BYTES = 4096
 _MAX_SEARCH_PATTERN_BYTES = 64
 _MAX_ANALYZE_RANGE_BYTES = 4 * 1024 * 1024
-_MAX_STRUCT_FIELDS = 256
-_MAX_STRUCT_OFFSET = 0x100000
 _MAX_ARRAY_ELEMENTS = 65536
 _C_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _ARRAY_TYPE_RE = re.compile(r"^(.*)\[(\d+)\]$")
@@ -99,9 +103,18 @@ def _reverse_page_bounds(total: int, offset: int, limit: int) -> tuple[int, int]
     return max(0, end - limit), end
 
 
-def _discard_project(location: Path) -> None:
+def _discard_project(name: str, dir_fd: int) -> None:
     with suppress(OSError):
-        shutil.rmtree(location)
+        rmtree_dir_fd(dir_fd, name)
+
+
+def _require_project_binding(project_dir: Path, dir_fd: int) -> None:
+    try:
+        if os.path.samestat(project_dir.lstat(), os.fstat(dir_fd)):
+            return
+    except FileNotFoundError:
+        pass
+    raise GhidraError("Ghidra project directory changed during open")
 
 
 def _dispose_program_handles(project: Any, program: Any, decomp: Any = None) -> None:
@@ -134,10 +147,36 @@ def _reclaim_jvm_memory() -> None:
             System.gc()
 
 
-def _is_fatal_jvm_error(exc: BaseException) -> bool:
-    name = type(exc).__name__
-    msg = str(exc)
-    return any(marker in name or marker in msg for marker in _FATAL_JVM_MARKERS)
+def _is_fatal_worker_error(exc: BaseException) -> bool:
+    stack: list[Any] = [exc]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, MemoryError) or any(
+            cls.__name__ == "java.lang.VirtualMachineError" for cls in type(current).__mro__
+        ):
+            return True
+        # Inspect Python and Java exception chains by type, not message text that can include arbitrary symbols.
+        cause = getattr(current, "__cause__", None)
+        if cause is not None:
+            stack.append(cause)
+        context = getattr(current, "__context__", None)
+        if context is not None:
+            stack.append(context)
+        if hasattr(current, "getCause"):
+            with suppress(Exception):
+                java_cause = current.getCause()
+                if java_cause is not None:
+                    stack.append(java_cause)
+        if hasattr(current, "getSuppressed"):
+            with suppress(Exception):
+                for suppressed in current.getSuppressed() or ():
+                    if suppressed is not None:
+                        stack.append(suppressed)
+    return False
 
 
 def _open_cached_project(GhidraProject: Any, active: Path) -> Any:
@@ -190,6 +229,17 @@ def _set_analysis_timed_out_option(program: Any, timed_out: bool) -> None:
         ok = True
     finally:
         program.endTransaction(tx, ok)
+
+
+def _save_program(project: Any, program: Any) -> None:
+    # GhidraProject owns the outer transaction. save() closes it and starts a new
+    # one, but doesn't report an abort caused by an inner transaction.
+    transaction = program.getCurrentTransactionInfo()
+    if transaction is None:
+        raise GhidraError("Ghidra project has no transaction to save")
+    project.save(program)
+    if transaction.getStatus().name() != "COMMITTED":
+        raise GhidraError("Ghidra project transaction was not committed")
 
 
 def _parse_hex_pattern(pattern_hex: str) -> tuple[bytes, bytes, str]:
@@ -246,7 +296,9 @@ def _format_hex_dump(base_offset: int, raw: bytes) -> list[str]:
 
 
 def _is_name_input_exception(exc: BaseException) -> bool:
-    return type(exc).__name__ in ("InvalidInputException", "DuplicateNameException")
+    from ghidra.util.exception import DuplicateNameException, InvalidInputException
+
+    return isinstance(exc, (DuplicateNameException, InvalidInputException))
 
 
 @dataclass
@@ -357,27 +409,27 @@ class _WorkerState:
         fn: Callable[[], _T],
         *,
         invalidate_functions: bool = False,
-        flush_decomp: bool = True,
     ) -> _T:
-        """Run a ProgramDB mutation transaction, flush decompiler caches, and persist atomically."""
-        tx = loaded.program.startTransaction(tx_name)
-        ok = False
+        """Persist a mutation or discard the resident program and its caches."""
+        program = loaded.program
         try:
-            result = fn()
-            ok = True
-        finally:
-            loaded.program.endTransaction(tx, ok)
-        if invalidate_functions:
-            loaded._function_count = None
-        if flush_decomp:
-            self._flush_decompiler(loaded)
-        try:
-            loaded.project.save(loaded.program)
-        except Exception:
-            # Never serve dirty, unsaved ProgramDB state on subsequent requests.
+            tx = program.startTransaction(tx_name)
+            ok = False
+            try:
+                result = fn()
+                ok = True
+            finally:
+                program.endTransaction(tx, ok)
+            _save_program(loaded.project, program)
+        except BaseException:
+            # Ending a failed inner transaction doesn't roll back until the
+            # outer transaction ends. Close without saving before serving again.
             with suppress(Exception):
                 self.close_program(loaded.program_id)
             raise
+        if invalidate_functions:
+            loaded._function_count = None
+        self._flush_decompiler(loaded)
         return result
 
     def _require_memory_address(self, loaded: _LoadedProgram, target: str) -> Any:
@@ -515,7 +567,7 @@ class _WorkerState:
         language_id = params.get("language_id") or None
         base_address = params.get("base_address") or None
         force_reanalyze = bool(params.get("force_reanalyze", False))
-        include_summary = params["include_summary"]
+        reopen_by_id = params["reopen_by_id"]
         analyze = bool(params.get("analyze", True))
         analysis_timeout_sec = max(5, min(int(params.get("analysis_timeout_sec", 120)), 600))
 
@@ -525,8 +577,8 @@ class _WorkerState:
         loaded = self.programs.get(program_id)
         if loaded is not None:
             if not force_reanalyze:
+                _require_project_binding(project_dir, loaded.lock_fd)
                 self.programs.move_to_end(program_id)
-                loaded.rel_path = rel_path
                 if analyze:
                     from ghidra.program.util import GhidraProgramUtilities
 
@@ -543,7 +595,11 @@ class _WorkerState:
                             raise
                         loaded._function_count = None
                         self._flush_decompiler(loaded)
-                return self._program_summary(loaded, cached=True) if include_summary else {}
+                if reopen_by_id:
+                    return {}
+                publish_project_metadata(loaded.lock_fd, program_id, rel_path, language_id, base_address)
+                loaded.rel_path = rel_path
+                return self._program_summary(loaded, cached=True)
             self.close_program(program_id)
 
         with ExitStack() as cleanup:
@@ -561,14 +617,19 @@ class _WorkerState:
 
             # Keep the new Java project at its final path. Flipping the marker
             # publishes the other slot without moving either live directory.
-            marker = project_dir / _ALTERNATE_ACTIVE
-            alternate_active = marker.exists()
+            _require_project_binding(project_dir, lock_fd)
+            try:
+                os.stat(_ALTERNATE_ACTIVE, dir_fd=lock_fd)
+            except FileNotFoundError:
+                alternate_active = False
+            else:
+                alternate_active = True
             primary = project_dir / _PROJECT_NAME
             alternate = project_dir / "alternate"
             active, inactive = (alternate, primary) if alternate_active else (primary, alternate)
             has_project = (active / f"{_PROJECT_NAME}.gpr").is_file()
             if not has_project and binary_path is None:
-                _discard_project(inactive)
+                _discard_project(inactive.name, lock_fd)
                 return {"needs_source": True}
 
             self.start_jvm()
@@ -599,17 +660,17 @@ class _WorkerState:
             fresh = project is None
             if fresh:
                 if binary_path is None:
-                    _discard_project(inactive)
+                    _discard_project(inactive.name, lock_fd)
                     return {"needs_source": True}
                 # Validate language_id and base_address syntax before evicting an LRU resident program.
                 self._validate_import_options(language_id, base_address)
                 with suppress(FileNotFoundError):
-                    shutil.rmtree(inactive)
-                inactive.mkdir(mode=0o700)
-                cleanup.callback(_discard_project, inactive)
+                    rmtree_dir_fd(lock_fd, inactive.name)
+                os.mkdir(inactive.name, mode=0o700, dir_fd=lock_fd)
+                cleanup.callback(_discard_project, inactive.name, lock_fd)
                 project = GhidraProject.createProject(str(inactive), _PROJECT_NAME, False)
             else:
-                _discard_project(inactive)
+                _discard_project(inactive.name, lock_fd)
             cleanup.callback(_reclaim_jvm_memory)
             cleanup.callback(project.close)
 
@@ -648,16 +709,21 @@ class _WorkerState:
                     lock_fd=lock_fd,
                     analysis_timed_out=timed_out,
                 )
-                result = self._program_summary(loaded, cached=not fresh) if include_summary else {}
+                result = {} if reopen_by_id else self._program_summary(loaded, cached=not fresh)
+                _require_project_binding(project_dir, lock_fd)
+                if not reopen_by_id:
+                    # A newly selected slot must already be recoverable by ID,
+                    # even if the client never receives the response.
+                    publish_project_metadata(lock_fd, program_id, rel_path, language_id, base_address)
                 if fresh:
                     if alternate_active:
-                        marker.rmdir()
+                        os.rmdir(_ALTERNATE_ACTIVE, dir_fd=lock_fd)
                     else:
-                        marker.mkdir(mode=0o700)
+                        os.mkdir(_ALTERNATE_ACTIVE, mode=0o700, dir_fd=lock_fd)
                 cleanup.pop_all()
                 self.programs[program_id] = loaded
                 if fresh:
-                    _discard_project(active)
+                    _discard_project(active.name, lock_fd)
                 return result
             except BaseException:
                 loaded = None
@@ -771,7 +837,7 @@ class _WorkerState:
         # xref, and string queries succeed without re-triggering another full pass.
         GhidraProgramUtilities.markProgramAnalyzed(program)
         _set_analysis_timed_out_option(program, timed_out)
-        project.save(program)
+        _save_program(project, program)
         return timed_out
 
     def _program_summary(
@@ -1228,7 +1294,7 @@ class _WorkerState:
             if comment is not None:
                 func.setComment(str(comment))
 
-        self._mutate_and_save(loaded, "re_annotate_function", _apply, flush_decomp=True)
+        self._mutate_and_save(loaded, "re_annotate_function", _apply)
         return {
             "program_id": loaded.program_id,
             "address": loaded.address_text(func.getEntryPoint()),
@@ -1471,9 +1537,7 @@ class _WorkerState:
             cur_comment = listing.getComment(ctype, addr)
             return applied_label, (str(cur_comment) if cur_comment else None), applied_dt
 
-        applied_label, cur_comment, applied_dt = self._mutate_and_save(
-            loaded, "re_label_address", _apply, flush_decomp=True
-        )
+        applied_label, cur_comment, applied_dt = self._mutate_and_save(loaded, "re_label_address", _apply)
         primary = st.getPrimarySymbol(addr)
         return {
             "program_id": loaded.program_id,
@@ -1502,8 +1566,8 @@ class _WorkerState:
         category = "/" + "/".join(cat_parts) if cat_parts else "/bench"
 
         fields_raw = params.get("fields")
-        if not isinstance(fields_raw, list) or not 1 <= len(fields_raw) <= _MAX_STRUCT_FIELDS:
-            raise ValueError(f"fields must be a list of 1..{_MAX_STRUCT_FIELDS} field definitions")
+        if not isinstance(fields_raw, list) or not 1 <= len(fields_raw) <= MAX_STRUCT_FIELDS:
+            raise ValueError(f"fields must be a list of 1..{MAX_STRUCT_FIELDS} field definitions")
 
         packing = bool(params.get("packing", True))
         replace = bool(params.get("replace", True))
@@ -1529,8 +1593,8 @@ class _WorkerState:
             raw_off = item.get("offset")
             foff: int | None = None
             if raw_off is not None:
-                if type(raw_off) is not int or not 0 <= raw_off <= _MAX_STRUCT_OFFSET:
-                    raise ValueError(f"field {idx} ({fname}): offset must be an int in 0..{_MAX_STRUCT_OFFSET}")
+                if type(raw_off) is not int or not 0 <= raw_off <= MAX_STRUCT_OFFSET:
+                    raise ValueError(f"field {idx} ({fname}): offset must be an int in 0..{MAX_STRUCT_OFFSET}")
                 foff = raw_off
                 has_explicit_offsets = True
             fcomment = str(item["comment"]) if item.get("comment") is not None else None
@@ -1572,7 +1636,7 @@ class _WorkerState:
             )
             return dtm.addDataType(struct_dt, handler)
 
-        added = self._mutate_and_save(loaded, "re_define_struct", _apply, flush_decomp=True)
+        added = self._mutate_and_save(loaded, "re_define_struct", _apply)
         out_fields = [
             {
                 "name": str(comp.getFieldName() or ""),
@@ -1628,8 +1692,8 @@ class _WorkerState:
 
         parsed_params: list[tuple[str, Any]] | None = None
         if params_raw is not None:
-            if not isinstance(params_raw, list) or len(params_raw) > 32:
-                raise ValueError("parameters must be a list of 0..32 {name, type} objects")
+            if not isinstance(params_raw, list) or len(params_raw) > MAX_SIGNATURE_ITEMS:
+                raise ValueError(f"parameters must be a list of 0..{MAX_SIGNATURE_ITEMS} {{name, type}} objects")
             parsed_params = []
             seen_p: set[str] = set()
             for idx, item in enumerate(params_raw):
@@ -1657,8 +1721,8 @@ class _WorkerState:
 
         local_renames: dict[str, str] = {}
         if local_renames_raw is not None:
-            if not isinstance(local_renames_raw, dict) or len(local_renames_raw) > 32:
-                raise ValueError("local_renames must be a dict mapping at most 32 old_name -> new_name strings")
+            if not isinstance(local_renames_raw, dict) or len(local_renames_raw) > MAX_SIGNATURE_ITEMS:
+                raise ValueError(f"local_renames must map at most {MAX_SIGNATURE_ITEMS} old names to new names")
             seen_new: set[str] = set()
             for k, v in local_renames_raw.items():
                 old_n = str(k).strip()
@@ -1735,7 +1799,7 @@ class _WorkerState:
                         decomp.dispose()
             return rename_results
 
-        local_results = self._mutate_and_save(loaded, "re_retype_function", _apply, flush_decomp=True)
+        local_results = self._mutate_and_save(loaded, "re_retype_function", _apply)
         params_out = [
             {
                 "name": str(p.getName()),
@@ -1816,7 +1880,7 @@ class _WorkerState:
             return existing, created
 
         func, created = self._mutate_and_save(
-            loaded, "re_define_function", _apply, invalidate_functions=True, flush_decomp=True
+            loaded, "re_define_function", _apply, invalidate_functions=True
         )
         body = func.getBody()
         insn_count = sum(1 for _ in islice(listing.getInstructions(body, True), 10000))
@@ -2039,7 +2103,7 @@ class _WorkerState:
             return timed_out
 
         timed_out = self._mutate_and_save(
-            loaded, "re_analyze_range", _apply, invalidate_functions=True, flush_decomp=True
+            loaded, "re_analyze_range", _apply, invalidate_functions=True
         )
         fm = loaded.program.getFunctionManager()
         funcs_in_range = sum(1 for _ in fm.getFunctions(target_set, True))
@@ -2056,6 +2120,56 @@ class _WorkerState:
             "total_functions": total_funcs,
             "saved": True,
         }
+
+
+def _serve_request(
+    proto_in: BinaryIO,
+    proto_out: BinaryIO,
+    dispatch: dict[str, Callable[[dict[str, Any]], dict[str, Any]]],
+) -> bool:
+    # Scope all frame and result objects to one round trip, including oversized results.
+    raw_line = proto_in.readline(MAX_REQUEST_BYTES + 2)
+    if not raw_line.endswith(b"\n") or len(raw_line) > MAX_REQUEST_BYTES + 1:
+        return False
+    try:
+        req = decode_document(raw_line)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(req, dict) or type(req.get("id")) is not int or req["id"] < 1:
+        return False
+
+    req_id = req["id"]
+    fatal = False
+    response: dict[str, Any]
+    try:
+        op = req.get("op")
+        params = req.get("params")
+        if len(req) != 3 or not isinstance(op, str) or not isinstance(params, dict):
+            raise ValueError("invalid worker operation or parameters")
+        handler = dispatch.get(op)
+        if handler is None:
+            raise ValueError(f"unknown worker operation {op!r}")
+        response = {"id": req_id, "ok": True, "result": handler(params)}
+    except Exception as exc:
+        fatal = _is_fatal_worker_error(exc)
+        if fatal:
+            exc.__traceback__ = None
+            error_code = GhidraError.code
+        elif isinstance(exc, GhidraProgramNotLoaded):
+            error_code = exc.code
+        else:
+            error_code = ToolInputError.code if isinstance(exc, (ValueError, ToolInputError)) else GhidraError.code
+        response = {"id": req_id, "ok": False, "error_code": error_code, "error": f"{type(exc).__name__}: {exc}"}
+        if fatal:
+            response["worker_exiting"] = True
+
+    try:
+        proto_out.write(encode_response(response))
+        proto_out.write(b"\n")
+        proto_out.flush()
+    except BrokenPipeError:
+        return False
+    return not fatal
 
 
 def main() -> None:
@@ -2088,48 +2202,8 @@ def main() -> None:
     }
 
     try:
-        while raw_line := sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 2):
-            if len(raw_line) > MAX_REQUEST_BYTES + 1 or not raw_line.endswith(b"\n"):
-                break
-            req_id = None
-            fatal = False
-            try:
-                req = decode_document(raw_line)
-                if not isinstance(req, dict) or type(req.get("id")) is not int or req["id"] < 1:
-                    raise ValueError("invalid worker request ID")
-                req_id = req["id"]
-                op = req.get("op")
-                params = req.get("params")
-                if len(req) != 3 or not isinstance(op, str) or not isinstance(params, dict):
-                    raise ValueError("invalid worker operation or parameters")
-                handler = dispatch.get(op)
-                if handler is None:
-                    raise ValueError(f"unknown worker operation {op!r}")
-                response = {"id": req_id, "ok": True, "result": handler(params)}
-            except Exception as exc:
-                fatal = _is_fatal_jvm_error(exc)
-                if fatal:
-                    exc.__traceback__ = None
-                if isinstance(exc, GhidraProgramNotLoaded):
-                    err_code = exc.code
-                else:
-                    err_code = "tool_input_error" if isinstance(exc, ValueError) else "ghidra_error"
-                response = {
-                    "id": req_id,
-                    "ok": False,
-                    "error_code": err_code,
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-            try:
-                proto_out.write(encode_response(response))
-                proto_out.write(b"\n")
-                proto_out.flush()
-            except BrokenPipeError:
-                break
-            if fatal:
-                # Exit immediately after reporting OutOfMemoryError/VirtualMachineError so the next
-                # request starts a clean JVM rather than cascading OOMs across small binaries.
-                break
+        while _serve_request(sys.stdin.buffer, proto_out, dispatch):
+            pass
     finally:
         state.close_all()
         with suppress(OSError):

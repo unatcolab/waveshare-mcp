@@ -73,6 +73,7 @@ async def test_can_submission_returns_same_receipt_as_ledger(write_context, monk
     started, completed = ledger(ctx)
     assert completed['phase'] == 'completed'
     assert completed['outcome']['frames_submitted'] == receipt['frames_submitted'] == 1
+    assert completed["outcome"]["log_path"] == receipt["log_path"]
     assert receipt['audit_id'] == started['audit_id'] == completed['audit_id']
     assert started['target']['serial_number'] == 'bench-can'
     assert completed['target']['usb_location'] == device.usb_location
@@ -137,6 +138,8 @@ async def test_can_failure_audits_only_observed_io(write_context, monkeypatch, f
     assert all(record["audit_id"] == records[0]["audit_id"] for record in records)
     assert ctx.audit.blocked is ("latched" in expected_phases)
     assert records[-1]["exit_code"] is None
+    (artifact,) = ctx.settings.workspace.glob("can_tx_*.jsonl")
+    assert records[-1]["outcome"]["log_path"] == str(artifact)
     expected = [
         _write_event("can_arm", writes[0], accepted_bytes=len(writes[0])),
         _drain_event("can_arm", completed=failure != "arm_drain"),
@@ -206,7 +209,7 @@ async def test_can_identity_refusal_only_restores_after_arm_submission(
             events.append("log")
             raise OSError("log unavailable")
 
-        monkeypatch.setattr(can_adapter, "open_new_workspace_file", fail_log)
+        monkeypatch.setattr(can_adapter, "publish_workspace_file", fail_log)
 
     armed = refusal_step == "drain"
     error = rf"can_restore_failed:.*{refusal}" if armed else str(refusal)
@@ -272,10 +275,11 @@ async def test_passive_can_silent_configuration_does_not_enter_write_trace(read_
     assert ledger(read_only_context) == []
 
 
-@pytest.mark.parametrize("mutation", ["replace", "truncate"])
-async def test_can_capture_rejects_log_changed_during_preview(read_only_context, monkeypatch, mutation):
+@pytest.mark.parametrize("failure", ["replace-stage", "truncate", "rewrite", "collision", "directory-sync"])
+async def test_can_capture_publication_keeps_only_owned_complete_artifacts(read_only_context, monkeypatch, failure):
     workspace = read_only_context.settings.workspace
     frame = CanFrame(0x123, False, False, b"\x01")
+    log = workspace / "can_fixed_500000.jsonl"
     detached = workspace / "detached.jsonl"
     decodes = []
     (workspace / "preview.dbc").write_text(
@@ -296,29 +300,51 @@ async def test_can_capture_rejects_log_changed_during_preview(read_only_context,
         def close(self):
             pass
 
-    def change_log(_dbc, item):
+    def act_during_preview(_dbc, item):
         decodes.append(item)
-        (log,) = workspace.glob("can_*.jsonl")
-        if mutation == "replace":
-            log.rename(detached)
-            log.write_bytes(b"replacement")
-        else:
-            log.write_bytes(b"")
+        assert not log.exists()
+        (stage,) = workspace.glob(".can_capture_*.tmp")
+        if failure == "replace-stage":
+            stage.rename(detached)
+            stage.write_bytes(b"replacement")
+        elif failure == "truncate":
+            stage.write_bytes(b"")
+        elif failure == "rewrite":
+            stage.write_bytes(stage.read_bytes().replace(b'"data": "01"', b'"data": "02"'))
+        elif failure == "collision":
+            log.write_bytes(b"preexisting")
 
+    if failure == "directory-sync":
+        sync = safety.PinnedDirectory.sync
+
+        def fail_after_link(directory):
+            if log.exists():
+                assert json.loads(log.read_bytes())["data"] == "01"
+                raise OSError("CAN publication directory sync failed")
+            sync(directory)
+
+        monkeypatch.setattr(safety.PinnedDirectory, "sync", fail_after_link)
+
+    monkeypatch.setattr(can_adapter, "artifact_tag", lambda: "fixed")
     monkeypatch.setattr(can_adapter, "open_port", lambda *_: Port())
     monkeypatch.setattr(can_adapter, "MAX_CAPTURE_FRAMES", 1)
-    monkeypatch.setattr(can_adapter, "_decode_with_dbc", change_log)
+    monkeypatch.setattr(can_adapter, "_decode_with_dbc", act_during_preview)
 
     with pytest.raises(ToolError, match=r"workspace_violation:.*CAN capture"):
         await build_server(context=read_only_context).call_tool("listen_can", {"dbc_path": "preview.dbc"})
 
     assert decodes == [frame]
-    (log,) = workspace.glob("can_*.jsonl")
-    if mutation == "replace":
-        assert log.read_bytes() == b"replacement"
+    stages = list(workspace.glob(".can_capture_*.tmp"))
+    if failure == "replace-stage":
+        (replacement,) = stages
+        assert replacement.read_bytes() == b"replacement"
         assert json.loads(detached.read_bytes())["data"] == "01"
     else:
-        assert log.read_bytes() == b""
+        assert not stages
+    if failure == "collision":
+        assert log.read_bytes() == b"preexisting"
+    else:
+        assert not log.exists()
     assert ledger(read_only_context) == []
 
 
@@ -353,17 +379,18 @@ async def test_transmit_log_replacement_preserves_hardware_outcome(
         def close(self):
             closed.append(True)
 
-    open_file = safety.PinnedDirectory.open_new_file
+    link = os.link
 
-    def replace_log(directory, name, **kwargs):
-        handle = open_file(directory, name, **kwargs)
-        actual = directory.path / name
-        actual.rename(actual.with_name("detached.log"))
-        actual.write_bytes(sentinel)
-        replacements.append(actual)
-        return handle
+    def replace_log(source, name, **kwargs):
+        link(source, name, **kwargs)
+        if name.startswith(("serial_tx_", "can_tx_")):
+            assert closed == [True]
+            actual = ctx.settings.workspace / name
+            actual.rename(actual.with_name("detached.log"))
+            actual.write_bytes(sentinel)
+            replacements.append(actual)
 
-    monkeypatch.setattr(safety.PinnedDirectory, "open_new_file", replace_log)
+    monkeypatch.setattr(os, "link", replace_log)
     if operation == "uart":
         monkeypatch.setattr(serial_writer, "open_port", lambda *args, **kwargs: Port())
         tool = "write_serial"
@@ -387,10 +414,12 @@ async def test_transmit_log_replacement_preserves_hardware_outcome(
         assert len(writes) == 3 and writes[-1][13] == 2
     (replacement,) = replacements
     assert replacement.read_bytes() == sentinel
+    assert not list(ctx.settings.workspace.glob(".wire_log_*.tmp"))
     records = ledger(ctx)
     assert [record["phase"] for record in records] == phases
     assert ctx.audit.blocked is restore_error
     terminal = records[-1]
+    assert "log_path" not in terminal["outcome"]
     if restore_error:
         assert "writing the transmit log" in terminal["error"]
         assert terminal["outcome"]["host_submission_complete"] is True
@@ -500,7 +529,7 @@ async def test_spi_acquisition_audits_stateful_reads_and_returns_receipt(
             if "--flash-name" in self.argv:
                 if failure == "raw_before_read":
                     ctx.detected_override = DetectedDevices(detected, spi_pids=(0x55DB, 0x55DB))
-                output[0].extend(SPI_PROBE_REPORT.encode("utf-8"))
+                output.stdout.extend(SPI_PROBE_REPORT.encode("utf-8"))
                 self.exit_observed = True
                 return True
             assert tuple(self.argv[3:6]) == ("-c", SPI_CHIP, "-r")
@@ -519,7 +548,7 @@ async def test_spi_acquisition_audits_stateful_reads_and_returns_receipt(
                 raise runner._BackendGroupOwnershipLost("backend exit status was consumed")
             self.returncode = 0
 
-        def kill_group(self, *, pidfd):
+        def kill_group(self, *, pidfd, output=None):
             self.returncode = -9
 
     monkeypatch.setattr(runner, "which", lambda _: "/test/flashrom")
@@ -638,7 +667,7 @@ def _simulate_spi_chip(ctx, monkeypatch, image):
             transfers.append((action, image))
 
         def drain_output(self, output, deadline, pidfd):
-            output[0].extend(self.report.encode("utf-8"))
+            output.stdout.extend(self.report.encode("utf-8"))
             assert self.returncode is None
             self.exit_observed = True
             return True

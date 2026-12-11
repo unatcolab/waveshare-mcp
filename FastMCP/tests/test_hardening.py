@@ -27,7 +27,7 @@ from waveshare_bench_mcp.runner import RunResult
 from waveshare_bench_mcp.safety import require_binary_image, stage_file
 from waveshare_bench_mcp.settings import CAPABILITIES, Settings, WritePolicy
 
-from .conftest import can, make_settings, spi_census, uart
+from .conftest import can, make_qualified_openocd, make_settings, spi_census, uart
 
 
 class FakeSerial:
@@ -334,9 +334,8 @@ def _jtag_request(tmp_path, *, nrf_flash=False):
     request = dict(pid=0x55DD, speed_khz=1000, transport="swd", target_cfg="target/nrf52.cfg", usb_location="1-2")
     return dict(
         **request,
-        qualified=openocd_reader.QualifiedOpenOcd(
-            executable=str(executable), config_text="", executable_stat=executable.stat(),
-            request=openocd_reader.OpenOcdRequest(**request, nrf_flash=nrf_flash),
+        qualified=make_qualified_openocd(
+            executable, openocd_reader.OpenOcdRequest(**request, nrf_flash=nrf_flash),
         ),
     )
 

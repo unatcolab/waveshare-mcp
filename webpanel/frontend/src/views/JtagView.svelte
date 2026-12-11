@@ -9,9 +9,31 @@
     'target/nordic/nrf52.cfg',
     'target/stm32f1x.cfg',
     'target/stm32f4x.cfg',
+    'target/st/stm32f1x.cfg',
     'target/rp2040.cfg',
     'target/esp32.cfg',
   ];
+
+  const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+  const ADDRESS_SPACE_END = 0x100000000n;
+  const NRF_FLASH = { name: 'nRF52832', base: 0n, end: 0x00080000n, alignment: 4 };
+  const STM_FLASH = { name: 'STM32F1x', base: 0x08000000n, end: 0x08080000n, alignment: 2 };
+
+  function validDumpName(name: string): boolean {
+    return name.length <= 241 && /^[A-Za-z0-9._-]+$/.test(name)
+      && name !== '.' && name !== '..' && !name.endsWith('.verified.json');
+  }
+
+  function parseAddress(value: string): bigint | null {
+    const text = value.trim();
+    if (!/^0x[0-9a-fA-F]{1,16}$/.test(text)) return null;
+    const address = BigInt(text);
+    return address < ADDRESS_SPACE_END ? address : null;
+  }
+
+  function formatAddress(address: bigint): string {
+    return `0x${address.toString(16).toUpperCase().padStart(8, '0')}`;
+  }
 
   // Probe & Dump
   let mode = $state<'probe_only' | 'dump_memory'>('probe_only');
@@ -32,40 +54,96 @@
   let writeMode = $state<'flash_program' | 'ram_download'>('flash_program');
   let writeImage = $state('');
   let writeAddr = $state('0x00000000');
+  let writeAddrEdited = $state(false);
   let resetAfter = $state(false);
   let writing = $state(false);
   let writeOutcome = $state.raw<{ image: string; response: ToolCallResponse<JtagWriteResult> } | null>(null);
 
   const binImages = $derived(bench.artifacts?.binary_images ?? []);
   const needsJtagControlForProbe = $derived(mode === 'dump_memory' || targetCfg.trim().length > 0);
-  const dumpAddrError = $derived(
-    mode === 'dump_memory' && !/^0x[0-9a-fA-F]{1,16}$/.test(startAddr.trim())
-      ? 'Start address must be hex (e.g. 0x00000000)'
+  const target = $derived(targetCfg.trim());
+  const flashProfile = $derived(
+    target === 'target/nrf52.cfg' || target === 'target/nordic/nrf52.cfg' ? NRF_FLASH
+      : target === 'target/stm32f1x.cfg' || target === 'target/st/stm32f1x.cfg' ? STM_FLASH
       : null,
   );
-  const writeAddrError = $derived(
-    !/^0x[0-9a-fA-F]{1,16}$/.test(writeAddr.trim()) ? 'Start address must be hex (e.g. 0x00000000)' : null,
-  );
+  const jtagBusy = $derived(runningProbe || controlling || writing);
+  const speedValid = $derived(Number.isInteger(speedKhz) && speedKhz >= 100 && speedKhz <= (transport === 'swd' ? 5000 : 60000));
+  const dumpError = $derived.by(() => {
+    if (mode !== 'dump_memory') return null;
+    if (!target) return 'Enter a target profile to dump memory.';
+    const start = parseAddress(startAddr);
+    if (start === null) return 'Enter a 32-bit hex start address (0x00000000–0xFFFFFFFF).';
+    if (!Number.isInteger(lengthBytes) || lengthBytes < 1 || lengthBytes > MAX_IMAGE_BYTES) {
+      return 'Length must be 1–16,777,216 bytes.';
+    }
+    if (start + BigInt(lengthBytes) > ADDRESS_SPACE_END) return 'The dump extends beyond the 32-bit address space.';
+    if (dumpFilename && !validDumpName(dumpFilename)) {
+      return 'Use 1–241 ASCII letters, digits, dots, dashes or underscores. “.”, “..” and .verified.json are reserved.';
+    }
+    return null;
+  });
+  const writeError = $derived.by(() => {
+    if (!speedValid) return 'Enter a valid whole-number adapter speed above.';
+    if (!target) return 'Enter a target profile above.';
+    if (writeMode === 'flash_program' && (transport !== 'swd' || !flashProfile)) {
+      return 'Flash programming requires SWD and a qualified nRF52832 or STM32F1x target profile.';
+    }
+    const start = parseAddress(writeAddr);
+    if (start === null) return 'Enter a 32-bit hex start address (0x00000000–0xFFFFFFFF).';
+    if (!writeImage) return 'Select a workspace .bin image.';
+    const image = binImages.find((img) => img.path === writeImage);
+    if (!image) return 'The selected image is no longer in the artifact catalog.';
+    const size = image.size_bytes;
+    if (!Number.isInteger(size) || size < 1 || size > MAX_IMAGE_BYTES) return 'Image must be 1–16,777,216 bytes.';
+    const end = start + BigInt(size);
+    if (end > ADDRESS_SPACE_END) return 'The image extends beyond the 32-bit address space.';
+    if (writeMode === 'flash_program' && flashProfile) {
+      const { name, base, end: limit, alignment } = flashProfile;
+      if (start < base || end > limit) {
+        return `${name} image must fit in main flash [${formatAddress(base)}, ${formatAddress(limit)}).`;
+      }
+      if (start % BigInt(alignment) !== 0n || size % alignment !== 0) {
+        return `${name} flash address and image length must be ${alignment}-byte aligned.`;
+      }
+    }
+    return null;
+  });
   const canRunProbe = $derived(
-    bench.canInvokeRead &&
-      !dumpAddrError &&
+    bench.canInvokeRead && !jtagBusy && speedValid && !dumpError &&
       (!needsJtagControlForProbe || bench.canInvokeWrite('control_jtag_target')),
   );
+  const canRunControl = $derived(bench.canInvokeWrite('control_jtag_target') && !jtagBusy && speedValid && Boolean(target));
+  const canRunWrite = $derived(bench.canInvokeWrite('jtag_write_image') && !jtagBusy && !writeError);
+
+  $effect(() => {
+    const profileBase = flashProfile?.base ?? 0n;
+    const modeNow = writeMode;
+    if (!writeAddrEdited) {
+      writeAddr = formatAddress(modeNow === 'ram_download' ? 0x20000000n : profileBase);
+    }
+  });
+
+  function setWriteMode(next: typeof writeMode): void {
+    if (next === writeMode) return;
+    writeMode = next;
+  }
 
   async function runProbeOrDump(): Promise<void> {
+    if (!canRunProbe) return;
     runningProbe = true;
     jtagRes = null;
     try {
       const args: Record<string, unknown> = {
         mode,
         transport,
-        adapter_speed_khz: Number(speedKhz),
+        adapter_speed_khz: speedKhz,
       };
-      if (targetCfg.trim()) args.target_cfg = targetCfg.trim();
+      if (target) args.target_cfg = target;
       if (mode === 'dump_memory') {
         args.start_address = startAddr.trim();
-        args.length_bytes = Number(lengthBytes);
-        if (dumpFilename.trim()) args.output_filename = dumpFilename.trim();
+        args.length_bytes = lengthBytes;
+        if (dumpFilename) args.output_filename = dumpFilename;
       }
       const res = await bench.callTool<JtagResult>('jtag_probe_and_dump', args);
       if (res.ok && res.result) {
@@ -78,14 +156,15 @@
   }
 
   async function runControl(action: 'halt' | 'resume' | 'reset' | 'reset_halt'): Promise<void> {
+    if (!canRunControl) return;
     controlling = true;
     ctrlRes = null;
     try {
       const res = await bench.callTool<JtagControlResult>('control_jtag_target', {
         action,
-        target_cfg: targetCfg.trim(),
+        target_cfg: target,
         transport,
-        adapter_speed_khz: Number(speedKhz),
+        adapter_speed_khz: speedKhz,
       });
       if (res.ok && res.result) ctrlRes = res.result;
     } finally {
@@ -94,17 +173,18 @@
   }
 
   async function runWriteImage(): Promise<void> {
+    if (!canRunWrite) return;
     const targetImage = writeImage;
     writing = true;
     writeOutcome = null;
     try {
       const res = await bench.callTool<JtagWriteResult>('jtag_write_image', {
         image_path: targetImage,
-        target_cfg: targetCfg.trim(),
+        target_cfg: target,
         start_address: writeAddr.trim(),
         target_mode: writeMode,
         transport,
-        adapter_speed_khz: Number(speedKhz),
+        adapter_speed_khz: speedKhz,
         reset_after: resetAfter,
       });
       writeOutcome = { image: targetImage, response: res };
@@ -176,13 +256,13 @@
 
       <button
         class={needsJtagControlForProbe ? 'amber' : 'primary'}
-        disabled={!canRunProbe || runningProbe || (mode === 'dump_memory' && !targetCfg.trim())}
+        disabled={!canRunProbe}
         onclick={() => void runProbeOrDump()}
       >
         {runningProbe ? 'Running OpenOCD…' : mode === 'dump_memory' ? 'Halt & Dump Memory' : targetCfg.trim() ? 'Scan Target' : 'Verify Config'}
       </button>
-      {#if dumpAddrError}
-        <span class="pill crimson">{dumpAddrError}</span>
+      {#if !speedValid || dumpError}
+        <span class="pill crimson">{!speedValid ? 'Enter a valid whole-number adapter speed.' : dumpError}</span>
       {/if}
     </div>
 
@@ -216,12 +296,15 @@
           {/if}
         </div>
 
-        {#if jtagRes.tap_ids.length > 0}
+        {#if jtagRes.tap_ids.length > 0 || jtagRes.tap_ids_truncated}
           <div class="tap-row">
             <span class="muted">TAP IDs:</span>
             {#each jtagRes.tap_ids as tid}
               <span class="pill mono cyan">{tid}</span>
             {/each}
+            {#if jtagRes.tap_ids_truncated}
+              <span class="pill amber">TAP list truncated</span>
+            {/if}
           </div>
         {/if}
 
@@ -252,10 +335,10 @@
         </div>
       {:else}
         <div class="ctrl-strip">
-          <button class="amber" disabled={!bench.canInvokeWrite('control_jtag_target') || controlling || !targetCfg.trim()} onclick={() => void runControl('halt')}>Halt</button>
-          <button class="primary" disabled={!bench.canInvokeWrite('control_jtag_target') || controlling || !targetCfg.trim()} onclick={() => void runControl('resume')}>Resume</button>
-          <button class="amber" disabled={!bench.canInvokeWrite('control_jtag_target') || controlling || !targetCfg.trim()} onclick={() => void runControl('reset')}>Reset Run</button>
-          <button class="amber" disabled={!bench.canInvokeWrite('control_jtag_target') || controlling || !targetCfg.trim()} onclick={() => void runControl('reset_halt')}>Reset Halt</button>
+          <button class="amber" disabled={!canRunControl} onclick={() => void runControl('halt')}>Halt</button>
+          <button class="primary" disabled={!canRunControl} onclick={() => void runControl('resume')}>Resume</button>
+          <button class="amber" disabled={!canRunControl} onclick={() => void runControl('reset')}>Reset Run</button>
+          <button class="amber" disabled={!canRunControl} onclick={() => void runControl('reset_halt')}>Reset Halt</button>
         </div>
         {#if !targetCfg.trim()}
           <div class="muted" style="margin-top: 6px; font-size: 11px;">Enter a <code>target_cfg</code> above to enable target controls.</div>
@@ -288,13 +371,20 @@
           <span class="mono">jtag_program</span>
         </div>
       {:else}
-        <div class="notice amber" style="margin-bottom: 8px">
-          Raw <code>.bin</code> only. Flash programming supports qualified SWD profiles: <strong>nRF52832 (512 KiB, 0x00000000)</strong> and <strong>STM32F1x MD/HD (0x08000000)</strong> with work-area disabled and host debugger readback.
-        </div>
+        {#if writeMode === 'flash_program'}
+          <div class="notice crimson" style="margin-bottom: 8px">
+            <strong>Flash programming erases every page the image touches.</strong>
+            This can wipe existing bytes outside the image on those pages. Readback verifies only the written image extent.
+          </div>
+        {:else}
+          <div class="notice amber" style="margin-bottom: 8px">
+            RAM copy does not erase flash. The image must fit the bench’s configured RAM range.
+          </div>
+        {/if}
         <div class="field-grid">
           <div class="field" style="width: 135px">
             <label for="jw-mode">Target Mode</label>
-            <select id="jw-mode" bind:value={writeMode}>
+            <select id="jw-mode" value={writeMode} onchange={(e) => setWriteMode(e.currentTarget.value as typeof writeMode)}>
               <option value="flash_program">flash_program</option>
               <option value="ram_download">ram_download</option>
             </select>
@@ -310,7 +400,7 @@
           </div>
           <div class="field" style="width: 118px">
             <label for="jw-addr">Start Address</label>
-            <input id="jw-addr" class="mono" type="text" bind:value={writeAddr} />
+            <input id="jw-addr" class="mono" type="text" bind:value={writeAddr} oninput={() => (writeAddrEdited = true)} />
           </div>
           <label class="chk">
             <input type="checkbox" bind:checked={resetAfter} />
@@ -318,13 +408,13 @@
           </label>
           <button
             class="danger"
-            disabled={!bench.canInvokeWrite('jtag_write_image') || writing || !writeImage || !targetCfg.trim() || Boolean(writeAddrError)}
+            disabled={!canRunWrite}
             onclick={() => void runWriteImage()}
           >
             {writing ? 'Writing & Verifying…' : 'Write + Readback'}
           </button>
-          {#if writeAddrError}
-            <span class="pill crimson">{writeAddrError}</span>
+          {#if writeError}
+            <span class="pill crimson">{writeError}</span>
           {/if}
         </div>
       {/if}
@@ -337,6 +427,10 @@
               {result.verified ? 'HOST READBACK MATCH ✓' : 'VERIFY FAILED'}
             </span>
             <span class="pill mono">{result.start_address}</span>
+            {#if result.implies_erase}
+              <span class="pill amber">Intersecting flash pages erased</span>
+            {/if}
+            <span>Readback covers only the written image extent.</span>
           {:else}
             <span class="pill crimson">WRITE NOT CONFIRMED</span>
             <span>{writeOutcome.response.message || 'No write result was returned.'}</span>

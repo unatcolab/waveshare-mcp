@@ -47,7 +47,7 @@ from waveshare_bench_mcp.safety import (
 )
 from waveshare_bench_mcp.server import build_server
 
-from .conftest import DEVICES, all_caps_policy, ch347, make_settings
+from .conftest import DEVICES, all_caps_policy, ch347, make_qualified_openocd, make_settings
 
 CHIP_SIZE = 16 * 1024
 ERASE_CHIP = "SST25VF016B"
@@ -776,9 +776,8 @@ def test_flash_program_connection_failure_is_not_retried(tmp_path, monkeypatch, 
             image_sha256=digest,
             start_address="0x00000000",
             target_mode="flash_program",
-            qualified=openocd_reader.QualifiedOpenOcd(
-                executable=str(executable), config_text="", executable_stat=executable.stat(),
-                request=openocd_reader.OpenOcdRequest(**request, nrf_flash=True),
+            qualified=make_qualified_openocd(
+                executable, openocd_reader.OpenOcdRequest(**request, nrf_flash=True),
             ),
         )
     assert len(calls) == 1

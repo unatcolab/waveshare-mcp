@@ -15,12 +15,11 @@ from ..errors import (
     ToolInputError,
     WorkspaceViolation,
 )
-from ..safety import artifact_tag, bytes_sha256, open_new_workspace_file, require_bounded_seconds
+from ..safety import artifact_tag, publish_workspace_file, require_bounded_seconds
 from ..settings import WritePolicy
 from .serial_capture import (
     DEFAULT_SERIAL_WRITE_TIMEOUT,
-    _append_regex_tail,
-    _read_within,
+    _receive_uart,
     compile_stop_regex,
     open_port,
     validate_baudrate,
@@ -136,7 +135,7 @@ def write(
     close_error: Exception | None = None
     drained = False
     written = 0
-    stop_reason: str | None = "timeout" if read_back_sec > 0 else None
+    stop_reason: str | None = None
     try:
         started = time.monotonic()
         written = record_serial_write(ser, payload, operation="uart_payload")
@@ -155,47 +154,10 @@ def write(
             raise TimeoutError("serial transmit buffer did not drain before the deadline")
         drained = True
         if read_back_sec > 0:
-            deadline = time.monotonic() + read_back_sec
-            last_rx_at: float | None = None
-            regex_tail = bytearray()
-            while len(readback) <= READBACK_LIMIT:
-                now = time.monotonic()
-                time_left = deadline - now
-                if time_left <= 0:
-                    break
-                if idle_timeout is not None and last_rx_at is not None:
-                    idle_left = (last_rx_at + idle_timeout) - now
-                    if idle_left <= 0:
-                        stop_reason = "idle_timeout"
-                        break
-                    wait_budget = min(time_left, idle_left)
-                else:
-                    wait_budget = time_left
-                remaining = READBACK_LIMIT + 1 - len(readback)
-                data = _read_within(ser, min(4096, remaining), wait_budget)
-                if data:
-                    chunk = data[:remaining]
-                    readback.extend(chunk)
-                    last_rx_at = time.monotonic()
-                    if stop_pattern is not None:
-                        _append_regex_tail(regex_tail, chunk)
-                    if len(readback) > READBACK_LIMIT:
-                        stop_reason = "byte_limit"
-                        break
-                    if stop_pattern is not None and stop_pattern.search(regex_tail) is not None:
-                        stop_reason = "regex_match"
-                        break
-                else:
-                    now = time.monotonic()
-                    if idle_timeout is not None and last_rx_at is not None and (now - last_rx_at) >= idle_timeout:
-                        stop_reason = "idle_timeout"
-                        break
-                    if (time_left := deadline - now) > 0:
-                        sleep_for = min(0.005, time_left)
-                        if idle_timeout is not None and last_rx_at is not None:
-                            sleep_for = min(sleep_for, max(0.0, (last_rx_at + idle_timeout) - now))
-                        if sleep_for > 0:
-                            time.sleep(sleep_for)
+            _, stop_reason = _receive_uart(
+                ser, read_back_sec, idle_timeout, stop_pattern,
+                limit=READBACK_LIMIT, retain=readback.extend, probe_overflow=True,
+            )
     except Exception as exc:
         failure = exc
     finally:
@@ -221,24 +183,22 @@ def write(
             ) from (failure or close_error)
         raise _post_transmit_error(port, written, error) from (failure or close_error)
 
-    truncated = len(readback) > READBACK_LIMIT
-    if truncated:
-        del readback[READBACK_LIMIT:]
-        stop_reason = "byte_limit"
+    truncated = stop_reason == "byte_limit"
     log_path: Path | None = None
+    readback_sha: str | None = None
     if read_back_sec > 0:
         try:
             # Store raw bytes in .bin (matching capture_serial) rather than space-separated hex:
             # avoids 3x disk bloat and lets analysis-mcp tools read TX captures directly.
             name = f"serial_tx_{artifact_tag()}.bin"
             log_path = workspace.absolute() / name
-            with open_new_workspace_file(workspace, name, binary=True) as handle:
-                handle.write(readback)
+            published_sha = publish_workspace_file(workspace, name, (readback,))
+            if readback:
+                readback_sha = published_sha
         except (OSError, WorkspaceViolation) as exc:
             location = f" {log_path}" if log_path is not None else ""
             raise _post_transmit_error(port, written, f"writing readback log{location} failed: {exc}") from exc
-    raw = bytes(readback)
-    return SerialWriteOutput(written, raw, log_path, (bytes_sha256(raw) if raw else None), truncated, stop_reason)
+    return SerialWriteOutput(written, bytes(readback), log_path, readback_sha, truncated, stop_reason)
 
 
 def _post_transmit_error(port: str, written: int, reason: str) -> PostTransmitError:

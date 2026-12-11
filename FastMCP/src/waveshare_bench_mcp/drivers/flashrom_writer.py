@@ -21,6 +21,7 @@ from ..errors import (
 )
 from ..models import SpiEraseResult, SpiWriteResult
 from ..safety import (
+    ArtifactReceipt,
     PinnedArtifact,
     PinnedDirectory,
     artifact_tag,
@@ -35,10 +36,9 @@ from .discovery import require_single_ch347
 from .flashrom_reader import (
     PROGRAMMER,
     VERIFICATION_RECORD_SUFFIX,
-    DumpReceipt,
     _base_args,
-    _ch347_transport_failure,
     _dump_dual,
+    _flashrom_fatal_diagnostic,
     _probe_candidates,
     _StatefulReads,
     _validate_chip_size_kb,
@@ -102,7 +102,7 @@ def _mutate_and_verify(
     *,
     reads: _StatefulReads,
     output: PinnedArtifact,
-    backup: DumpReceipt,
+    backup: ArtifactReceipt,
     image: PinnedArtifact | None = None,
     spispeed: str,
     chip_name: str,
@@ -126,8 +126,8 @@ def _mutate_and_verify(
         raise _indeterminate(action, "timed out")
     if not mutation.ok:
         raise _indeterminate(action, f"failed (exit {mutation.returncode}): {mutation.tail()}")
-    if transport_failure := _ch347_transport_failure(mutation):
-        raise _indeterminate(action, f"failed: {transport_failure}")
+    if fatal := _flashrom_fatal_diagnostic(mutation):
+        raise _indeterminate(action, f"failed: {fatal}")
 
     try:
         readback_sha, _ = reads.read_once(
@@ -302,7 +302,7 @@ def _find_backup(
     chip_name: str,
     expected_size: int,
     lifetime: ExitStack,
-) -> DumpReceipt:
+) -> ArtifactReceipt:
     uid = os.geteuid()
 
     def open_entry(name: str, _flags: int) -> int:
@@ -355,7 +355,7 @@ def _find_backup(
                         continue
                     if bounded_file_sha256(data, expected_size) != digest:
                         continue
-                    receipt = DumpReceipt(dumps, (dump_name, data_info), (record_name, metadata_info))
+                    receipt = ArtifactReceipt(dumps, (dump_name, data_info), (record_name, metadata_info))
                     receipt.require_current()
                 except (OSError, ValueError, RecursionError, WorkspaceViolation):
                     continue
@@ -398,13 +398,14 @@ def erase_verified(
             raise MissingVerifiedBackupError(f"{settings.dumps_dir} has no accessible verified dumps") from exc
         backup = _find_backup(dumps, pre_erase_dump_sha256, chip_name, expected_size, lifetime)
         reads = lifetime.enter_context(_StatefulReads("erase preparation", guard))
-        fresh_sha, _ = reads.read_once(
-            output=lifetime.enter_context(PinnedArtifact(dumps, "spi_pre_erase")),
-            spispeed=spispeed,
-            chip_name=chip_name,
-            programmer=programmer,
-            expected_size=expected_size,
-        )
+        with PinnedArtifact(dumps, "spi_pre_erase") as fresh:
+            fresh_sha, _ = reads.read_once(
+                output=fresh,
+                spispeed=spispeed,
+                chip_name=chip_name,
+                programmer=programmer,
+                expected_size=expected_size,
+            )
         if fresh_sha != pre_erase_dump_sha256:
             raise TargetIdentityMismatchError(
                 "the attached chip's current contents do not match the supplied backup "

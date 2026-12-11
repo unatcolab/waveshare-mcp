@@ -9,7 +9,7 @@ import re._constants as _re_const
 import re._parser as _re_parser
 import select
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from math import ceil
@@ -21,7 +21,16 @@ from serial.serialutil import PortNotOpenError, SerialException, SerialTimeoutEx
 from ..audit import observe_serial_write_count
 from ..errors import AdapterIdentityError, ToolInputError, WorkspaceViolation
 from ..models import BaudCandidate, BaudEstimateResult, SerialCaptureResult
-from ..safety import MAX_CAPTURE_SECONDS, artifact_tag, pin_private_directory, preview_text, require_bounded_seconds
+from ..safety import (
+    MAX_CAPTURE_SECONDS,
+    PinnedArtifact,
+    artifact_tag,
+    bytes_sha256,
+    pin_private_directory,
+    preview_text,
+    publish_artifact_files,
+    require_bounded_seconds,
+)
 from .serial_endpoint import SerialEndpoint, tty_lease
 
 _OS_CLOSE = os.close
@@ -36,8 +45,8 @@ DEFAULT_SERIAL_WRITE_TIMEOUT = 2.0
 MIN_IDLE_TIMEOUT_SECONDS = 0.05
 MAX_IDLE_TIMEOUT_SECONDS = 10.0
 MAX_STOP_REGEX_CHARS = 256
-# Bound per-chunk regex scanning to the trailing 4 KiB window so prompt/delimiter
-# detection stays O(1) per read even on multi-hundred-KiB captures.
+# Search up to 8 KiB across each read boundary, with one extra byte of
+# context when earlier input has been discarded.
 _STOP_REGEX_TAIL_BYTES = 4096
 _REPEAT_OPS = frozenset({_re_const.MAX_REPEAT, _re_const.MIN_REPEAT})
 _POSSESSIVE_OPS = frozenset(
@@ -185,20 +194,21 @@ def compile_stop_regex(pattern: str | re.Pattern[bytes] | None) -> re.Pattern[by
     return compiled
 
 
-def _append_regex_tail(tail: bytearray, chunk: bytes) -> None:
-    # Keep up to 4 KiB of prior trailing context BEFORE appending the current chunk, giving up
-    # to an 8 KiB contiguous search window so prompts split across 4096 B read boundaries match.
-    if len(tail) > _STOP_REGEX_TAIL_BYTES:
-        cut = len(tail) - _STOP_REGEX_TAIL_BYTES
-        # Align trim to the next newline within the older half when present so (?m)^ anchors
-        # do not falsely match mid-line bytes after rolling past the first 8 KiB.
-        nl = tail.find(b"\n", cut, len(tail) - (_STOP_REGEX_TAIL_BYTES // 2))
-        del tail[: (nl + 1) if nl >= 0 else cut]
-    if len(chunk) > _STOP_REGEX_TAIL_BYTES:
-        # Never splice non-adjacent bytes across a dropped chunk middle.
-        tail[:] = memoryview(chunk)[-(2 * _STOP_REGEX_TAIL_BYTES) :]
-    else:
-        tail.extend(chunk)
+def _stop_regex_matches(pattern: re.Pattern[bytes], tail: bytearray, chunk: bytes) -> bool:
+    window = 2 * _STOP_REGEX_TAIL_BYTES
+    if len(chunk) > window:
+        # An oversized read must not splice bytes across a dropped middle.
+        tail[:] = memoryview(chunk)[-(window + 1) :]
+        return pattern.search(tail, 1) is not None
+    keep = min(_STOP_REGEX_TAIL_BYTES, window - len(chunk)) + 1
+    start = 0
+    if len(tail) > keep:
+        del tail[:-keep]
+        # Keep the real preceding byte for line and word boundaries, but
+        # don't allow a match to start at the artificial start of the buffer.
+        start = 1
+    tail.extend(chunk)
+    return pattern.search(tail, start) is not None
 
 STANDARD_BAUDS = (
     300, 600, 1200, 2400, 4800, 9600, 14400, 19200, 38400, 57600, 115200, 230400,
@@ -267,6 +277,12 @@ def _poll_ready(poller: select.poll, abort_fd: int, timeout: Timeout) -> bool | 
     return True
 
 
+def _write_expired(timeout: Timeout, deadline: float | None) -> bool:
+    if timeout.is_non_blocking:
+        return deadline is not None and Timeout.TIME() >= deadline
+    return timeout.expired()
+
+
 class _BoundSerial(Serial):
     """Keep pyserial's tty setup, but poll the pinned fd without FD_SETSIZE limits."""
 
@@ -313,12 +329,16 @@ class _BoundSerial(Serial):
         self._lease.check(self.fd)
         super()._reconfigure_port(force_update=force_update)
 
-    def write(self, data: bytes) -> int:
+    def write(self, data: bytes, *, deadline: float | None = None) -> int:
         written = 0
         try:
             if not self.is_open:
                 raise PortNotOpenError()
-            timeout = Timeout(self._write_timeout)
+            duration = self._write_timeout
+            timeout = Timeout(float("inf") if deadline is not None and duration is None else duration)
+            if deadline is not None and not timeout.is_non_blocking:
+                # Poll and each short-write retry use the same absolute cap.
+                timeout.target_time = min(timeout.target_time, deadline)
             fd = self.fd
             self._lease.check(fd)
             payload = memoryview(to_bytes(data))
@@ -338,7 +358,7 @@ class _BoundSerial(Serial):
                             break
                         raise SerialTimeoutException("Write timeout")
                     self._lease.check(fd)
-                    if not timeout.is_non_blocking and timeout.expired():
+                    if _write_expired(timeout, deadline):
                         raise SerialTimeoutException("Write timeout")
                     count = os.write(fd, payload[written:] if written else payload)
                 except AdapterIdentityError as exc:
@@ -362,7 +382,7 @@ class _BoundSerial(Serial):
             # Fail closed if kernel submission itself overran the write deadline, even when all
             # bytes were accepted: callers treat an over-budget write as indeterminate rather than
             # continuing silently into drain/readback.
-            if written == len(payload) and not timeout.is_non_blocking and timeout.expired():
+            if written == len(payload) and _write_expired(timeout, deadline):
                 raise SerialTimeoutException(f"Write timeout after accepting {written} bytes")
             return written
         finally:
@@ -452,8 +472,14 @@ class _BoundSerial(Serial):
     def out_waiting(self) -> int:
         if not self.is_open:
             raise PortNotOpenError()
-        self._lease.check(self.fd)
-        return super().out_waiting
+        fd = self.fd
+        self._lease.check(fd)
+        waiting = super().out_waiting
+        if waiting == 0:
+            # A disconnect can discard the queue during TIOCOUTQ. Don't
+            # treat zero as a drain receipt for a tty generation now gone.
+            self._lease.check(fd)
+        return waiting
 
     def flush(self) -> None:
         if getattr(self, "_closing", False):
@@ -542,6 +568,51 @@ def _read_within(ser: _BoundSerial, size: int, time_left: float) -> bytes:
     return read_avail(size) if callable(read_avail) else ser.read(size)
 
 
+def _receive_uart(
+    ser: _BoundSerial,
+    duration: float,
+    idle_timeout: float | None,
+    stop_pattern: re.Pattern[bytes] | None,
+    *,
+    limit: int,
+    retain: Callable[[bytes], None],
+    probe_overflow: bool = False,
+) -> tuple[int, str]:
+    """Retain whole reads up to the cap and report the actual stop condition."""
+    deadline = time.monotonic() + duration
+    stop_at = deadline
+    reason = "timeout"
+    remaining = limit
+    tail = bytearray() if stop_pattern is not None else None
+    while (wait_budget := stop_at - time.monotonic()) > 0:
+        data = _read_within(ser, min(4096, remaining + probe_overflow), wait_budget)
+        if not data:
+            # Use the earlier deadline even if the poll or scheduler wakes
+            # after both have expired. The overall window wins an exact tie.
+            pause = min(0.005, stop_at - time.monotonic())
+            if pause > 0:
+                time.sleep(pause)
+            continue
+        size = len(data)
+        if size > remaining:
+            if remaining:
+                retain(data[:remaining])
+            return limit, "byte_limit"
+        retain(data)
+        remaining -= size
+        if not remaining and not probe_overflow:
+            return limit, "byte_limit"
+        if idle_timeout is not None:
+            idle_at = time.monotonic() + idle_timeout
+            if idle_at < deadline:
+                stop_at, reason = idle_at, "idle_timeout"
+            else:
+                stop_at, reason = deadline, "timeout"
+        if stop_pattern is not None and tail is not None and _stop_regex_matches(stop_pattern, tail, data):
+            return limit - remaining, "regex_match"
+    return limit - remaining, reason
+
+
 def capture(
     *,
     endpoint: SerialEndpoint,
@@ -570,57 +641,11 @@ def capture(
         stopbits=stopbits,
     )
     chunks: list[bytes] = []
-    bytes_captured = 0
-    capture_truncated = False
-    stop_reason = "timeout"
-    last_rx_at: float | None = None
-    regex_tail = bytearray()
-    deadline = time.monotonic() + duration_sec
     try:
         with closing(ser):
-            while True:
-                now = time.monotonic()
-                time_left = deadline - now
-                if time_left <= 0:
-                    break
-                # Idle timeout only arms after the first byte arrives so slow-starting
-                # commands still wait up to duration_sec for their initial response.
-                if idle_timeout is not None and last_rx_at is not None:
-                    idle_left = (last_rx_at + idle_timeout) - now
-                    if idle_left <= 0:
-                        stop_reason = "idle_timeout"
-                        break
-                    wait_budget = min(time_left, idle_left)
-                else:
-                    wait_budget = time_left
-                remaining = MAX_CAPTURE_BYTES - bytes_captured
-                data = _read_within(ser, min(4096, remaining), wait_budget)
-                if data:
-                    if len(data) > remaining:
-                        data = data[:remaining]
-                    chunks.append(data)
-                    bytes_captured += len(data)
-                    last_rx_at = time.monotonic()
-                    if stop_pattern is not None:
-                        _append_regex_tail(regex_tail, data)
-                    if bytes_captured >= MAX_CAPTURE_BYTES:
-                        capture_truncated = True
-                        stop_reason = "byte_limit"
-                        break
-                    if stop_pattern is not None and stop_pattern.search(regex_tail) is not None:
-                        stop_reason = "regex_match"
-                        break
-                else:
-                    now = time.monotonic()
-                    if idle_timeout is not None and last_rx_at is not None and (now - last_rx_at) >= idle_timeout:
-                        stop_reason = "idle_timeout"
-                        break
-                    if (time_left := deadline - now) > 0:
-                        sleep_for = min(0.005, time_left)
-                        if idle_timeout is not None and last_rx_at is not None:
-                            sleep_for = min(sleep_for, max(0.0, (last_rx_at + idle_timeout) - now))
-                        if sleep_for > 0:
-                            time.sleep(sleep_for)
+            bytes_captured, stop_reason = _receive_uart(
+                ser, duration_sec, idle_timeout, stop_pattern, limit=MAX_CAPTURE_BYTES, retain=chunks.append,
+            )
     except AdapterIdentityError:
         raise
     except Exception as exc:
@@ -629,8 +654,8 @@ def capture(
     base = f"serial_{artifact_tag()}"
     raw_name = f"{base}.bin"
     log_name = f"{base}.log"
-    # A byte beyond the longest possible UTF-8 prefix preserves truncation detection.
-    preview_remaining = 4 * PREVIEW_LIMIT + 1
+    # Include enough bytes to detect text beyond the limit in either encoding.
+    preview_remaining = (PREVIEW_LIMIT + 1) // 3 + 1 if encoding_preview == "hex" else 4 * PREVIEW_LIMIT + 1
     prefix = bytearray()
     for chunk in chunks:
         size = len(chunk)
@@ -641,22 +666,33 @@ def capture(
         preview_remaining -= size
         if not preview_remaining:
             break
-    preview, preview_truncated = preview_text(prefix, encoding_preview, PREVIEW_LIMIT)
     try:
-        with pin_private_directory(workspace) as directory, directory.open_new_file(raw_name, binary=True) as raw_file:
-            # Keep completed raw evidence if the preview cannot be created.
+        with (
+            pin_private_directory(workspace) as directory,
+            PinnedArtifact(directory, "serial_raw", publishable=True) as raw,
+        ):
             digest = hashlib.sha256()
-            for chunk in chunks:
-                raw_file.write(chunk)
-                digest.update(chunk)
-            raw_file.flush()
-            with directory.open_new_file(log_name) as log_file:
-                log_file.write(preview + "\n")
-                log_file.flush()
-                directory.require_written_file(raw_name, raw_file.fileno())
-                directory.require_written_file(log_name, log_file.fileno())
-                directory.require_current()
-    except OSError as exc:
+            with os.fdopen(raw.fd, "wb", closefd=False) as raw_file:
+                for chunk in chunks:
+                    raw_file.write(chunk)
+                    digest.update(chunk)
+            chunks.clear()
+            raw_sha, raw_stat = raw.sha256(bytes_captured)
+            if raw_sha != digest.hexdigest():
+                raise WorkspaceViolation("staged UART raw file does not match the captured bytes")
+            raw_receipt = publish_artifact_files(directory, (raw_name, raw, raw_stat))
+
+            # A preview failure must not roll back the committed raw evidence.
+            preview, preview_truncated = preview_text(prefix, encoding_preview, PREVIEW_LIMIT)
+            rendered = (preview + "\n").encode("utf-8")
+            with PinnedArtifact(directory, "serial_preview", publishable=True) as log:
+                with os.fdopen(log.fd, "wb", closefd=False) as handle:
+                    handle.write(rendered)
+                log_sha, log_stat = log.sha256(len(rendered))
+                if log_sha != bytes_sha256(rendered):
+                    raise WorkspaceViolation("staged UART preview does not match the rendered bytes")
+                publish_artifact_files(raw_receipt, (log_name, log, log_stat))
+    except (OSError, WorkspaceViolation) as exc:
         raise WorkspaceViolation(f"cannot save serial capture {base} in {workspace}: {exc}") from exc
     return SerialCaptureResult(
         port=port,
@@ -665,9 +701,9 @@ def capture(
         raw_path=str(directory.path / raw_name),
         workspace_rel_path=raw_name,
         preview_log_path=str(directory.path / log_name),
-        sha256=digest.hexdigest(),
+        sha256=raw_sha,
         preview=preview,
-        capture_truncated=capture_truncated,
+        capture_truncated=stop_reason == "byte_limit",
         preview_truncated=preview_truncated,
         stop_reason=stop_reason,
     )

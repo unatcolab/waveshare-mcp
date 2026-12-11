@@ -845,8 +845,8 @@ def build_server(
         Accepts only uart-class aliases. The CAN adapter and Flipper ports are
         rejected. Opening a port can toggle DTR/RTS; wire accordingly. Optional
         ``idle_timeout_sec`` (0.05..10s, armed after the first received byte) and
-        ``stop_on_regex`` (searched against the trailing 4 KiB) return early once
-        console output finishes.
+        ``stop_on_regex`` (searched against an overlapping trailing window of
+        up to 8 KiB) return early once console output finishes.
         """
         async with _audit_adapter_refusal(ctx, "capture_serial"):
             idle_timeout = validate_idle_timeout(idle_timeout_sec)
@@ -1200,6 +1200,8 @@ def build_server(
                         stop_on_regex=compiled_stop,
                     )
                     outcome["bytes_written"] = written
+                    if log_path is not None:
+                        outcome["log_path"] = str(log_path)
                 echo_note = (
                     "read-back may include own transmit echo"
                     if readback and device.spec.alias == "isolated_multibus"
@@ -1379,6 +1381,7 @@ def build_server(
                     outcome.update(
                         frames_submitted=result.frames_submitted,
                         adapter_restored_silent=result.adapter_restored_silent,
+                        log_path=result.log_path,
                     )
                 return result
 

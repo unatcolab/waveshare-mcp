@@ -11,6 +11,10 @@ from .errors import GhidraError, GhidraProgramNotLoaded, ToolInputError
 
 MAX_REQUEST_BYTES = 1024 * 1024  # Excludes the framing newline.
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # Excludes the framing newline.
+MAX_STRUCT_FIELDS = 256
+MAX_STRUCT_OFFSET = 0x100000
+MAX_SIGNATURE_ITEMS = 32
+
 _MAX_DEPTH = 64
 _STRING_CHUNK = 32 * 1024
 _PLAIN_STRING = re.compile(r"[\x20\x21\x23-\x5b\x5d-\x7e]*")
@@ -133,6 +137,8 @@ def encode_response(message: dict[str, Any]) -> bytes:
     except ValueError:
         error = "Ghidra returned an invalid JSON response"
     failure = {"id": message["id"], "ok": False, "error_code": GhidraError.code, "error": error}
+    if message.get("worker_exiting") is True:
+        failure["worker_exiting"] = True
     return _JSON_ENCODER.encode(failure).encode("utf-8")
 
 
@@ -150,9 +156,12 @@ def decode_response(line: bytes, req_id: int) -> dict[str, Any]:
     code = response.get("error_code")
     if (
         ok is False
-        and len(response) == 4
         and isinstance(code, str)
         and code in _ERROR_CODES
+        and (
+            len(response) == 4
+            or (len(response) == 5 and response.get("worker_exiting") is True and code == GhidraError.code)
+        )
         and isinstance(response.get("error"), str)
         and response["error"]
     ):

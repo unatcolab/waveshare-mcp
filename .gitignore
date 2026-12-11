@@ -3,6 +3,7 @@ session-logs/
 session_logs/
 .impeccable/
 PRODUCT.md
+FUTURE_FEATURES.md
 .claude/
 .codex/
 .gemini/

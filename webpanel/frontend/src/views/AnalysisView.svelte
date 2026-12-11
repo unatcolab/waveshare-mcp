@@ -76,11 +76,14 @@
   let langRes = $state<GhidraLanguageListResult | null>(null);
   let languageId = $state('');
   let baseAddress = $state('');
+  let languageFromHeader = false;
+  let baseFromHeader = false;
   let forceReanalyze = $state(false);
   let analyzeOnOpen = $state(true);
   let analysisTimeoutSec = $state(120);
   let openingGhidra = $state(false);
   let ghidraProg = $state<GhidraOpenBinaryResult | null>(null);
+  let ghidraOpenGen = 0;
 
   const FUNCTION_PAGE_SIZE = 100;
   let ghidraListMode = $state<'functions' | 'strings'>('functions');
@@ -96,7 +99,7 @@
   let loadingGhidraStrs = $state(false);
   let ghidraStrs = $state<GhidraStringsXrefsResult | null>(null);
 
-  let selectedFn = $state<string | null>(null);
+  let selectedFn = $state<{ address: string } | null>(null);
   let fnDetailTab = $state<'decompile' | 'disasm' | 'xrefs'>('decompile');
   let loadingDetail = $state(false);
   let decompileRes = $state<GhidraDecompileResult | null>(null);
@@ -119,10 +122,9 @@
   let rangeAnalyzeRes = $state<GhidraAnalyzeRangeResult | null>(null);
   let hasAutoSelectedTarget = false;
 
-  // Monotonic request counters prevent stale out-of-order responses from overwriting newer selections.
-  let headersReqSeq = 0;
-  let entropyReqSeq = 0;
-  let stringsReqSeq = 0;
+  // Target transitions retire all triage requests; list/detail requests can also supersede one another.
+  let triageSeq = 0;
+  let langSearchSeq = 0;
   let fnReqSeq = 0;
   let ghidraStrReqSeq = 0;
   let detailReqSeq = 0;
@@ -142,7 +144,11 @@
       code: `from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB\npath = next(iter(INPUTS.values()))\ncode = path.read_bytes()[:128]\nmd = Cs(CS_ARCH_ARM, CS_MODE_THUMB)\nfor insn in md.disasm(code, 0x08000000):\n    print(f"0x{insn.address:08x}: {insn.mnemonic} {insn.op_str}")\n`,
     },
   ];
-  let pyInputs = $state<string[]>([]);
+  let pyDefaultInput = $state('');
+  let pyExtraInputs = $state<string[]>([]);
+  const pyInputs = $derived(
+    pyDefaultInput ? [pyDefaultInput, ...pyExtraInputs.filter((path) => path !== pyDefaultInput)] : pyExtraInputs,
+  );
   let pyTimeout = $state(10);
   let pySaveOutputs = $state(false);
   let pyCode = $state(PY_PRESETS[0].code);
@@ -151,6 +157,7 @@
 
   const artifacts = $derived(bench.artifacts?.artifacts ?? []);
   const canRun = $derived(bench.canInvokeAnalysis);
+  const canUseProgram = $derived(canRun && !openingGhidra && ghidraProg !== null);
   const baseAddressError = $derived.by((): string | null => {
     const raw = baseAddress.trim();
     if (!raw) return null;
@@ -161,26 +168,32 @@
     const incoming = bench.selectedAnalysisFile;
     if (incoming) {
       untrack(() => {
-        targetPath = incoming;
-        hasAutoSelectedTarget = true;
+        selectTarget(incoming);
         bench.selectedAnalysisFile = null;
-        if (incoming && !pyInputs.includes(incoming)) {
-          pyInputs = [incoming];
-        }
       });
       return;
     }
     const first = artifacts[0]?.path;
     if (!hasAutoSelectedTarget && first) {
-      untrack(() => {
-        if (!targetPath) {
-          targetPath = first;
-          hasAutoSelectedTarget = true;
-          if (pyInputs.length === 0) pyInputs = [first];
-        }
-      });
+      untrack(() => selectTarget(first));
     }
   });
+
+  $effect(() => () => {
+    ghidraOpenGen += 1;
+    triageSeq += 1;
+  });
+
+  function sampledEntropyBytes(result: EntropyScanResult & { sampled_bytes?: number }): number {
+    let bytes = 0;
+    let end = 0;
+    // Regions are ordered by offset, but the final window can overlap the preceding region.
+    for (const region of result.regions) {
+      bytes += region.end - Math.max(end, region.start);
+      end = region.end;
+    }
+    return Math.min(bytes, result.sampled_bytes ?? bytes);
+  }
 
   function entropyColor(cls: string): string {
     switch (cls) {
@@ -198,17 +211,37 @@
   }
 
   function selectTarget(relPath: string): void {
+    if (relPath === targetPath) return;
     targetPath = relPath;
-    if (relPath && !pyInputs.includes(relPath)) {
-      pyInputs = [relPath];
-    }
+    hasAutoSelectedTarget = true;
+    pyDefaultInput = relPath;
+    triageSeq += 1;
+    inspectingHeaders = false;
+    scanningEntropy = false;
+    extractingStrings = false;
+    unpacking = false;
+    reconstructing = false;
+    headersRes = null;
+    entropyRes = null;
+    stringsRes = null;
+    unpackRes = null;
+    reconRes = null;
+    showRawTools = false;
+    if (languageFromHeader) languageId = '';
+    if (baseFromHeader) baseAddress = '';
+    languageFromHeader = false;
+    baseFromHeader = false;
   }
 
   function togglePyInput(relPath: string): void {
     if (pyInputs.includes(relPath)) {
-      pyInputs = pyInputs.filter((p) => p !== relPath);
-    } else if (pyInputs.length < 64) {
-      pyInputs = [...pyInputs, relPath];
+      if (pyDefaultInput === relPath) pyDefaultInput = '';
+      pyExtraInputs = pyExtraInputs.filter((path) => path !== relPath);
+    } else if (relPath === targetPath) {
+      pyDefaultInput = relPath;
+    } else if (pyExtraInputs.length < 63) {
+      // Leave a slot for the default mount on the next target transition.
+      pyExtraInputs = [...pyExtraInputs, relPath];
     }
   }
 
@@ -235,23 +268,23 @@
   // ── Triage Actions ──────────────────────────────────────────────────────────
 
   async function runInspectHeaders(): Promise<void> {
-    if (!targetPath) return;
-    const reqId = ++headersReqSeq;
+    if (!bench.canInvokeAnalysis || !targetPath || inspectingHeaders) return;
+    const reqId = triageSeq;
     inspectingHeaders = true;
     try {
       const res = await bench.callTool<InspectHeadersResult>('inspect_binary_headers', {
         path: targetPath,
         run_binwalk: runBinwalk,
       });
-      if (reqId === headersReqSeq && res.ok && res.result) headersRes = res.result;
+      if (reqId === triageSeq && res.ok && res.result) headersRes = res.result;
     } finally {
-      if (reqId === headersReqSeq) inspectingHeaders = false;
+      if (reqId === triageSeq) inspectingHeaders = false;
     }
   }
 
   async function runEntropyScan(): Promise<void> {
-    if (!targetPath) return;
-    const reqId = ++entropyReqSeq;
+    if (!bench.canInvokeAnalysis || !targetPath || scanningEntropy) return;
+    const reqId = triageSeq;
     scanningEntropy = true;
     try {
       const res = await bench.callTool<EntropyScanResult>('scan_entropy', {
@@ -260,15 +293,15 @@
         step: 4096,
         max_windows: 512,
       });
-      if (reqId === entropyReqSeq && res.ok && res.result) entropyRes = res.result;
+      if (reqId === triageSeq && res.ok && res.result) entropyRes = res.result;
     } finally {
-      if (reqId === entropyReqSeq) scanningEntropy = false;
+      if (reqId === triageSeq) scanningEntropy = false;
     }
   }
 
   async function runExtractStrings(): Promise<void> {
-    if (!targetPath) return;
-    const reqId = ++stringsReqSeq;
+    if (!bench.canInvokeAnalysis || !targetPath || extractingStrings) return;
+    const reqId = triageSeq;
     extractingStrings = true;
     try {
       const args: Record<string, unknown> = {
@@ -279,14 +312,15 @@
       };
       if (strFilter.trim()) args.filter_substring = strFilter.trim();
       const res = await bench.callTool<ExtractStringsResult>('extract_binary_strings', args);
-      if (reqId === stringsReqSeq && res.ok && res.result) stringsRes = res.result;
+      if (reqId === triageSeq && res.ok && res.result) stringsRes = res.result;
     } finally {
-      if (reqId === stringsReqSeq) extractingStrings = false;
+      if (reqId === triageSeq) extractingStrings = false;
     }
   }
 
   async function runUnpackSignatures(): Promise<void> {
-    if (!targetPath) return;
+    if (!bench.canInvokeAnalysis || !targetPath || unpacking) return;
+    const reqId = triageSeq;
     unpacking = true;
     try {
       const res = await bench.callTool<UnpackSignaturesResult>('unpack_firmware_signatures', {
@@ -294,32 +328,41 @@
         max_extract_mb: 64,
       });
       if (res.ok && res.result) {
-        unpackRes = res.result;
+        if (reqId === triageSeq) unpackRes = res.result;
         void bench.refreshArtifacts();
       }
     } finally {
-      unpacking = false;
+      if (reqId === triageSeq) unpacking = false;
     }
   }
 
   // ── Headless Ghidra Actions ─────────────────────────────────────────────────
 
   async function runSearchLanguages(): Promise<void> {
+    if (!bench.canInvokeAnalysis || searchingLangs) return;
+    const reqId = ++langSearchSeq;
     searchingLangs = true;
     try {
       const res = await bench.callTool<GhidraLanguageListResult>('re_list_languages', {
         query: langQuery.trim(),
         limit: 25,
       });
-      if (res.ok && res.result) langRes = res.result;
+      if (reqId === langSearchSeq && res.ok && res.result) langRes = res.result;
     } finally {
-      searchingLangs = false;
+      if (reqId === langSearchSeq) searchingLangs = false;
     }
   }
 
   async function runOpenBinary(): Promise<void> {
-    if (!targetPath || baseAddressError) return;
+    if (!bench.canInvokeAnalysis || !targetPath || openingGhidra || baseAddressError) return;
+    const openGen = ++ghidraOpenGen;
     openingGhidra = true;
+    loadingFns = false;
+    loadingGhidraStrs = false;
+    loadingDetail = false;
+    runningRawTool = null;
+    runningRich = false;
+    savingAnnotation = false;
     try {
       const clampedTimeout = Math.max(5, Math.min(600, Math.trunc(Number(analysisTimeoutSec) || 120)));
       const args: Record<string, unknown> = {
@@ -331,32 +374,51 @@
       if (languageId.trim()) args.language_id = languageId.trim();
       if (baseAddress.trim()) args.base_address = baseAddress.trim();
       const res = await bench.callTool<GhidraOpenBinaryResult>('re_open_binary', args);
-      if (res.ok && res.result) {
-        ghidraProg = res.result;
-        fnList = null;
-        ghidraListMode = 'functions';
-        selectedFn = null;
-        decompileRes = null;
-        disasmRes = null;
-        xrefsRes = null;
-        ghidraStrs = null;
-        memReadRes = null;
-        byteSearchRes = null;
-        rangeAnalyzeRes = null;
-        rawToolAddr = res.result.image_base || '';
-        ghidraStrReqSeq += 1;
-        loadingGhidraStrs = false;
-        detailReqSeq += 1;
-        loadingDetail = false;
-        await loadFunctions(0);
-      }
+      if (openGen !== ghidraOpenGen || !res.ok || !res.result) return;
+      ghidraProg = res.result;
+      fnList = null;
+      appliedFnFilter = '';
+      ghidraListMode = 'functions';
+      selectedFn = null;
+      fnDetailTab = 'decompile';
+      decompileRes = null;
+      disasmRes = null;
+      xrefsRes = null;
+      ghidraStrs = null;
+      memReadRes = null;
+      byteSearchRes = null;
+      rangeAnalyzeRes = null;
+      renameInput = '';
+      commentInput = '';
+      annotationSavedMsg = null;
+      richMsg = null;
+      lblAddr = '';
+      rawToolAddr = res.result.image_base || '';
+      rawToolName = '';
+      rawToolPattern = '';
     } finally {
-      openingGhidra = false;
+      if (openGen === ghidraOpenGen) {
+        ghidraOpenGen += 1;
+        openingGhidra = false;
+      }
     }
+    return runListFunctions();
+  }
+
+  function isCurrentProgram(openGen: number, progId: string): boolean {
+    return openGen === ghidraOpenGen && ghidraProg?.program_id === progId;
+  }
+
+  async function runListFunctions(nextOffset = 0): Promise<void> {
+    if (openingGhidra || !ghidraProg) return;
+    if (!bench.canInvokeAnalysis || loadingFns) return;
+    return loadFunctions(nextOffset);
   }
 
   async function loadFunctions(nextOffset = 0): Promise<void> {
-    if (!ghidraProg) return;
+    if (openingGhidra || !ghidraProg) return;
+    if (!bench.canInvokeAnalysis) return;
+    const openGen = ghidraOpenGen;
     const reqId = ++fnReqSeq;
     const progId = ghidraProg.program_id;
     loadingFns = true;
@@ -370,17 +432,19 @@
       };
       if (filter) args.name_filter = filter;
       const res = await bench.callTool<GhidraFunctionListResult>('re_list_functions', args);
-      if (reqId === fnReqSeq && ghidraProg?.program_id === progId && res.ok && res.result) {
+      if (reqId === fnReqSeq && isCurrentProgram(openGen, progId) && res.ok && res.result) {
         fnList = res.result;
         appliedFnFilter = filter;
       }
     } finally {
-      if (reqId === fnReqSeq) loadingFns = false;
+      if (reqId === fnReqSeq && isCurrentProgram(openGen, progId)) loadingFns = false;
     }
   }
 
   async function loadGhidraStrings(): Promise<void> {
-    if (!ghidraProg) return;
+    if (openingGhidra || !ghidraProg) return;
+    if (!bench.canInvokeAnalysis || loadingGhidraStrs) return;
+    const openGen = ghidraOpenGen;
     const reqId = ++ghidraStrReqSeq;
     const progId = ghidraProg.program_id;
     loadingGhidraStrs = true;
@@ -391,97 +455,115 @@
       };
       if (ghidraStrFilter) args.filter_substring = ghidraStrFilter;
       const res = await bench.callTool<GhidraStringsXrefsResult>('re_get_strings_xrefs', args);
-      if (reqId === ghidraStrReqSeq && ghidraProg?.program_id === progId && res.ok && res.result) {
+      if (reqId === ghidraStrReqSeq && isCurrentProgram(openGen, progId) && res.ok && res.result) {
         ghidraStrs = res.result;
       }
     } finally {
-      if (reqId === ghidraStrReqSeq) loadingGhidraStrs = false;
+      if (reqId === ghidraStrReqSeq && isCurrentProgram(openGen, progId)) loadingGhidraStrs = false;
     }
   }
 
   async function runDefineFunction(addrOverride?: string): Promise<void> {
-    if (!ghidraProg) return;
+    if (openingGhidra || !ghidraProg) return;
+    if (!bench.canInvokeAnalysis || runningRawTool !== null) return;
     const addr = (addrOverride ?? rawToolAddr).trim();
     if (!addr) return;
+    const openGen = ghidraOpenGen;
+    const progId = ghidraProg.program_id;
+    const detailId = detailReqSeq;
     runningRawTool = 'define';
     try {
-      const args: Record<string, unknown> = { program_id: ghidraProg.program_id, address: addr };
+      const args: Record<string, unknown> = { program_id: progId, address: addr };
       if (!addrOverride && rawToolName.trim()) args.name = rawToolName.trim();
       const res = await bench.callTool<GhidraDefineFunctionResult>('re_define_function', args);
+      if (!isCurrentProgram(openGen, progId)) return;
       if (res.ok && res.result) {
         await loadFunctions(0);
-        await inspectFunction(res.result.address, 'decompile');
+        if (!isCurrentProgram(openGen, progId)) return;
+        if (detailId === detailReqSeq) await inspectFunction(res.result.address, 'decompile');
       }
     } finally {
-      runningRawTool = null;
+      if (isCurrentProgram(openGen, progId)) runningRawTool = null;
     }
   }
 
   async function runReadMemory(addrOverride?: string): Promise<void> {
-    if (!ghidraProg) return;
+    if (openingGhidra || !ghidraProg) return;
+    if (!bench.canInvokeAnalysis || runningRawTool !== null) return;
     const addr = (addrOverride ?? rawToolAddr).trim();
     if (!addr) return;
+    const openGen = ghidraOpenGen;
+    const progId = ghidraProg.program_id;
     runningRawTool = 'read';
     try {
       const len = Math.max(1, Math.min(4096, Math.trunc(Number(rawToolLen) || 256)));
       const res = await bench.callTool<GhidraReadMemoryResult>('re_read_memory', {
-        program_id: ghidraProg.program_id,
+        program_id: progId,
         address: addr,
         length: len,
       });
-      if (res.ok && res.result) memReadRes = res.result;
+      if (isCurrentProgram(openGen, progId) && res.ok && res.result) memReadRes = res.result;
     } finally {
-      runningRawTool = null;
+      if (isCurrentProgram(openGen, progId)) runningRawTool = null;
     }
   }
 
   async function runSearchBytes(): Promise<void> {
-    if (!ghidraProg || !rawToolPattern.trim()) return;
+    if (openingGhidra || !ghidraProg) return;
+    if (!bench.canInvokeAnalysis || runningRawTool !== null || !rawToolPattern.trim()) return;
+    const openGen = ghidraOpenGen;
+    const progId = ghidraProg.program_id;
     runningRawTool = 'search';
     try {
       const res = await bench.callTool<GhidraSearchBytesResult>('re_search_bytes', {
-        program_id: ghidraProg.program_id,
+        program_id: progId,
         pattern_hex: rawToolPattern.trim(),
         limit: 50,
       });
-      if (res.ok && res.result) byteSearchRes = res.result;
+      if (isCurrentProgram(openGen, progId) && res.ok && res.result) byteSearchRes = res.result;
     } finally {
-      runningRawTool = null;
+      if (isCurrentProgram(openGen, progId)) runningRawTool = null;
     }
   }
 
   async function runAnalyzeRange(): Promise<void> {
-    if (!ghidraProg || !rawToolAddr.trim()) return;
+    if (openingGhidra || !ghidraProg) return;
+    if (!bench.canInvokeAnalysis || runningRawTool !== null || !rawToolAddr.trim()) return;
+    const openGen = ghidraOpenGen;
+    const progId = ghidraProg.program_id;
     runningRawTool = 'range';
     try {
       const len = Math.max(16, Math.min(4194304, Math.trunc(Number(rawToolLen) || 4096)));
       const res = await bench.callTool<GhidraAnalyzeRangeResult>('re_analyze_range', {
-        program_id: ghidraProg.program_id,
+        program_id: progId,
         start_address: rawToolAddr.trim(),
         length: len,
         disassemble: true,
         timeout_sec: 60,
       });
+      if (openGen !== ghidraOpenGen || ghidraProg?.program_id !== progId) return;
       if (res.ok && res.result) {
         rangeAnalyzeRes = res.result;
         ghidraProg = { ...ghidraProg, function_count: res.result.total_functions };
         await loadFunctions(0);
       }
     } finally {
-      runningRawTool = null;
+      if (isCurrentProgram(openGen, progId)) runningRawTool = null;
     }
   }
 
   async function inspectFunction(addressOrName: string, tab: 'decompile' | 'disasm' | 'xrefs' = fnDetailTab): Promise<void> {
-    if (!ghidraProg) return;
+    if (openingGhidra || !ghidraProg) return;
+    if (!bench.canInvokeAnalysis) return;
+    const openGen = ghidraOpenGen;
     const reqId = ++detailReqSeq;
     const progId = ghidraProg.program_id;
-    if (selectedFn !== addressOrName) {
+    if (selectedFn?.address !== addressOrName) {
       decompileRes = null;
       disasmRes = null;
       xrefsRes = null;
     }
-    selectedFn = addressOrName;
+    selectedFn = { address: addressOrName };
     fnDetailTab = tab;
     annotationSavedMsg = null;
     loadingDetail = true;
@@ -492,9 +574,9 @@
           address_or_name: addressOrName,
           timeout_sec: 30,
         });
-        if (reqId === detailReqSeq && ghidraProg?.program_id === progId && res.ok && res.result) {
+        if (reqId === detailReqSeq && isCurrentProgram(openGen, progId) && res.ok && res.result) {
           decompileRes = res.result;
-          selectedFn = res.result.address;
+          selectedFn = { address: res.result.address };
           renameInput = res.result.name;
           commentInput = res.result.comment ?? '';
         }
@@ -504,7 +586,7 @@
           address_or_name: addressOrName,
           max_instructions: 250,
         });
-        if (reqId === detailReqSeq && ghidraProg?.program_id === progId && res.ok && res.result) {
+        if (reqId === detailReqSeq && isCurrentProgram(openGen, progId) && res.ok && res.result) {
           disasmRes = res.result;
         }
       } else {
@@ -514,17 +596,19 @@
           direction: 'both',
           limit: 100,
         });
-        if (reqId === detailReqSeq && ghidraProg?.program_id === progId && res.ok && res.result) {
+        if (reqId === detailReqSeq && isCurrentProgram(openGen, progId) && res.ok && res.result) {
           xrefsRes = res.result;
         }
       }
     } finally {
-      if (reqId === detailReqSeq) loadingDetail = false;
+      if (reqId === detailReqSeq && isCurrentProgram(openGen, progId)) loadingDetail = false;
     }
   }
 
   async function saveAnnotation(): Promise<void> {
-    if (!ghidraProg || !decompileRes) return;
+    if (openingGhidra || !ghidraProg) return;
+    if (!bench.canInvokeAnalysis || savingAnnotation || !decompileRes) return;
+    const openGen = ghidraOpenGen;
     const progId = ghidraProg.program_id;
     const address = decompileRes.address;
     const detailId = detailReqSeq;
@@ -541,26 +625,27 @@
       if (comment !== (decompileRes?.comment ?? '')) args.comment = comment;
       if (!args.new_name && args.comment === undefined) return;
       const res = await bench.callTool<GhidraAnnotateResult>('re_annotate_function', args);
-      if (res.ok && res.result && ghidraProg?.program_id === progId) {
-        const refresh = args.new_name ? loadFunctions(0) : undefined;
+      if (!isCurrentProgram(openGen, progId)) return;
+      if (res.ok && res.result) {
+        if (args.new_name) void loadFunctions(0);
         if (detailId === detailReqSeq) {
           const expectedDetailId = detailReqSeq + 1;
           await inspectFunction(res.result.address, 'decompile');
+          if (!isCurrentProgram(openGen, progId)) return;
           if (expectedDetailId === detailReqSeq) {
             annotationSavedMsg = `Saved ${res.result.old_name} → ${res.result.name}`;
           }
         }
-        await refresh;
       }
     } finally {
-      savingAnnotation = false;
+      if (isCurrentProgram(openGen, progId)) savingAnnotation = false;
     }
   }
 
   // ── Sandboxed Python Action ─────────────────────────────────────────────────
 
   async function runSandboxPython(): Promise<void> {
-    if (!pyCode.trim()) return;
+    if (!bench.canInvokeAnalysis || runningPy || !pyCode.trim()) return;
     runningPy = true;
     try {
       const res = await bench.callTool<SandboxPythonResult>('run_analysis_python', {
@@ -578,13 +663,18 @@
     }
   }
 
-  function applyCortexHint(lang: string, baseHint?: string): void {
+  function applyHeaderHint(lang: string, baseHint?: string): void {
     languageId = lang;
-    if (baseHint) baseAddress = baseHint;
+    languageFromHeader = true;
+    if (baseHint) {
+      baseAddress = baseHint;
+      baseFromHeader = true;
+    }
   }
 
   async function runReconstructDump(): Promise<void> {
-    if (!targetPath) return;
+    if (!bench.canInvokeAnalysis || !targetPath || reconstructing) return;
+    const reqId = triageSeq;
     reconstructing = true;
     try {
       const res = await bench.callTool<ReconstructBinaryResult>('reconstruct_binary_dump', {
@@ -593,38 +683,50 @@
         word_endianness: reconEndian,
       });
       if (res.ok && res.result) {
-        reconRes = res.result;
+        if (reqId === triageSeq) reconRes = res.result;
         void bench.refreshArtifacts();
       }
     } finally {
-      reconstructing = false;
+      if (reqId === triageSeq) reconstructing = false;
     }
   }
 
   async function runLabelAddress(): Promise<void> {
-    if (!ghidraProg || !lblAddr.trim()) return;
+    if (openingGhidra || !ghidraProg) return;
+    if (!bench.canInvokeAnalysis || runningRich || !lblAddr.trim()) return;
+    const openGen = ghidraOpenGen;
+    const progId = ghidraProg.program_id;
+    const targetAddr = selectedFn?.address ?? null;
+    const detailId = detailReqSeq;
+    const detailTab = fnDetailTab;
     runningRich = true;
     richMsg = null;
     try {
       const args: Record<string, unknown> = {
-        program_id: ghidraProg.program_id,
+        program_id: progId,
         address: lblAddr.trim(),
       };
       if (lblName.trim()) args.label = lblName.trim();
       if (lblType.trim()) args.data_type = lblType.trim();
       if (lblComment.trim()) args.comment = lblComment.trim();
       const res = await bench.callTool<GhidraLabelAddressResult>('re_label_address', args);
+      if (!isCurrentProgram(openGen, progId)) return;
       if (res.ok && res.result) {
         richMsg = `Labeled ${res.result.address}${res.result.label ? ` as ${res.result.label}` : ''}${res.result.data_type ? ` (${res.result.data_type})` : ''}`;
-        if (selectedFn) void inspectFunction(selectedFn, 'decompile');
+        if (targetAddr && detailId === detailReqSeq && selectedFn?.address === targetAddr && fnDetailTab === detailTab) {
+          void inspectFunction(targetAddr, detailTab);
+        }
       }
     } finally {
-      runningRich = false;
+      if (isCurrentProgram(openGen, progId)) runningRich = false;
     }
   }
 
   async function runDefineStruct(): Promise<void> {
-    if (!ghidraProg || !structName.trim()) return;
+    if (openingGhidra || !ghidraProg) return;
+    if (!bench.canInvokeAnalysis || runningRich || !structName.trim()) return;
+    const openGen = ghidraOpenGen;
+    const progId = ghidraProg.program_id;
     runningRich = true;
     richMsg = null;
     try {
@@ -636,26 +738,32 @@
         return;
       }
       const res = await bench.callTool<GhidraDefineStructResult>('re_define_struct', {
-        program_id: ghidraProg.program_id,
+        program_id: progId,
         name: structName.trim(),
         fields,
       });
-      if (res.ok && res.result) {
+      if (isCurrentProgram(openGen, progId) && res.ok && res.result) {
         richMsg = `Defined struct ${res.result.path} (${res.result.size_bytes} B, ${res.result.field_count} fields)`;
       }
     } finally {
-      runningRich = false;
+      if (isCurrentProgram(openGen, progId)) runningRich = false;
     }
   }
 
   async function runRetypeSelectedFn(): Promise<void> {
-    if (!ghidraProg || !selectedFn) return;
+    if (openingGhidra || !ghidraProg) return;
+    const targetFn = selectedFn;
+    if (!bench.canInvokeAnalysis || runningRich || !targetFn) return;
+    const openGen = ghidraOpenGen;
+    const progId = ghidraProg.program_id;
+    const detailId = detailReqSeq;
+    const detailTab = fnDetailTab;
     runningRich = true;
     richMsg = null;
     try {
       const args: Record<string, unknown> = {
-        program_id: ghidraProg.program_id,
-        address_or_name: selectedFn,
+        program_id: progId,
+        address_or_name: targetFn.address,
       };
       if (retypeReturn.trim()) args.return_type = retypeReturn.trim();
       if (retypeParamsJson.trim()) {
@@ -667,12 +775,15 @@
         }
       }
       const res = await bench.callTool<GhidraRetypeFunctionResult>('re_retype_function', args);
+      if (!isCurrentProgram(openGen, progId)) return;
       if (res.ok && res.result) {
         richMsg = `Retyped → ${res.result.signature}`;
-        void inspectFunction(selectedFn, 'decompile');
+        if (detailId === detailReqSeq && selectedFn?.address === targetFn.address && fnDetailTab === detailTab) {
+          void inspectFunction(targetFn.address, detailTab);
+        }
       }
     } finally {
-      runningRich = false;
+      if (isCurrentProgram(openGen, progId)) runningRich = false;
     }
   }
 </script>
@@ -719,7 +830,8 @@
           list="an-artifact-list"
           class="mono"
           type="text"
-          bind:value={targetPath}
+          value={targetPath}
+          oninput={(e) => selectTarget(e.currentTarget.value)}
           placeholder="dumps/firmware.bin"
         />
         <datalist id="an-artifact-list">
@@ -822,7 +934,7 @@
     </div>
 
     {#if reconRes}
-      <div class="sub-panel" transition:slide={{ duration: 150 }}>
+      <div class="sub-panel" in:slide={{ duration: 150 }}>
         <div class="meta-bar" style="margin-top:0">
           <span class="pill cyan mono">RECONSTRUCTED ({reconRes.detected_format})</span>
           <span class="pill {reconRes.checksum_verified ? 'emerald' : 'amber'} mono">
@@ -843,7 +955,7 @@
 
     <!-- Headers & Magic Signatures -->
     {#if headersRes}
-      <div class="sub-panel" transition:slide={{ duration: 160 }}>
+      <div class="sub-panel" in:slide={{ duration: 160 }}>
         <div class="meta-bar">
           <span class="pill cyan mono">{headersRes.path}</span>
           <span class="pill mono">{formatBytes(headersRes.size_bytes)}</span>
@@ -884,11 +996,12 @@
                     <td>{sig.description}</td>
                     <td>
                       {#if sig.suggested_language_id}
+                        {@const suggestedLanguageId = sig.suggested_language_id}
                         <button
                           class="tiny"
                           onclick={() =>
-                            applyCortexHint(
-                              sig.suggested_language_id || 'ARM:LE:32:Cortex',
+                            applyHeaderHint(
+                              suggestedLanguageId,
                               sig.reset_handler
                                 ? `0x${((Number.parseInt(sig.reset_handler, 16) & 0xffff0000) >>> 0).toString(16)}`
                                 : undefined,
@@ -918,31 +1031,46 @@
 
     <!-- Visual Shannon Entropy Bar & Coalesced Regions -->
     {#if entropyRes}
-      <div class="sub-panel" transition:slide={{ duration: 160 }}>
+      {@const totalSize = entropyRes.size_bytes}
+      {@const sampledBytes = sampledEntropyBytes(entropyRes)}
+      {@const partial = sampledBytes < totalSize}
+      <div class="sub-panel" in:slide={{ duration: 160 }}>
         <div class="meta-bar">
           <span class="pill cyan mono">ENTROPY MAP · {entropyRes.path}</span>
-          <span class="pill mono">overall H = {entropyRes.overall_entropy.toFixed(3)} / 8.0</span>
+          <span class="pill mono">
+            {partial ? 'Sampled entropy' : 'Overall entropy'} · H = {entropyRes.overall_entropy.toFixed(3)} / 8.0
+          </span>
+          {#if partial}
+            <span class="pill mono">
+              {Math.floor(sampledBytes * 1000 / totalSize) / 10}% coverage · {sampledBytes.toLocaleString()} / {totalSize.toLocaleString()} bytes sampled
+            </span>
+          {/if}
           <span class="pill mono">{entropyRes.regions.length} semantic region(s)</span>
           <div class="legend mono">
             <span><i class="sw" style="background:var(--bg-2)"></i>padding</span>
             <span><i class="sw" style="background:var(--cyan)"></i>code/text</span>
             <span><i class="sw" style="background:var(--violet)"></i>dense</span>
             <span><i class="sw" style="background:var(--amber)"></i>encrypted/compressed</span>
+            {#if partial}
+              <span><i class="sw entropy-unsampled"></i>unsampled</span>
+            {/if}
           </div>
         </div>
 
-        {#if entropyRes.size_bytes > 0 && entropyRes.regions.length > 0}
-          <div class="entropy-bar" aria-label="Firmware entropy distribution">
+        {#if totalSize > 0}
+          <div class="entropy-bar entropy-unsampled" role="img" aria-label="Firmware entropy distribution; hatched gaps are unsampled">
             {#each entropyRes.regions as reg (`${reg.start}-${reg.end}`)}
-              {@const pct = Math.max(0.5, (reg.length / entropyRes.size_bytes) * 100)}
+              {@const length = reg.end - reg.start}
               <div
                 class="ent-seg"
-                style="width: {pct}%; background: {entropyColor(reg.classification)}"
-                title="{reg.start_hex}..{reg.end_hex} ({formatBytes(reg.length)}) · {reg.classification} · avg H={reg.avg_entropy.toFixed(2)}"
+                style="left: {(reg.start / totalSize) * 100}%; width: {(length / totalSize) * 100}%; background: {entropyColor(reg.classification)}"
+                title="Offset {reg.start_hex} · {formatBytes(length)} · {reg.classification} · avg H={reg.avg_entropy.toFixed(2)}"
               ></div>
             {/each}
           </div>
+        {/if}
 
+        {#if entropyRes.regions.length > 0}
           <div class="table-wrap" style="max-height: 180px">
             <table class="data-table mono">
               <thead>
@@ -985,7 +1113,7 @@
 
     <!-- Extracted Strings -->
     {#if stringsRes}
-      <div class="sub-panel" transition:slide={{ duration: 160 }}>
+      <div class="sub-panel" in:slide={{ duration: 160 }}>
         <div class="meta-bar">
           <span class="pill cyan mono">STRINGS · {stringsRes.returned} shown{stringsRes.has_more ? '+' : ''}</span>
           <span class="pill mono">{stringsRes.encoding} · min {stringsRes.min_len}</span>
@@ -1017,7 +1145,7 @@
 
     <!-- Binwalk Extracted Files -->
     {#if unpackRes}
-      <div class="sub-panel" transition:slide={{ duration: 160 }}>
+      <div class="sub-panel" in:slide={{ duration: 160 }}>
         <div class="meta-bar">
           <span class="pill emerald mono">UNPACKED · {unpackRes.file_count} file(s)</span>
           <span class="mono muted">{unpackRes.extracted_dir}</span>
@@ -1071,12 +1199,26 @@
     <div class="field-grid">
       <div class="field" style="width: 195px">
         <label for="gh-lang">SLEIGH Language ID (optional)</label>
-        <input id="gh-lang" class="mono" type="text" bind:value={languageId} placeholder="auto (e.g. ARM:LE:32:Cortex)" />
+        <input
+          id="gh-lang"
+          class="mono"
+          type="text"
+          bind:value={languageId}
+          oninput={() => (languageFromHeader = false)}
+          placeholder="auto (e.g. ARM:LE:32:Cortex)"
+        />
       </div>
 
       <div class="field" style="width: 130px">
         <label for="gh-base">Base Addr (optional)</label>
-        <input id="gh-base" class="mono" type="text" bind:value={baseAddress} placeholder="0x08000000" />
+        <input
+          id="gh-base"
+          class="mono"
+          type="text"
+          bind:value={baseAddress}
+          oninput={() => (baseFromHeader = false)}
+          placeholder="0x08000000"
+        />
       </div>
 
       <div class="field" style="width: 112px">
@@ -1127,7 +1269,10 @@
             class="chip mono"
             class:sel={languageId === l.language_id}
             title={l.description}
-            onclick={() => (languageId = l.language_id)}
+            onclick={() => {
+              languageId = l.language_id;
+              languageFromHeader = false;
+            }}
           >
             {l.language_id}
           </button>
@@ -1137,6 +1282,7 @@
 
     {#if ghidraProg}
       <div class="sub-panel" transition:slide={{ duration: 160 }}>
+        <div class="mono ghidra-source"><span class="muted">Loaded program:</span> {ghidraProg.path}</div>
         <div class="meta-bar">
           <span class="pill violet mono">{ghidraProg.language_id}</span>
           <span class="pill mono">base {ghidraProg.image_base}</span>
@@ -1160,13 +1306,13 @@
           <input class="mono" style="width: 130px" type="text" bind:value={rawToolAddr} placeholder="0x01000000" aria-label="Target virtual address" />
           <input class="mono" style="width: 130px" type="text" bind:value={rawToolName} placeholder="fn name (opt)" aria-label="Optional function name" />
           <input class="mono" style="width: 82px" type="number" min="1" max="4194304" bind:value={rawToolLen} aria-label="Byte length" title="Length in bytes (Read Mem ≤4096, Analyze Range ≤4 MiB)" />
-          <button class="tiny primary" disabled={!canRun || !rawToolAddr.trim() || runningRawTool !== null} onclick={() => void runDefineFunction()}>
+          <button class="tiny primary" disabled={!canUseProgram || !rawToolAddr.trim() || runningRawTool !== null} onclick={() => void runDefineFunction()}>
             {runningRawTool === 'define' ? 'Defining…' : 'Define Fn'}
           </button>
-          <button class="tiny" disabled={!canRun || !rawToolAddr.trim() || runningRawTool !== null} onclick={() => void runReadMemory()}>
+          <button class="tiny" disabled={!canUseProgram || !rawToolAddr.trim() || runningRawTool !== null} onclick={() => void runReadMemory()}>
             {runningRawTool === 'read' ? 'Reading…' : 'Read Mem'}
           </button>
-          <button class="tiny" disabled={!canRun || !rawToolAddr.trim() || runningRawTool !== null} onclick={() => void runAnalyzeRange()}>
+          <button class="tiny" disabled={!canUseProgram || !rawToolAddr.trim() || runningRawTool !== null} onclick={() => void runAnalyzeRange()}>
             {runningRawTool === 'range' ? 'Analyzing…' : 'Analyze Range'}
           </button>
           <input
@@ -1178,7 +1324,7 @@
             aria-label="Hex byte search pattern"
             onkeydown={(e) => e.key === 'Enter' && void runSearchBytes()}
           />
-          <button class="tiny" disabled={!canRun || !rawToolPattern.trim() || runningRawTool !== null} onclick={() => void runSearchBytes()}>
+          <button class="tiny" disabled={!canUseProgram || !rawToolPattern.trim() || runningRawTool !== null} onclick={() => void runSearchBytes()}>
             {runningRawTool === 'search' ? 'Searching…' : 'Search Bytes'}
           </button>
         </div>
@@ -1190,7 +1336,7 @@
         {/if}
 
         {#if byteSearchRes}
-          <div class="raw-tool-out" transition:slide={{ duration: 140 }}>
+          <div class="raw-tool-out" in:slide={{ duration: 140 }}>
             <div class="meta-bar" style="margin-top:0">
               <span class="pill violet mono">SEARCH · {byteSearchRes.pattern}</span>
               <span class="pill mono">{byteSearchRes.returned}{byteSearchRes.truncated ? '+' : ''} match(es)</span>
@@ -1200,6 +1346,7 @@
               {#each byteSearchRes.matches.slice(0, 30) as hit (hit.address)}
                 <button
                   class="chip mono"
+                  disabled={!canUseProgram || (!hit.function_address && runningRawTool !== null)}
                   title={`${hit.block_name || ''} ${hit.function ? `in ${hit.function}` : '(no function — click to inspect memory)'}`}
                   onclick={() => {
                     rawToolAddr = hit.address;
@@ -1217,11 +1364,11 @@
         {/if}
 
         {#if memReadRes}
-          <div class="raw-tool-out" transition:slide={{ duration: 140 }}>
+          <div class="raw-tool-out" in:slide={{ duration: 140 }}>
             <div class="meta-bar" style="margin-top:0">
               <span class="pill cyan mono">MEM · {memReadRes.address} ({memReadRes.block_name} [{memReadRes.permissions}])</span>
               <span class="pill mono">{memReadRes.length} B</span>
-              <button class="tiny" onclick={() => void runDefineFunction(memReadRes?.address)}>Define Fn Here</button>
+              <button class="tiny" disabled={!canUseProgram || runningRawTool !== null} onclick={() => memReadRes && void runDefineFunction(memReadRes.address)}>Define Fn Here</button>
               <button class="tiny" style="margin-left:auto" onclick={() => (memReadRes = null)}>Close</button>
             </div>
             <pre class="code-box" style="max-height: 180px">{memReadRes.hex_dump.join('\n')}</pre>
@@ -1236,14 +1383,14 @@
               <input class="mono" style="width:140px" bind:value={lblName} placeholder="UART0_BASE" />
               <input class="mono" style="width:120px" bind:value={lblType} placeholder="uint32_t / struct" />
               <input class="mono" style="flex:1; min-width:140px" bind:value={lblComment} placeholder="Comment…" />
-              <button class="tiny primary" disabled={runningRich || !lblAddr.trim()} onclick={() => void runLabelAddress()}>
+              <button class="tiny primary" disabled={!canUseProgram || runningRich || !lblAddr.trim()} onclick={() => void runLabelAddress()}>
                 Label Address
               </button>
             </div>
             <div class="field-grid">
               <input class="mono" style="width:130px" bind:value={structName} placeholder="Struct name" />
               <input class="mono" style="flex:1; min-width:220px" bind:value={structFieldsJson} placeholder="JSON fields…" />
-              <button class="tiny primary" disabled={runningRich || !structName.trim()} onclick={() => void runDefineStruct()}>
+              <button class="tiny primary" disabled={!canUseProgram || runningRich || !structName.trim()} onclick={() => void runDefineStruct()}>
                 Define Struct
               </button>
             </div>
@@ -1252,7 +1399,7 @@
               <input class="mono" style="flex:1; min-width:220px" bind:value={retypeParamsJson} placeholder="Params JSON…" />
               <button
                 class="tiny primary"
-                disabled={runningRich || !selectedFn}
+                disabled={!canUseProgram || runningRich || !selectedFn}
                 onclick={() => void runRetypeSelectedFn()}
               >
                 Retype Selected Fn
@@ -1278,6 +1425,7 @@
               <button
                 class="chip"
                 class:sel={ghidraListMode === 'strings'}
+                disabled={!canUseProgram}
                 onclick={() => {
                   ghidraListMode = 'strings';
                   if (!ghidraStrs) void loadGhidraStrings();
@@ -1295,22 +1443,23 @@
                   bind:value={fnFilter}
                   placeholder="Filter function…"
                   style="flex:1"
-                  onkeydown={(e) => e.key === 'Enter' && void loadFunctions(0)}
+                  onkeydown={(e) => e.key === 'Enter' && void runListFunctions()}
                 />
-                <select class="mono" bind:value={fnSort} onchange={() => void loadFunctions(0)}>
+                <select class="mono" bind:value={fnSort} disabled={!canUseProgram || loadingFns} onchange={() => void runListFunctions()}>
                   <option value="address">Addr</option>
                   <option value="size">Size</option>
                   <option value="xrefs">Xrefs</option>
                 </select>
-                <button class="tiny" disabled={loadingFns} onclick={() => void loadFunctions(0)}>Go</button>
+                <button class="tiny" disabled={!canUseProgram || loadingFns} onclick={() => void runListFunctions()}>Go</button>
               </div>
 
               <div class="fn-scroll">
                 {#each fnList?.functions ?? [] as fn (fn.address)}
                   <button
                     class="fn-row mono"
-                    class:active={selectedFn === fn.address}
-                    aria-pressed={selectedFn === fn.address}
+                    class:active={selectedFn?.address === fn.address}
+                    aria-pressed={selectedFn?.address === fn.address}
+                    disabled={!canUseProgram}
                     onclick={() => void inspectFunction(fn.address)}
                   >
                     <span class="fn-name">{fn.qualified_name}</span>
@@ -1327,16 +1476,16 @@
                 <div class="pager mono">
                   <button
                     class="tiny"
-                    disabled={loadingFns || !fnPageMatchesControls || fnOffset <= 0}
-                    onclick={() => void loadFunctions(fnOffset - FUNCTION_PAGE_SIZE)}
+                    disabled={!canUseProgram || loadingFns || !fnPageMatchesControls || fnOffset <= 0}
+                    onclick={() => void runListFunctions(fnOffset - FUNCTION_PAGE_SIZE)}
                   >
                     Previous
                   </button>
                   <span>{fnOffset + 1}–{fnOffset + fnList.returned} / {fnList.total_matched}</span>
                   <button
                     class="tiny"
-                    disabled={loadingFns || !fnPageMatchesControls || fnOffset + FUNCTION_PAGE_SIZE >= fnList.total_matched}
-                    onclick={() => void loadFunctions(fnOffset + FUNCTION_PAGE_SIZE)}
+                    disabled={!canUseProgram || loadingFns || !fnPageMatchesControls || fnOffset + FUNCTION_PAGE_SIZE >= fnList.total_matched}
+                    onclick={() => void runListFunctions(fnOffset + FUNCTION_PAGE_SIZE)}
                   >
                     Next
                   </button>
@@ -1352,7 +1501,7 @@
                   style="flex:1"
                   onkeydown={(e) => e.key === 'Enter' && void loadGhidraStrings()}
                 />
-                <button class="tiny" disabled={loadingGhidraStrs} onclick={() => void loadGhidraStrings()}>Go</button>
+                <button class="tiny" disabled={!canUseProgram || loadingGhidraStrs} onclick={() => void loadGhidraStrings()}>Go</button>
               </div>
 
               <div class="fn-scroll">
@@ -1366,7 +1515,7 @@
                         {@const suffix = xr.offset_bytes ? ` +0x${xr.offset_bytes.toString(16)}` : ''}
                         {#if xr.function_address && xr.function}
                           {@const address = xr.function_address}
-                          <button class="chip mono" title={location} onclick={() => void inspectFunction(address, 'decompile')}>
+                          <button class="chip mono" disabled={!canUseProgram} title={location} onclick={() => void inspectFunction(address, 'decompile')}>
                             {xr.function}{suffix}
                           </button>
                         {:else}
@@ -1397,21 +1546,24 @@
                   <button
                     class="chip"
                     class:sel={fnDetailTab === 'decompile'}
-                    onclick={() => selectedFn && void inspectFunction(selectedFn, 'decompile')}
+                    disabled={!canUseProgram}
+                    onclick={() => selectedFn && void inspectFunction(selectedFn.address, 'decompile')}
                   >
                     Decompiled C
                   </button>
                   <button
                     class="chip"
                     class:sel={fnDetailTab === 'disasm'}
-                    onclick={() => selectedFn && void inspectFunction(selectedFn, 'disasm')}
+                    disabled={!canUseProgram}
+                    onclick={() => selectedFn && void inspectFunction(selectedFn.address, 'disasm')}
                   >
                     Disassembly
                   </button>
                   <button
                     class="chip"
                     class:sel={fnDetailTab === 'xrefs'}
-                    onclick={() => selectedFn && void inspectFunction(selectedFn, 'xrefs')}
+                    disabled={!canUseProgram}
+                    onclick={() => selectedFn && void inspectFunction(selectedFn.address, 'xrefs')}
                   >
                     Cross-References
                   </button>
@@ -1431,7 +1583,7 @@
                   <div class="callee-bar mono">
                     <span class="muted">Calls:</span>
                     {#each decompileRes.called_functions.slice(0, 12) as c (`${c.address}-${c.name}`)}
-                      <button class="chip mono" onclick={() => void inspectFunction(c.address, 'decompile')}>{c.name}</button>
+                      <button class="chip mono" disabled={!canUseProgram} onclick={() => void inspectFunction(c.address, 'decompile')}>{c.name}</button>
                     {/each}
                     {#if decompileRes.called_functions.length > 12}
                       <span class="muted">12 of {decompileRes.called_functions.length}{decompileRes.called_functions_truncated ? '+' : ''}</span>
@@ -1439,13 +1591,16 @@
                   </div>
                 {/if}
 
+                {#if decompileRes.c_code_truncated}
+                  <div class="notice amber" role="status">Decompiled C output was truncated at the worker size limit.</div>
+                {/if}
                 <pre class="code-box decomp-code">{decompileRes.c_code}</pre>
 
                 <!-- Persistent Function Annotation -->
                 <div class="annotate-bar">
                   <input class="mono" style="width: 190px" type="text" bind:value={renameInput} placeholder="Rename function…" />
                   <input class="mono" style="flex: 1" type="text" bind:value={commentInput} placeholder="Persistent plate comment…" />
-                  <button class="primary" disabled={!canRun || savingAnnotation} onclick={() => void saveAnnotation()}>
+                  <button class="primary" disabled={!canUseProgram || savingAnnotation} onclick={() => void saveAnnotation()}>
                     {savingAnnotation ? 'Saving…' : 'Save Annotation'}
                   </button>
                   {#if annotationSavedMsg}
@@ -1476,7 +1631,7 @@
                               <td class="c-cyan">{r.from_address}</td>
                               <td>
                                 {#if r.from_function}
-                                  <button class="chip mono" onclick={() => void inspectFunction(r.from_address, 'decompile')}>
+                                  <button class="chip mono" disabled={!canUseProgram} onclick={() => void inspectFunction(r.from_address, 'decompile')}>
                                     {r.from_function}
                                   </button>
                                 {:else}
@@ -1503,7 +1658,7 @@
                               <td class="c-cyan">{r.to_address}</td>
                               <td>
                                 {#if r.to_function}
-                                  <button class="chip mono" onclick={() => void inspectFunction(r.to_address, 'decompile')}>
+                                  <button class="chip mono" disabled={!canUseProgram} onclick={() => void inspectFunction(r.to_address, 'decompile')}>
                                     {r.to_function}
                                   </button>
                                 {:else}
@@ -1542,13 +1697,33 @@
       </div>
     </div>
 
-    {#if artifacts.length > 0}
+    {#if targetPath || artifacts.length > 0 || pyExtraInputs.length > 0}
       <div class="mount-row">
         <span class="sub-lbl" style="margin:0">MOUNT READ-ONLY AT /in/* ({pyInputs.length}/64):</span>
-        {#each artifacts.slice(0, 24) as a (a.path)}
+        {#if targetPath}
+          <button
+            class="chip mono mount-target"
+            class:sel={Boolean(pyDefaultInput)}
+            aria-pressed={Boolean(pyDefaultInput)}
+            onclick={() => togglePyInput(targetPath)}
+          >
+            Target: {targetPath}
+          </button>
+        {/if}
+        {#each pyExtraInputs.filter((p) => p !== targetPath) as extraPath (extraPath)}
+          <button
+            class="chip mono sel"
+            aria-pressed={true}
+            onclick={() => togglePyInput(extraPath)}
+          >
+            {extraPath}
+          </button>
+        {/each}
+        {#each artifacts.slice(0, 24).filter((artifact) => artifact.path !== targetPath && !pyExtraInputs.includes(artifact.path)) as a (a.path)}
           <button
             class="chip mono"
-            class:sel={pyInputs.includes(a.path)}
+            aria-pressed={false}
+            disabled={pyExtraInputs.length >= 63}
             onclick={() => togglePyInput(a.path)}
           >
             {a.path}
@@ -1661,23 +1836,25 @@
     border-radius: var(--radius-sm);
   }
   .entropy-bar {
-    display: flex;
+    position: relative;
     width: 100%;
     height: 16px;
     border-radius: var(--radius-sm);
     overflow: hidden;
     border: 1px solid var(--border);
-    background: var(--bg-0);
+  }
+  .entropy-unsampled {
+    background: repeating-linear-gradient(135deg, var(--bg-0) 0 3px, var(--border) 3px 4px);
   }
   .ent-seg {
-    height: 100%;
-    min-width: 2px;
-    border-right: 1px solid rgba(9, 11, 15, 0.45);
+    position: absolute;
+    inset-block: 0;
   }
   .legend {
     margin-left: auto;
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 10px;
     font-size: 10.5px;
     color: var(--text-2);
@@ -1689,6 +1866,10 @@
     border-radius: 2px;
     margin-right: 4px;
     vertical-align: middle;
+  }
+  .ghidra-source,
+  .mount-target {
+    overflow-wrap: anywhere;
   }
   .table-wrap {
     border: 1px solid var(--border);

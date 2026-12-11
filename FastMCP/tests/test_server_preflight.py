@@ -13,7 +13,7 @@ from waveshare_bench_mcp.drivers.discovery import DetectedDevices
 from waveshare_bench_mcp.errors import VerificationError
 from waveshare_bench_mcp.models import JtagControlResult, JtagResult, JtagWriteResult
 
-from .conftest import ch347, jtag_census, uart
+from .conftest import ch347, jtag_census, make_qualified_openocd, uart
 
 _TARGET_CFG = "target/stm32f4x.cfg"
 _TARGET = {"target_cfg": _TARGET_CFG}
@@ -44,10 +44,7 @@ def stub_openocd_qualification(tmp_path):
     executable.touch()
 
     def qualify(**params):
-        return openocd_reader.QualifiedOpenOcd(
-            executable=str(executable), config_text="exact config",
-            request=openocd_reader.OpenOcdRequest(**params), executable_stat=executable.stat(),
-        )
+        return make_qualified_openocd(executable, openocd_reader.OpenOcdRequest(**params), text="exact config")
 
     return qualify
 

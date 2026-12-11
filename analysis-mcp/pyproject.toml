@@ -4,16 +4,17 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bench-analysis-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "Unprivileged firmware triage, headless PyGhidra decompilation, and bwrap-sandboxed Python MCP server."
 requires-python = ">=3.11"
 dependencies = [
-    "mcp>=1.2.0,<2",
-    "pydantic>=2.7",
+    "mcp>=1.30.0,<2",
+    "pydantic>=2.12",
     "anyio>=4.0",
     "pyghidra>=2.1.0,<3",
     "capstone>=5.0",
     "pycryptodome>=3.20",
+    "typing-extensions>=4.12",
 ]
 
 [project.optional-dependencies]

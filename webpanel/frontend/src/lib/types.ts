@@ -157,7 +157,6 @@ export interface BenchErrorState {
   message: string;
   tool?: string;
   audit_id?: string | null;
-  ts: number;
 }
 
 // ── MCP Tool Result Models ──────────────────────────────────────────────────
@@ -270,6 +269,8 @@ export interface UdsRequestResult {
   payload_hex: string;
   frames_tx: number;
   frames_rx: number;
+  host_submission_complete?: boolean;
+  transcript_truncated?: boolean;
   adapter_restored_silent: boolean;
   log_path: string;
   audit_id: string;
@@ -405,6 +406,7 @@ export interface ArtifactsResponse {
 
 export interface HexSliceResponse {
   path: string;
+  revision: string;
   total_size: number;
   offset: number;
   length: number;
@@ -414,6 +416,7 @@ export interface HexSliceResponse {
 
 export interface StringsResponse {
   path: string;
+  revision: string;
   total_size: number;
   scanned_bytes: number;
   min_len: number;
@@ -425,6 +428,7 @@ export interface StringsResponse {
 export interface CanLogPageResponse {
   path: string;
   size_bytes: number;
+  revision: string;
   total_frames: number;
   total_matched: number;
   offset: number;
@@ -436,19 +440,27 @@ export interface CanLogPageResponse {
 
 export interface AuditTransaction {
   audit_id: string;
+  tx_revision?: number;
   tool: string;
   capability: string | null;
   status: string;
   started_at: string | null;
   updated_at: string | null;
-  target: Record<string, unknown> | string | null;
+  outstanding_marker: boolean;
+}
+
+export interface AuditTransactionDetail {
+  epoch: string;
+  revision: number;
+  tx_revision?: number;
+  audit_id: string;
+  target: unknown;
   input_sha256: string | null;
-  invocations: Array<Record<string, unknown>>;
+  invocations: unknown[];
   error: string | null;
   note: string | null;
   phases: string[];
-  records: Array<Record<string, unknown>>;
-  outstanding_marker: boolean;
+  total_records: number;
 }
 
 export interface AuditSnapshot extends AuditSummary {
@@ -456,6 +468,9 @@ export interface AuditSnapshot extends AuditSummary {
   transactions: AuditTransaction[];
   total_records: number;
   outstanding_markers: string[];
+  offset: number;
+  limit: number;
+  total_matched: number;
 }
 
 // ── Analysis, Headless PyGhidra & Sandbox Models ────────────────────────────
@@ -782,12 +797,11 @@ export interface PendingApproval {
   arguments: unknown;
   arguments_truncated: boolean;
   image_preview: {
-    ok: boolean;
-    path?: string;
-    size_bytes?: number;
-    sha256?: string;
+    ok: true;
+    path: string;
+    size_bytes: number;
+    sha256: string;
     head_hex?: string;
-    error?: string;
   } | null;
 }
 
@@ -805,6 +819,7 @@ export interface BinaryDiffRegion {
 export interface BinaryDiffResponse {
   path_a: string;
   path_b: string;
+  revision: string;
   size_a: number;
   size_b: number;
   size_delta: number;
@@ -827,6 +842,7 @@ export interface BinaryDiffResponse {
 export interface HexDiffSliceResponse {
   path_a: string;
   path_b: string;
+  revision: string;
   size_a: number;
   size_b: number;
   offset: number;
@@ -855,6 +871,7 @@ export interface CanDiffCandidate {
   action_hz?: number | null;
   hz_delta?: number | null;
   dlc_changed?: boolean;
+  rtr_changed?: boolean;
   baseline_sample_hex?: string;
   action_sample_hex?: string;
   baseline_changing_mask?: string;

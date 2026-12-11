@@ -454,7 +454,7 @@ def test_closed_pinned_directory_raises_workspace_violation(tmp_path) -> None:
         pass
     assert directory.fd == -1
     with pytest.raises(WorkspaceViolation, match="closed"):
-        directory.open_new_file("a.log")
+        PinnedArtifact(directory, "closed")
     with pytest.raises(WorkspaceViolation, match="closed"):
         directory.require_current()
     with pytest.raises(WorkspaceViolation, match="closed"):

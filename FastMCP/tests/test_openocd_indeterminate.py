@@ -24,7 +24,7 @@ from waveshare_bench_mcp.errors import (
 from waveshare_bench_mcp.runner import BackendSupervisionError, RunResult
 from waveshare_bench_mcp.safety import PinnedArtifact, ensure_workspace
 
-from .conftest import all_caps_policy, jtag_census, make_settings
+from .conftest import all_caps_policy, jtag_census, make_qualified_openocd, make_settings
 
 TARGET = {
     "pid": 0x55DD,
@@ -42,16 +42,13 @@ def stub_openocd_qualification(tmp_path):
     executable.touch()
 
     def qualify(*, config_text="", **params):
-        return openocd_reader.QualifiedOpenOcd(
-            executable=str(executable), config_text=config_text,
-            request=openocd_reader.OpenOcdRequest(**params), executable_stat=executable.stat(),
-        )
+        return make_qualified_openocd(executable, openocd_reader.OpenOcdRequest(**params), text=config_text)
 
     return qualify
 
 
 def completion_marker(args):
-    match = re.search(r"^echo (HWBENCH_OPENOCD_COMPLETE_[0-9a-f]{32})$", args[-1], re.MULTILINE)
+    match = re.search(r"^puts \{(HWBENCH_OPENOCD_COMPLETE_[0-9a-f]{32})\}$", args[-1], re.MULTILINE)
     assert match is not None
     return match[1]
 
@@ -442,7 +439,6 @@ async def test_jtag_rejects_magic_in_bin_files(
 ) -> None:
     write_context.detected_override = jtag_census()
     write_context.settings = replace(write_context.settings, ram_range=(0x20000000, 0x20000100))
-    monkeypatch.setattr(openocd_reader, "target_cfg_path", lambda _: write_context.settings.workspace / "target.cfg")
     monkeypatch.setattr(openocd_reader, "qualify_target", stub_openocd_qualification)
     monkeypatch.setattr(openocd_writer, "execute", lambda *a, **kw: pytest.fail("unexpected OpenOCD call"))
     image = write_context.settings.workspace / "image.bin"
@@ -481,7 +477,6 @@ async def test_missing_or_incomplete_jtag_verification_latches(
 ) -> None:
     write_context.detected_override = jtag_census()
     write_context.settings = replace(write_context.settings, ram_range=(0x20000000, 0x20000100))
-    monkeypatch.setattr(openocd_reader, "target_cfg_path", lambda _: write_context.settings.workspace / "target.cfg")
     monkeypatch.setattr(openocd_reader, "qualify_target", stub_openocd_qualification)
     calls = []
 
@@ -644,23 +639,27 @@ def test_dump_driver_rejects_invalid_length_before_qualification(tmp_path, monke
 
 
 @pytest.mark.parametrize(("stdout", "stderr", "accepted"), [
-    ("{dispatch}\n", "diagnostic\n{completion}\n", True),
-    ("{completion}\n", "{dispatch}\n", True),
+    ("{dispatch}\n{completion}\n", "diagnostic\n", True),
+    ("{dispatch}\n", "{completion}\n", False),
+    ("{completion}\n", "{dispatch}\n", False),
+    ("", "{dispatch}\n{completion}\n", False),
     ("{dispatch}\n{completion}\n", "log: {stale_dispatch}\n{stale_completion}\n", True),
     ("{completion}\n{dispatch}\n", "", False),
-    ("", "{completion}\n", False),
+    ("{completion}\n", "", False),
     ("{dispatch}\n", "", False),
-    ("{dispatch}\n{dispatch}\n", "{completion}\n", False),
-    ("{dispatch}\n", "{completion}\n{dispatch}\n", False),
-    ("{dispatch} extra\n", "{completion}\n", False),
-    ("{dispatch}\n", "{completion}\nlog: {dispatch}\n", False),
-    ("{dispatch}\n", "{completion}\n{completion} extra\n", False),
-    ("{dispatch}\n", "{completion}\n{qualified}\n", False),
-    ("diagnostic\v{dispatch}\u2028", "{completion}\n", False),
+    ("{dispatch}\n{dispatch}\n{completion}\n", "", False),
+    ("{dispatch}\n{completion}\n", "{dispatch}\n", False),
+    ("{dispatch} extra\n{completion}\n", "", False),
+    ("{dispatch}\n{completion}\n", "log: {dispatch}\n", False),
+    ("{dispatch}\n{completion}\n", "{completion} extra\n", False),
+    ("{dispatch}\n{completion}\n", "{qualified}\n", False),
+    ("{dispatch}\n{completion}\n", "{configured}\n", False),
+    ("diagnostic\v{dispatch}\u2028\n{completion}\n", "", False),
 ], ids=[
-    "dispatch-stdout", "dispatch-stderr", "ignore-stale-receipts", "late-dispatch", "completion-only", "dispatch-only",
-    "same-stream-duplicate", "cross-stream-duplicate", "malformed-checkpoint", "exact-and-malformed-checkpoint",
-    "exact-and-malformed-completion", "live-qualification-receipt", "non-lf-separators",
+    "ordered-stdout", "completion-in-stderr", "dispatch-in-stderr", "both-in-stderr", "ignore-stale-receipts",
+    "late-dispatch", "completion-only", "dispatch-only", "same-stream-duplicate", "cross-stream-duplicate",
+    "malformed-checkpoint", "exact-and-malformed-checkpoint", "exact-and-malformed-completion",
+    "live-qualification-receipt", "live-passive-receipt", "non-lf-separators",
 ])
 def test_active_execution_requires_one_exact_dispatch_and_completion(
     tmp_path, monkeypatch, stdout, stderr, accepted, stub_openocd_qualification,
@@ -673,6 +672,7 @@ def test_active_execution_requires_one_exact_dispatch_and_completion(
         markers = dict(
             dispatch=dispatch, completion=completion,
             qualified=f"HWBENCH_OPENOCD_QUALIFIED_{nonce}",
+            configured=f"HWBENCH_OPENOCD_CONFIGURED_{nonce}",
             stale_dispatch=f"HWBENCH_OPENOCD_DISPATCHED_{stale_nonce}",
             stale_completion=f"HWBENCH_OPENOCD_COMPLETE_{stale_nonce}",
         )
@@ -710,7 +710,7 @@ def test_active_execution_rejects_receipt_from_previous_session(
             active[replayed_stage] = previous_active[replayed_stage]
         else:
             sessions.append((nonce, active))
-        return RunResult(tuple(args), 0, f"{active[0]}\n", f"{active[1]}\n", False, 0)
+        return RunResult(tuple(args), 0, f"{active[0]}\n{active[1]}\n", "", False, 0)
 
     monkeypatch.setattr(openocd_reader, "run_openocd", run)
     settings = make_settings(tmp_path, all_caps_policy())
@@ -806,7 +806,7 @@ async def test_live_rejection_latches_without_exact_unambiguous_proof(
                 "duplicate-rejection": (rejected, rejected),
             }.get(receipt, (rejected, "configuration error"))
             return RunResult(tuple(args), 1, stdout, stderr, False, 0)
-        return RunResult(tuple(args), 0, f"{dispatch_marker(args)}\n", f"{completion_marker(args)}\n", False, 0)
+        return RunResult(tuple(args), 0, f"{dispatch_marker(args)}\n{completion_marker(args)}\n", "", False, 0)
 
     monkeypatch.setattr(openocd_reader, "run_openocd", run)
     server = server_module.build_server(context=write_context)
@@ -852,7 +852,7 @@ async def test_live_jtag_identity_guard_refusal_does_not_latch(
 
     def run(args, **kwargs):
         launches.append(args)
-        return RunResult(tuple(args), 0, f"{dispatch_marker(args)}\n", f"{completion_marker(args)}\n", False, 0)
+        return RunResult(tuple(args), 0, f"{dispatch_marker(args)}\n{completion_marker(args)}\n", "", False, 0)
 
     monkeypatch.setattr(write_context, "revalidate_locked", guard)
     monkeypatch.setattr(openocd_reader, "run_openocd", run)

@@ -19,7 +19,7 @@ from waveshare_bench_mcp import server as server_module
 from waveshare_bench_mcp.audit import AuditLog
 from waveshare_bench_mcp.drivers import openocd_reader
 
-from .conftest import jtag_census
+from .conftest import jtag_census, make_qualified_openocd
 
 
 @pytest.mark.asyncio
@@ -242,7 +242,7 @@ class _InterruptedBackend(BaseException):
 @pytest.mark.parametrize(
     "outcome",
     [
-        "completed", "timed_out", "lost_status", "missing_dispatch",
+        "completed", "timed_out", "lost_status", "missing_dispatch", "split_receipts", "script_drift",
         "cleanup_failed", "cleanup_reaped", "interrupted_cleanup_failed",
     ],
 )
@@ -256,9 +256,9 @@ async def test_jtag_audits_actual_command_and_exit_status(write_context, tmp_pat
     executable.touch()
 
     def qualified_config(**params):
-        return openocd_reader.QualifiedOpenOcd(
-            executable=str(executable), config_text=openocd_reader.config_text(**params),
-            request=openocd_reader.OpenOcdRequest(**params), executable_stat=executable.stat(),
+        return make_qualified_openocd(
+            executable, openocd_reader.OpenOcdRequest(**params),
+            text=openocd_reader.config_text(**params), scripts=scripts,
         )
 
     monkeypatch.setattr(openocd_reader, "qualify_target", qualified_config)
@@ -268,6 +268,7 @@ async def test_jtag_audits_actual_command_and_exit_status(write_context, tmp_pat
     timed_out = outcome == "timed_out"
     lost_status = outcome == "lost_status"
     missing_dispatch = outcome == "missing_dispatch"
+    split_receipts = outcome == "split_receipts"
     interrupt = _InterruptedBackend("pipe read interrupted") if outcome == "interrupted_cleanup_failed" else None
     if interrupt is not None:
         # Exception notes are mutable even though add_note() only accepts strings.
@@ -321,10 +322,16 @@ async def test_jtag_audits_actual_command_and_exit_status(write_context, tmp_pat
             dispatch = re.search(r"HWBENCH_OPENOCD_DISPATCHED_[0-9a-f]{32}", argv[-1])
             complete = re.search(r"HWBENCH_OPENOCD_COMPLETE_[0-9a-f]{32}", argv[-1])
             assert dispatch is not None and complete is not None
-            code = "" if missing_dispatch else f"print({dispatch[0]!r}); "
-            code += f"print({complete[0]!r})"
+            if split_receipts:
+                code = f"import sys; print({complete[0]!r}); print({dispatch[0]!r}, file=sys.stderr)"
+            else:
+                code = "" if missing_dispatch else f"print({dispatch[0]!r}); "
+                code += f"print({complete[0]!r})"
             if lost_status:
                 code += "; raise SystemExit(37)"
+            if outcome == "script_drift":
+                path = str(scripts / "target" / "stm32f4x.cfg")
+                code += f"; from pathlib import Path; Path({path!r}).write_text('changed after launch')"
         child = popen([sys.executable, "-c", code], **kwargs)
         return child
 
@@ -363,9 +370,12 @@ async def test_jtag_audits_actual_command_and_exit_status(write_context, tmp_pat
                 await server.call_tool("control_jtag_target", arguments)
             assert interrupted.value is interrupt
         elif uncertain:
-            message = "indeterminate_hardware.*did not confirm target dispatch" if missing_dispatch else (
-                "indeterminate_hardware"
+            message = (
+                "indeterminate_hardware.*did not confirm target dispatch"
+                if missing_dispatch or split_receipts else "indeterminate_hardware"
             )
+            if outcome == "script_drift":
+                message = "indeterminate_hardware.*script evidence changed during execution"
             with pytest.raises(ToolError, match=message) as failure:
                 await server.call_tool("control_jtag_target", arguments)
             if cleanup_error:

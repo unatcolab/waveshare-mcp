@@ -8,21 +8,32 @@ import logging
 import re
 import stat
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import watchfiles
-from mcp import ClientSession
-from mcp.types import CallToolResult, TextContent
-from pydantic import AnyUrl
+from mcp.shared.exceptions import McpError
+from mcp.types import CallToolResult, ListToolsResult, ReadResourceResult, TextContent, TextResourceContents
+from pydantic import AnyUrl, ValidationError
 
 from .audit_tail import ReadOnlyAuditTailer
 from .config import McpCommandSpec, PanelConfig
-from .events import EventHub
-from .upstream import UpstreamRequests, discovery_pages, open_upstream, stop_runner, transport_lost
+from .copilot_gate import GATED_WRITE_TOOLS, ApprovalRejection
+from .events import EventHub, McpRequest
+from .file_io import join_file_io
+from .upstream import (
+    STDIO_START_TIMEOUT,
+    CatalogDiscoveryError,
+    UpstreamRequests,
+    discovery_pages,
+    open_upstream,
+    stdio_failure_detail,
+    stop_runner,
+    transport_lost,
+)
 from .workspace import is_artifact_listing_path
 
 logger = logging.getLogger("bench_panel.bridge")
@@ -84,37 +95,39 @@ KNOWN_ERROR_CODES = frozenset(
     }
 )
 
-_GATED_WRITE_TOOLS = frozenset(
-    {
-        "write_serial",
-        "modbus_rtu_poll",
-        "send_can_frames",
-        "uds_request",
-        "dump_spi_flash_verified",
-        "write_spi_flash_verified",
-        "erase_spi_flash_chip",
-        "jtag_write_image",
-        "control_jtag_target",
-    }
-)
+
+TASK_REQUIRED_MESSAGE = "Tool requires MCP task augmentation, which the panel does not support."
+_TOOL_WIRE_FIELDS = {"name", "description", "inputSchema", "outputSchema", "annotations", "title", "icons", "meta"}
 
 
-@dataclass
-class ToolDescriptor:
-    name: str
-    description: str
-    input_schema: dict[str, Any] = field(default_factory=dict)
-    output_schema: dict[str, Any] | None = None
+@dataclass(slots=True)
+class ToolCatalog:
+    available: dict[str, dict[str, Any]] = field(default_factory=dict)
+    task_only: set[str] = field(default_factory=set)
 
-    def to_dict(self) -> dict[str, Any]:
-        descriptor = {
-            "name": self.name,
-            "description": self.description,
-            "inputSchema": self.input_schema,
-        }
-        if self.output_schema is not None:
-            descriptor["outputSchema"] = self.output_schema
-        return descriptor
+    def clear(self) -> None:
+        self.available.clear()
+        self.task_only.clear()
+
+
+async def discover_tools(
+    fetch: Callable[..., Awaitable[ListToolsResult]], stopped: asyncio.Event, *,
+    reserved: frozenset[str] = frozenset(),
+) -> ToolCatalog:
+    catalog = ToolCatalog()
+    async for batch in discovery_pages(fetch, lambda page: page.tools, stopped):
+        for tool in batch:
+            if tool.name in reserved:
+                continue
+            if tool.name in catalog.available or tool.name in catalog.task_only:
+                raise CatalogDiscoveryError("Upstream discovery returned duplicate tool names")
+            if tool.execution is not None and tool.execution.taskSupport == "required":
+                catalog.task_only.add(tool.name)
+                continue
+            descriptor = tool.model_dump(mode="json", by_alias=True, exclude_none=True, include=_TOOL_WIRE_FIELDS)
+            descriptor.setdefault("description", "")
+            catalog.available[tool.name] = descriptor
+    return catalog
 
 
 @dataclass(slots=True)
@@ -139,6 +152,46 @@ class ToolInvocation:
         if duration_ms is not None:
             panel["duration_ms"] = duration_ms
         return cls(panel, upstream)
+
+
+def _panel_resource_contents(result: ReadResourceResult) -> list[dict[str, Any]]:
+    contents: list[dict[str, Any]] = []
+    for item in result.contents:
+        entry: dict[str, Any] = {"uri": str(item.uri)}
+        if item.mimeType:
+            entry["mimeType"] = item.mimeType
+        if isinstance(item, TextResourceContents):
+            entry["text"] = item.text
+        else:
+            entry["blob"] = item.blob
+        contents.append(entry)
+    return contents
+
+
+@dataclass(slots=True)
+class ResourceRead:
+    panel: dict[str, Any]
+    upstream: ReadResourceResult | None = None
+
+    def to_panel(self) -> dict[str, Any]:
+        if self.upstream is None:
+            return self.panel
+        return {**self.panel, "contents": _panel_resource_contents(self.upstream)}
+
+
+def _resource_preview(result: ReadResourceResult) -> Any:
+    for item in result.contents:
+        if isinstance(item, TextResourceContents):
+            if len(item.text) <= 16_384:
+                try:
+                    parsed = json.loads(item.text)
+                except (ValueError, RecursionError):
+                    pass
+                else:
+                    if parsed is not None:
+                        return parsed
+            return {"text": item.text}
+    return {"contents": _panel_resource_contents(result)}
 
 
 @dataclass
@@ -223,15 +276,16 @@ class McpBridge:
         self._mode: str = "observer" if config.observe_only else "starting"
         self._bridge_error: str | None = None
         self._bridge_warning: str | None = None
-        self._command_spec: McpCommandSpec | None = None
+        self._command: str | None = None
         self._started_at: float = time.monotonic()
 
         self._session: Any | None = None
-        self._tools: dict[str, ToolDescriptor] = {}
+        self._tools = ToolCatalog()
         self._resources: dict[str, ResourceDescriptor] = {}
         self._inventory: dict[str, Any] | None = None
 
-        self._runner_task: asyncio.Task[None] | None = None
+        self._runner: tuple[asyncio.Task[None], asyncio.Event] | None = None
+        self._disconnect_status_task: asyncio.Task[None] | None = None
         self._stop_event: asyncio.Event | None = None
         self._startup_attempted: bool = False
         self._refresh_task: asyncio.Task[ToolInvocation] | None = None
@@ -240,45 +294,51 @@ class McpBridge:
 
     @property
     def mode(self) -> str:
-        return self._mode
+        return "observer" if self._mode == "bridge" and not self.connected else self._mode
 
     @property
     def connected(self) -> bool:
-        return self._mode == "bridge" and self._session is not None
+        stop_event = self._stop_event
+        return self._session is not None and stop_event is not None and not stop_event.is_set()
 
-    def _has_live_transport(self) -> bool:
-        return self.connected and self._stop_event is not None and not self._stop_event.is_set()
+    @property
+    def inventory_snapshot(self) -> dict[str, Any] | None:
+        return self._inventory if self.connected else None
+
+    @property
+    def transport_token(self) -> object | None:
+        """Identity of the live ownership attempt; never reused across reconnects."""
+        return self._stop_event if self.connected else None
 
     def tool_descriptors(self) -> list[dict[str, Any]]:
-        return [t.to_dict() for t in self._tools.values()]
+        return list(self._tools.available.values()) if self.connected else []
 
     def registered_tool_names(self) -> list[str]:
-        return list(self._tools.keys())
+        return list(self._tools.available) if self.connected else []
 
     def has_tool(self, name: str) -> bool:
-        return name in self._tools
+        return self.connected and name in self._tools.available
+
+    def requires_task(self, name: str) -> bool:
+        return self.connected and name in self._tools.task_only
 
     def resource_descriptors(self) -> list[dict[str, Any]]:
-        return [r.to_dict() for r in self._resources.values()]
+        return [r.to_dict() for r in self._resources.values()] if self.connected else []
 
     def _build_status_payload(self, audit_snap: dict[str, Any]) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "mode": self._mode,
+            "mode": self.mode,
             "connected": self.connected,
             "observe_only": self.config.observe_only,
             "bridge_error": self._bridge_error,
             "bridge_warning": self._bridge_warning,
-            "mcp_command": (
-                f"{self._command_spec.command} {' '.join(self._command_spec.args)}"
-                if self._command_spec
-                else None
-            ),
+            "mcp_command": self._command,
             "workspace_dir": str(self.config.workspace),
             "devices_path": str(self.config.devices) if self.config.devices else None,
             "uptime_sec": int(time.monotonic() - self._started_at),
             "registered_tools": self.registered_tool_names(),
             "resources": self.resource_descriptors(),
-            "inventory": self._inventory,
+            "inventory": self.inventory_snapshot,
             "wch_lock_active": self.events.wch_lock_active(),
             "active_operations": self.events.active_operations(),
             "recent_activity": self.events.recent_activity(),
@@ -294,16 +354,31 @@ class McpBridge:
 
     async def status_snapshot(self) -> dict[str, Any]:
         """Non-blocking status snapshot that runs audit file I/O in a worker thread."""
-        _, audit_snap = await asyncio.to_thread(self.audit_tailer.summary)
+        pending = asyncio.get_running_loop().run_in_executor(None, self.audit_tailer.summary)
+        _, audit_snap = await join_file_io(pending)
         return self._build_status_payload(audit_snap)
 
     async def _publish_status(self) -> None:
         if self.events.has_live_subscribers():
             self.events.publish_nowait("status", await self.status_snapshot())
 
+    def _queue_disconnect_status(self) -> None:
+        task = self._disconnect_status_task
+        if self.events.has_live_subscribers() and (task is None or task.done()):
+            # Audit I/O must not delay closing the transport that owns the bench.
+            self._disconnect_status_task = asyncio.create_task(
+                self._report_disconnect_status(), name="mcp-disconnect-status"
+            )
+
+    async def _report_disconnect_status(self) -> None:
+        try:
+            await self._publish_status()
+        except Exception:
+            logger.exception("Failed to publish hardware disconnect status")
+
     async def start(self) -> None:
         async with self._reconnect_lock:
-            if self._has_live_transport():
+            if self.connected:
                 return
             # A missing command or failed launch must not save clearance for a reconnect.
             allow_clearance = not self._startup_attempted
@@ -341,15 +416,18 @@ class McpBridge:
 
     async def _stop_locked(self) -> bool:
         self._detach()
+        status_task, self._disconnect_status_task = self._disconnect_status_task, None
+        if status_task is not None:
+            status_task.cancel()
         stop_event, self._stop_event = self._stop_event, None
         if stop_event is not None:
             stop_event.set()
         try:
-            requests_stopped = await self._requests.cancel_all()
+            await self._requests.cancel_all()
         finally:
-            if self._runner_task is not None and await stop_runner(self._runner_task):
-                self._runner_task = None
-        if requests_stopped and self._runner_task is None:
+            if self._runner is not None and await stop_runner(*self._runner):
+                self._runner = None
+        if self._runner is None and self._requests.drained:
             return True
         self._bridge_error = "Previous hardware session is still closing; retry reconnect after it stops."
         return False
@@ -357,7 +435,7 @@ class McpBridge:
     async def try_reconnect(self) -> dict[str, Any]:
         """Attempt to (re)connect as the Bridge owner when disconnected, without disrupting a live owner."""
         async with self._reconnect_lock:
-            if self._has_live_transport():
+            if self.connected:
                 return await self.status_snapshot()
             self._startup_attempted = True
             if await self._stop_locked():
@@ -368,7 +446,7 @@ class McpBridge:
 
     async def _connect_stdio(self, stop_event: asyncio.Event, *, allow_clearance: bool) -> None:
         spec = self.config.resolve_mcp_command(allow_resolve_indeterminate=allow_clearance)
-        self._command_spec = spec
+        self._command = spec.command if spec is not None else None
         if spec is None:
             self._mode = "observer"
             self._bridge_error = (
@@ -379,56 +457,79 @@ class McpBridge:
 
         self._bridge_warning = None
         self._mode = "starting"
-        ready = asyncio.Event()
-        self._runner_task = asyncio.create_task(
-            self._stdio_lifecycle(spec, stop_event, ready), name="mcp-stdio-bridge"
+        ready, closing = asyncio.Event(), asyncio.Event()
+        task = asyncio.create_task(
+            self._stdio_lifecycle(spec, stop_event, ready, closing), name="mcp-stdio-bridge"
         )
+        self._runner = task, closing
 
         try:
-            async with asyncio.timeout(20):
+            async with asyncio.timeout(STDIO_START_TIMEOUT):
                 await ready.wait()
-        except TimeoutError:
-            if await self._stop_locked():
-                self._bridge_error = "Timed out starting waveshare-bench-mcp (20s); fell back to Observer Mode."
-        except asyncio.CancelledError:
-            await self._stop_locked()
-            raise
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            if not closing.is_set() and not task.cancelling():
+                task.cancel()
+            closed = await self._stop_locked()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            timeout = f"Timed out starting waveshare-bench-mcp ({STDIO_START_TIMEOUT:g}s)."
+            self._bridge_error = timeout if closed else f"{timeout} {self._bridge_error}"
 
-    async def _stdio_lifecycle(self, spec: McpCommandSpec, stop_event: asyncio.Event, ready: asyncio.Event) -> None:
+    async def _stdio_lifecycle(
+        self, spec: McpCommandSpec, stop_event: asyncio.Event, ready: asyncio.Event, closing: asyncio.Event
+    ) -> None:
         try:
-            async with open_upstream(spec, stop_event) as session:
+            async with open_upstream(spec, stop_event, closing) as session:
                 if self._stop_event is not stop_event:
                     return
-                await self._attach_session(session, stop_event)
+                phase = "MCP initialization"
+                try:
+                    await session.initialize()
+                    if self._stop_event is not stop_event:
+                        return
+                    phase = "catalog discovery"
+                    await self._attach_session(session, stop_event)
+                except Exception as exc:
+                    if self._stop_event is stop_event:
+                        self._record_stdio_failure(phase, exc)
+                    # Report startup failure before SDK teardown, without releasing runner ownership.
+                    ready.set()
+                    return
                 if self._stop_event is not stop_event or self._session is not session:
                     return
                 ready.set()
                 await stop_event.wait()
                 if self._stop_event is stop_event and self._session is session:
-                    self._disconnect(session, "stdio stream closed")
-                    await self._publish_status()
-        except asyncio.CancelledError:
-            raise
+                    self._disconnect(session)
+                    self._queue_disconnect_status()
         except Exception as exc:
             if self._stop_event is not stop_event:
                 return
-            logger.warning("waveshare-bench-mcp bridge exited/failed: %s", exc)
-            self._detach()
-            self._bridge_error = (
-                f"waveshare-bench-mcp could not take workspace ownership ({type(exc).__name__}: {exc}). "
-                "If another MCP server holds workspace/.audit/write_audit.jsonl, "
-                "the panel stays active in Observer Mode."
-            )
+            self._record_stdio_failure("stdio shutdown" if ready.is_set() else "stdio launch", exc)
             if ready.is_set():
-                await self._publish_status()
+                self._queue_disconnect_status()
         finally:
             if self._stop_event is stop_event:
                 self._detach()
             ready.set()
 
-    def _disconnect(self, session: Any, reason: str) -> str:
+    def _record_stdio_failure(self, phase: str, exc: Exception) -> None:
+        detail = stdio_failure_detail(exc)
+        logger.warning("waveshare-bench-mcp failed during %s: %s", phase, detail)
+        self._detach()
+        if self._bridge_error is None:
+            lease_hint = (
+                " (another MCP server may already hold the workspace lease)"
+                if phase == "MCP initialization" and transport_lost(exc)
+                else ""
+            )
+            self._bridge_error = (
+                f"waveshare-bench-mcp failed during {phase}: {detail}{lease_hint}. Running in read-only Observer Mode."
+            )
+
+    def _disconnect(self, session: Any) -> str:
         message = (
-            f"waveshare-bench-mcp stdio session disconnected ({reason}). "
+            "waveshare-bench-mcp stdio session disconnected (stdio stream closed). "
             "Click Reconnect to re-establish Bridge ownership."
         )
         if self._session is session:
@@ -439,22 +540,16 @@ class McpBridge:
         return message
 
     async def _attach_session(self, session: Any, stop_event: asyncio.Event) -> None:
-        tools: dict[str, ToolDescriptor] = {}
-        async for page in discovery_pages(session.list_tools, stop_event):
-            for t in page.tools:
-                tools[t.name] = ToolDescriptor(
-                    name=t.name,
-                    description=t.description or "",
-                    input_schema=t.inputSchema,
-                    output_schema=t.outputSchema,
-                )
+        tools = await discover_tools(session.list_tools, stop_event)
         resources: dict[str, ResourceDescriptor] = {}
         list_res_fn = getattr(session, "list_resources", None)
         if callable(list_res_fn):
             try:
-                async for page in discovery_pages(list_res_fn, stop_event):
-                    for r in page.resources:
+                async for batch in discovery_pages(list_res_fn, lambda page: page.resources, stop_event):
+                    for r in batch:
                         uri = str(r.uri)
+                        if uri in resources:
+                            raise CatalogDiscoveryError("Upstream discovery returned duplicate resource URIs")
                         resources[uri] = ResourceDescriptor(
                             uri=uri, name=r.name or uri, description=r.description or "", mime_type=r.mimeType
                         )
@@ -462,7 +557,7 @@ class McpBridge:
                 if stop_event.is_set() or transport_lost(exc):
                     raise
                 resources.clear()
-                logger.debug("Initial list_resources skipped/failed: %s", exc)
+                logger.debug("Initial list_resources skipped/failed: %s", stdio_failure_detail(exc))
         self._session = session
         self._tools = tools
         self._resources = resources
@@ -471,7 +566,7 @@ class McpBridge:
         try:
             await self.refresh_inventory(source="system")
         except Exception as exc:
-            logger.warning("Initial list_hardware failed: %s", exc)
+            logger.warning("Initial list_hardware failed: %s", stdio_failure_detail(exc))
 
     async def refresh_inventory(self, *, source: str = "web-ui") -> dict[str, Any]:
         """Coalesced list_hardware call so concurrent tabs share one USB/toolchain census."""
@@ -501,15 +596,18 @@ class McpBridge:
         arguments: dict[str, Any] | None = None,
         *,
         source: str = "web-ui",
-        session_id: str | None = None,
+        mcp_request: McpRequest | None = None,
+        begin_dispatch: Callable[[], Awaitable[ApprovalRejection | None]] | None = None,
     ) -> ToolInvocation:
         session = self._session
         if not self.connected or session is None:
             return ToolInvocation.failed(
                 "observer_mode", "Panel is in read-only Observer Mode (no owned waveshare-bench-mcp session)."
             )
-        if name not in self._tools:
-            if name in _GATED_WRITE_TOOLS:
+        if name not in self._tools.available:
+            if name in self._tools.task_only:
+                return ToolInvocation.failed("tool_input_error", TASK_REQUIRED_MESSAGE)
+            if name in GATED_WRITE_TOOLS:
                 return ToolInvocation.failed(
                     "write_not_permitted",
                     f"Tool {name!r} is not registered on this server instance. "
@@ -517,33 +615,54 @@ class McpBridge:
                     "--allow-writes and --write-capabilities to register gated tools.",
                 )
             return ToolInvocation.failed("tool_input_error", f"Unknown hardware bench tool {name!r}.")
-        return await self._requests.run(self._invoke_tool(session, name, arguments or {}, source, session_id))
+        return await self._requests.run(
+            self._invoke_tool(session, name, arguments or {}, source, mcp_request, begin_dispatch),
+            mcp_request=mcp_request,
+            forwarded=begin_dispatch is None,
+        )
 
     async def _invoke_tool(
-        self, session: Any, name: str, args: dict[str, Any], source: str, session_id: str | None
+        self,
+        session: Any,
+        name: str,
+        args: dict[str, Any],
+        source: str,
+        mcp_request: McpRequest | None,
+        begin_dispatch: Callable[[], Awaitable[ApprovalRejection | None]] | None = None,
     ) -> ToolInvocation:
+        rejection = await begin_dispatch() if begin_dispatch is not None else None
+        session_id = mcp_request.session_id if mcp_request is not None else None
         op = self.events.start_op(name, source=source, arguments=args, session_id=session_id)
+        if rejection is not None:
+            entry = await self.events.finish_op(
+                op, ok=False, error_code=rejection.code, error_message=rejection.message,
+            )
+            return ToolInvocation.failed(
+                rejection.code, rejection.message, op_id=op.op_id, duration_ms=entry.duration_ms,
+            )
+        if begin_dispatch is not None and mcp_request is not None:
+            mcp_request.mark_forwarded()
         try:
             raw_result = await session.call_tool(name, args)
             ok, data, error_code, error_message, audit_id = _extract_tool_result(raw_result)
         except asyncio.CancelledError:
-            self.events.finish_op(
+            await self.events.finish_op(
                 op, ok=False, error_code="cancelled", error_message="Bridge stopped before the outcome was confirmed."
             )
             raise
         except Exception as exc:
             if transport_lost(exc):
                 current = self._session is session
-                message = self._disconnect(session, f"{type(exc).__name__}: {exc}")
-                self.events.finish_op(op, ok=False, error_code="observer_mode", error_message=message)
+                message = self._disconnect(session)
+                await self.events.finish_op(op, ok=False, error_code="observer_mode", error_message=message)
                 if current:
-                    logger.warning("MCP stdio transport lost during %s: %s", name, exc)
+                    logger.warning("MCP stdio transport lost during tool call '%s'", name)
                     await self._publish_status()
                 return ToolInvocation.failed("observer_mode", message, op_id=op.op_id)
             error_code, error_message, audit_id = parse_bench_error_text(str(exc))
             ok, data, raw_result = False, None, None
 
-        entry = self.events.finish_op(
+        entry = await self.events.finish_op(
             op,
             ok=ok,
             error_code=error_code,
@@ -552,7 +671,7 @@ class McpBridge:
             result=data if ok else None,
         )
 
-        if self._session is session and ok and name == "list_hardware" and isinstance(data, dict):
+        if self._session is session and self.connected and ok and name == "list_hardware" and isinstance(data, dict):
             self._inventory = data
             self.events.publish_nowait("inventory", {"inventory": self._inventory})
 
@@ -579,102 +698,72 @@ class McpBridge:
         uri: str,
         *,
         source: str = "web-ui",
-        session_id: str | None = None,
-    ) -> dict[str, Any]:
+        mcp_request: McpRequest | None = None,
+    ) -> ResourceRead:
         session = self._session
         if not self.connected or session is None:
-            return {
+            return ResourceRead({
                 "ok": False,
                 "error_code": "observer_mode",
                 "message": "Panel is in read-only Observer Mode (no owned waveshare-bench-mcp session).",
-            }
-        read_fn = getattr(session, "read_resource", None)
-        if not callable(read_fn):
-            return {
-                "ok": False,
-                "error_code": "resource_not_found",
-                "message": f"Upstream session does not support reading resources ({uri!r}).",
-            }
-        if self._resources and uri not in self._resources:
-            return {
-                "ok": False,
-                "error_code": "resource_not_found",
-                "message": f"Resource {uri!r} is not registered on this bench server.",
-            }
-        return await self._requests.run(self._read_resource(session, uri, source, session_id))
+            })
+        try:
+            target_uri = AnyUrl(uri)
+        except ValidationError:
+            return ResourceRead({"ok": False, "error_code": "tool_input_error", "message": "Invalid resource URI."})
+        # The discovery list is not an allowlist: a tool can link to an unlisted resource.
+        session_id = mcp_request.session_id if mcp_request is not None else None
+        return await self._requests.run(
+            self._read_resource(session, target_uri, source, session_id), mcp_request=mcp_request,
+        )
 
     async def _read_resource(
-        self, session: Any, uri: str, source: str, session_id: str | None
-    ) -> dict[str, Any]:
+        self, session: Any, uri: AnyUrl, source: str, session_id: str | None
+    ) -> ResourceRead:
         op = self.events.start_op(
             f"resource:{uri}",
             source=source,
-            arguments={"uri": uri},
+            arguments={"uri": str(uri)},
             session_id=session_id,
         )
         try:
-            target_uri: Any = AnyUrl(uri) if isinstance(session, ClientSession) else uri
-            raw_resp = await session.read_resource(target_uri)
+            raw_resp: ReadResourceResult = await session.read_resource(uri)
         except asyncio.CancelledError:
-            self.events.finish_op(
+            await self.events.finish_op(
                 op, ok=False, error_code="cancelled", error_message="Bridge stopped before the read completed."
             )
             raise
         except Exception as exc:
             if transport_lost(exc):
                 current = self._session is session
-                message = self._disconnect(session, f"{type(exc).__name__}: {exc}")
-                self.events.finish_op(op, ok=False, error_code="observer_mode", error_message=message)
+                message = self._disconnect(session)
+                await self.events.finish_op(op, ok=False, error_code="observer_mode", error_message=message)
                 if current:
-                    logger.warning("MCP stdio transport lost during read_resource(%s): %s", uri, exc)
+                    logger.warning("MCP stdio transport lost during resource read '%s'", uri)
                     await self._publish_status()
-                return {"ok": False, "op_id": op.op_id, "error_code": "observer_mode", "message": message}
+                return ResourceRead({"ok": False, "op_id": op.op_id, "error_code": "observer_mode", "message": message})
             code, msg, _ = parse_bench_error_text(str(exc))
-            if code == "bench_error" and "unknown resource" in msg.lower():
+            if (isinstance(exc, McpError) and exc.error.code == -32002) or (
+                code == "bench_error" and "unknown resource" in msg.lower()
+            ):
                 code = "resource_not_found"
-            self.events.finish_op(op, ok=False, error_code=code, error_message=msg)
-            return {
+            await self.events.finish_op(op, ok=False, error_code=code, error_message=msg)
+            return ResourceRead({
                 "ok": False,
                 "op_id": op.op_id,
                 "error_code": code,
                 "message": msg,
-            }
+            })
 
-        contents_out: list[dict[str, Any]] = []
-        preview_result: Any = None
-        for item in getattr(raw_resp, "contents", None) or []:
-            entry_dict: dict[str, Any] = {"uri": str(getattr(item, "uri", uri))}
-            mime = getattr(item, "mimeType", None)
-            if mime:
-                entry_dict["mimeType"] = mime
-            text = getattr(item, "text", None)
-            blob = getattr(item, "blob", None)
-            if isinstance(text, str):
-                entry_dict["text"] = text
-                if preview_result is None:
-                    preview_result = {"text": text}
-                    if len(text) <= 16_384:
-                        try:
-                            parsed = json.loads(text)
-                        except (ValueError, RecursionError):
-                            pass
-                        else:
-                            preview_result = parsed if parsed is not None else preview_result
-            elif blob is not None:
-                entry_dict["blob"] = str(blob)
-            contents_out.append(entry_dict)
-
-        entry = self.events.finish_op(
+        entry = await self.events.finish_op(
             op,
             ok=True,
-            result=preview_result if preview_result is not None else {"contents": contents_out},
+            result=_resource_preview(raw_resp),
         )
-        return {
-            "ok": True,
-            "op_id": op.op_id,
-            "duration_ms": entry.duration_ms,
-            "contents": contents_out,
-        }
+        return ResourceRead(
+            {"ok": True, "op_id": op.op_id, "duration_ms": entry.duration_ms},
+            raw_resp,
+        )
 
 
 def _directory_identity(path: Path) -> tuple[int, int] | None:
@@ -697,16 +786,14 @@ async def watch_workspace_loop(
     prefix = root_name.rstrip("/") + "/"
     artifact_notice = {"workspace_dir": str(workspace)}
     last_audit_revision = 0
-    root_id: tuple[int, int] | None = None
-    root_seen = False
-    refresh_after_error = False
+    root_was_present = False
 
     async def check_audit_and_emit() -> None:
         nonlocal last_audit_revision
-        if not events.has_live_subscribers():
+        if stop_event.is_set() or not events.has_live_subscribers():
             return
         updated = await asyncio.to_thread(audit_tailer.summary_since, last_audit_revision)
-        if updated is None:
+        if updated is None or stop_event.is_set():
             return
         last_audit_revision, snap = updated
         events.publish_nowait(
@@ -716,13 +803,21 @@ async def watch_workspace_loop(
 
     while not stop_event.is_set():
         try:
-            current_id = await asyncio.to_thread(_directory_identity, watch_root)
+            # Losing the watch root must not hide a new latch or an unreadable audit ledger.
             await check_audit_and_emit()
-            if root_seen and current_id != root_id:
-                events.publish_nowait("artifact_changed", artifact_notice)
-                refresh_after_error = False
-            root_id, root_seen = current_id, True
-            if root_id is not None:
+            if stop_event.is_set():
+                break
+            root_id = await asyncio.to_thread(_directory_identity, watch_root)
+            if stop_event.is_set():
+                break
+            if root_id is None:
+                if root_was_present:
+                    events.publish_nowait("artifact_changed", artifact_notice)
+                root_was_present = False
+            else:
+                root_was_present = True
+                catch_up = True
+                rebind = False
                 watcher = watchfiles.awatch(
                     watch_root,
                     stop_event=stop_event,
@@ -734,10 +829,22 @@ async def watch_workspace_loop(
                 )
                 async with aclosing(watcher) as batches:
                     next_check = time.monotonic() + _WORKSPACE_WATCH_INTERVAL_SEC
-                    async for changes in batches:
-                        reconcile = not changes or time.monotonic() >= next_check
+                    while not stop_event.is_set():
+                        try:
+                            changes = await anext(batches)
+                        except StopAsyncIteration:
+                            break
+                        except RuntimeError as exc:
+                            # watchfiles can report native backend failures as RuntimeError.
+                            logger.debug("Workspace watcher restarted after %s", exc)
+                            break
+                        if stop_event.is_set():
+                            break
+                        # The first batch proves the new watch is armed. Refresh after that
+                        # boundary so changes made while attaching cannot be missed.
+                        reconcile = catch_up or not changes or time.monotonic() >= next_check
                         audit_touched = False
-                        artifact_touched = refresh_after_error
+                        artifact_touched = catch_up
                         for _, path in changes:
                             if path == root_name:
                                 reconcile = True
@@ -749,17 +856,20 @@ async def watch_workspace_loop(
                                     artifact_touched = True
                         if reconcile:
                             if await asyncio.to_thread(_directory_identity, watch_root) != root_id:
+                                rebind = True
                                 break  # A watcher attached to the old inode cannot see the replacement.
                             next_check = time.monotonic() + _WORKSPACE_WATCH_INTERVAL_SEC
                         if reconcile or audit_touched:
                             await check_audit_and_emit()
+                        if stop_event.is_set():
+                            break
                         if artifact_touched:
                             events.publish_nowait("artifact_changed", artifact_notice)
-                            refresh_after_error = False
-                continue
+                        catch_up = False
+                if rebind:
+                    continue
         except OSError as exc:
             logger.debug("Workspace watcher restarted after %s", exc)
-            refresh_after_error = True
 
         # Wait for recreation or retry a filesystem error; stop promptly on shutdown.
         try:

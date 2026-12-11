@@ -142,12 +142,14 @@ mutation_failures = pytest.mark.parametrize(
         ("mutation_timeout", IndeterminateHardwareError, "timed out"),
         ("mutation_nonzero", IndeterminateHardwareError, "exit 7.*mutation failed"),
         ("mutation_transport", IndeterminateHardwareError, "failed.*CH347 write error"),
+        ("mutation_fatal", IndeterminateHardwareError, "failed.*Programmer initialization failed"),
         ("mutation_supervision", IndeterminateHardwareError, "could not be supervised"),
         ("mutation_not_launched", IndeterminateHardwareError, "preparation failed.*not installed"),
         ("mutation_exec_failed", IndeterminateHardwareError, "preparation failed.*could not exec"),
         ("read_timeout", IndeterminateHardwareError, "could not be verified.*read timeout"),
         ("read_permission", IndeterminateHardwareError, "could not be verified.*cannot access"),
         ("read_transport", IndeterminateHardwareError, "could not be verified.*CH347 read error"),
+        ("read_fatal", IndeterminateHardwareError, "could not be verified.*probing failed"),
         ("read_backend_missing", IndeterminateHardwareError, "could not be verified.*not installed"),
         ("read_missing_file", IndeterminateHardwareError, "could not be verified.*contained 0 bytes"),
         ("read_short_file", IndeterminateHardwareError, "could not be verified.*expected"),
@@ -164,7 +166,9 @@ def mutation_result(argv, failure):
     if failure == "mutation_nonzero":
         return RunResult(tuple(argv), 7, "", "mutation failed", False, 0.01)
     if failure == "mutation_transport":
-        return RunResult(tuple(argv), 0, "", "CH347 write error", False, 0.01)
+        return RunResult(tuple(argv), 0, "", "CH347 write error\r\n", False, 0.01)
+    if failure == "mutation_fatal":
+        return RunResult(tuple(argv), 0, "Error: Programmer initialization failed.\n", "", False, 0.01)
     if failure == "mutation_supervision":
         raise runner.BackendSupervisionError("lost contact with launched process")
     if failure == "mutation_not_launched":
@@ -193,6 +197,8 @@ def unverified_read(argv, failure, expected):
         Path(argv[argv.index("-r") + 1]).write_bytes(data)
     if failure == "read_transport":
         return RunResult(tuple(argv), 0, "", "CH347 read error", False, 0.01)
+    if failure == "read_fatal":
+        return RunResult(tuple(argv), 0, "", "Error: probing failed.\n", False, 0.01)
     return RunResult(tuple(argv), 0, "", "", False, 0.01)
 
 
@@ -583,18 +589,32 @@ def test_erase_checks_fresh_backup_before_mutation_and_reads_entire_blank_array(
     settings = make_settings(tmp_path, WritePolicy(enabled=True, capabilities=frozenset({"spi_erase"})))
     backup, digest = record_erase_backup(settings)
     operations = []
+    fresh_fd_path = None
+    fresh_target = None
 
     def fake_run(argv, **kwargs):
+        nonlocal fresh_fd_path, fresh_target
         if "--flash-name" in argv:
             operations.append("--flash-name")
             return fake_probe(argv)
         operation = argv[5]
         operations.append(operation)
         assert argv[3:5] == ["-c", ERASE_CHIP]
-        if operation == "-r":
-            Path(argv[6]).write_bytes(ERASE_BLANK if "-E" in operations else ERASE_BACKUP)
+        if operation == "-E":
+            assert len(argv) == 6
+            assert fresh_fd_path is not None
+            # The FD number may be reused by the blank-read artifact, but the
+            # first full image must no longer occupy scratch space on disk.
+            assert not fresh_fd_path.exists() or os.readlink(fresh_fd_path) != fresh_target
         else:
-            assert operation == "-E" and len(argv) == 6
+            assert operation == "-r"
+            output = Path(argv[6])
+            if "-E" not in operations:
+                fresh_fd_path = output
+                fresh_target = os.readlink(output)
+                output.write_bytes(ERASE_BACKUP)
+            else:
+                output.write_bytes(ERASE_BLANK)
         return RunResult(tuple(argv), 0, "", "", False, 0.01)
 
     monkeypatch.setattr(runner, "run", fake_run)
@@ -610,6 +630,34 @@ def test_erase_checks_fresh_backup_before_mutation_and_reads_entire_blank_array(
     assert Path(result.backup_path) == backup
     assert backup.read_bytes() == ERASE_BACKUP
     assert operations == ["guard", "--flash-name", "guard", "-r", "guard", "-E", "guard", "-r"]
+
+
+def test_erase_does_not_use_matching_fresh_read_with_fatal_diagnostic(tmp_path, monkeypatch):
+    settings = make_settings(tmp_path, all_caps_policy())
+    backup, digest = record_erase_backup(settings)
+    operations = []
+
+    def fake_run(argv, **kwargs):
+        operation = "--flash-name" if "--flash-name" in argv else argv[5]
+        operations.append(operation)
+        if operation == "--flash-name":
+            return fake_probe(argv)
+        assert operation == "-r"
+        Path(argv[6]).write_bytes(ERASE_BACKUP)
+        return RunResult(tuple(argv), 0, "Error: probing failed.\n", "", False, 0.01)
+
+    monkeypatch.setattr(runner, "run", fake_run)
+    with pytest.raises(IndeterminateHardwareError, match=r"probing failed.*Write-protection state is unknown"):
+        erase_verified(
+            settings=settings,
+            detected=spi_census(),
+            guard=lambda: None,
+            chip_name=ERASE_CHIP,
+            pre_erase_dump_sha256=digest,
+            spispeed="937.5K",
+        )
+    assert operations == ["--flash-name", "-r"]
+    assert backup.read_bytes() == ERASE_BACKUP
 
 
 @mutation_failures

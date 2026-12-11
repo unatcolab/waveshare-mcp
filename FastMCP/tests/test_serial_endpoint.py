@@ -21,7 +21,7 @@ from serial.serialutil import SerialException, SerialTimeoutException
 
 from waveshare_bench_mcp import audit, safety, server
 from waveshare_bench_mcp.audit import AuditLog
-from waveshare_bench_mcp.drivers import discovery, serial_capture, serial_endpoint, serial_writer
+from waveshare_bench_mcp.drivers import can_adapter, discovery, serial_capture, serial_endpoint, serial_writer
 from waveshare_bench_mcp.errors import AdapterIdentityError
 
 from .conftest import all_caps_policy, can, ch347, make_settings, uart
@@ -682,6 +682,92 @@ async def test_can_unplug_after_arming_blocks_frames_and_restore_on_new_tty(endp
     assert context.audit.blocked
 
 
+@pytest.mark.parametrize("is_can", [False, True], ids=["uart", "can"])
+async def test_disconnect_during_empty_queue_ioctl_does_not_confirm_drain(endpoint_app, monkeypatch, is_can):
+    app, context, kernel = endpoint_app(is_can=is_can)
+
+    def empty_queue(_):
+        kernel.reassign_same_device_number()
+        return 0
+
+    monkeypatch.setattr(serial_capture.Serial, "out_waiting", property(empty_queue))
+    if is_can:
+        tool = "send_can_frames"
+        args = {"can_bitrate": 500000, "frames": [{"id": "123", "data_hex": "01"}]}
+        error = "can_restore_failed"
+        operation = "can_arm"
+    else:
+        tool, args = "write_serial", _WRITE_ARGS
+        error = "indeterminate_hardware"
+        operation = "uart_payload"
+    with pytest.raises(ToolError, match=rf"{error}:.*sysfs generation changed"):
+        await app.call_tool(tool, args)
+
+    assert context.audit.blocked
+    (_, accepted), = kernel.writes
+    if is_can:
+        assert len(accepted) == 20 and accepted[13] == 0
+    else:
+        assert accepted == b"ping"
+    started, latched, failed = map(json.loads, context.audit.path.read_text().splitlines())
+    assert [event["phase"] for event in (started, latched, failed)] == ["started", "latched", "failed"]
+    assert failed["invocations"][:2] == [
+        _serial_write_event(accepted, len(accepted), None) | {"operation": operation},
+        {"kind": "serial_drain", "operation": operation, "completed": False, "error_type": "AdapterIdentityError"},
+    ]
+
+
+@pytest.mark.parametrize(("tool", "args", "operation"), [
+    ("uds_request", {"service_id": "0x22", "data_hex": "F190"}, "uds_tx"),
+    ("uds_sweep_dids", {"dids": ["0xF190"]}, "uds_sweep_tx"),
+])
+async def test_uds_deadline_stops_partial_host_write_but_preserves_restore(
+    endpoint_app, monkeypatch, tool, args, operation,
+):
+    app, context, kernel = endpoint_app(is_can=True)
+    elapsed = 0.0
+    clock = SimpleNamespace(monotonic=lambda: elapsed, time=time.time)
+    monkeypatch.setattr(can_adapter, "time", clock)
+    monkeypatch.setattr(can_adapter, "MAX_CAPTURE_SECONDS", 0.05)
+    monkeypatch.setattr(serial_writer, "time", clock)
+    monkeypatch.setattr(serial_capture.Timeout, "TIME", staticmethod(clock.monotonic))
+    original_write = serial_capture.os.write
+    attempts = []
+
+    def partial_write(fd, data):
+        nonlocal elapsed
+        data = bytes(data)
+        attempts.append(data)
+        if len(attempts) == 2:
+            elapsed = 0.06
+            return original_write(fd, data[:2])
+        return original_write(fd, data)
+
+    monkeypatch.setattr(serial_capture.os, "write", partial_write)
+    with pytest.raises(ToolError, match=r"indeterminate_hardware:.*Write timeout"):
+        await app.call_tool(tool, args)
+
+    arm, frame, restore = attempts
+    assert len(arm) == len(restore) == 20
+    assert arm[13] == 0 and restore[13] == 1
+    assert [data for _, data in kernel.writes] == [arm, frame[:2], restore]
+    assert not kernel.reads
+    assert context.audit.blocked
+    _, _, failed = map(json.loads, context.audit.path.read_text().splitlines())
+    if tool == "uds_sweep_dids":
+        outcome = failed["outcome"]
+        assert outcome["dids_attempted"] == 1
+        assert outcome["frames_tx"] == 0
+        assert outcome["positive_count"] == outcome["nrc_count"] == outcome["timeout_count"] == 0
+        assert outcome["aborted_early"] and outcome["abort_reason"]
+        assert outcome["frame_submission_indeterminate"] and outcome["adapter_restored_silent"]
+    assert failed["invocations"][2:] == [
+        _serial_write_event(frame, 2, "SerialTimeoutException") | {"operation": operation},
+        _serial_write_event(restore, len(restore), None) | {"operation": "can_restore"},
+        {"kind": "serial_drain", "operation": "can_restore", "completed": True, "error_type": None},
+    ]
+
+
 async def test_replaced_dev_path_never_retargets_open_or_write(endpoint_app):
     app, _, kernel = endpoint_app()
     original = kernel.port.with_name("original")
@@ -866,6 +952,29 @@ def test_high_fd_serial_write_stall_times_out_after_partial_submission(high_fd_s
         port.write(payload)
     assert 0.03 <= time.monotonic() - started < 1.0
     assert _read_pty(master, 2) == payload[:2]
+
+
+@pytest.mark.parametrize(("write_timeout", "expected_wait"), [(None, 25), (0.010, 10), (2.0, 25)])
+def test_serial_deadline_caps_poll_wait_on_backpressure(pty_serial, monkeypatch, write_timeout, expected_wait):
+    port, master = pty_serial
+    port.write_timeout = write_timeout
+    elapsed = 0.0
+    waits = []
+
+    class BlockedPoller:
+        def poll(self, milliseconds):
+            nonlocal elapsed
+            waits.append(milliseconds)
+            elapsed += milliseconds / 1000
+            return []
+
+    monkeypatch.setattr(serial_capture.Timeout, "TIME", staticmethod(lambda: elapsed))
+    monkeypatch.setattr(port, "_write_poller", BlockedPoller())
+    with pytest.raises(SerialTimeoutException, match="Write timeout"):
+        port.write(b"pending", deadline=0.025)
+    assert waits == [expected_wait]
+    with pytest.raises(BlockingIOError):
+        os.read(master, 1)
 
 
 @pytest.mark.parametrize("identity_changes", [False, True])

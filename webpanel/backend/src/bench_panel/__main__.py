@@ -5,11 +5,25 @@ from __future__ import annotations
 import logging
 import socket
 import sys
+from collections.abc import Callable
+from contextlib import suppress
 
 import uvicorn
+from uvicorn.main import STARTUP_FAILURE
 
 from .app import create_app
 from .config import parse_config
+
+
+class _PanelServer(uvicorn.Server):
+    def __init__(self, config: uvicorn.Config, begin_shutdown: Callable[[], None]) -> None:
+        super().__init__(config)
+        self._begin_shutdown = begin_shutdown
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        # Uvicorn waits for active HTTP responses before calling lifespan.shutdown.
+        self._begin_shutdown()
+        await super().shutdown(sockets)
 
 
 def _detect_lan_ip() -> str | None:
@@ -42,13 +56,13 @@ def main(argv: list[str] | None = None) -> None:
     if config.observe_only:
         print("  Mode      : OBSERVER ONLY (--observe-only)", file=sys.stderr)
     elif spec:
-        print(f"  MCP Cmd   : {spec.command} {' '.join(spec.args)}", file=sys.stderr)
+        print(f"  MCP Cmd   : {spec.command!r}", file=sys.stderr)
     else:
         print("  Mode      : OBSERVER FALLBACK (pass --mcp-dir <checkout> to connect Bridge)", file=sys.stderr)
     if config.disable_analysis:
         print("  Analysis  : DISABLED (--disable-analysis)", file=sys.stderr)
     elif analysis_spec:
-        print(f"  Analysis  : {analysis_spec.command} {' '.join(analysis_spec.args)}", file=sys.stderr)
+        print(f"  Analysis  : {analysis_spec.command!r}", file=sys.stderr)
     else:
         print("  Analysis  : UNAVAILABLE (bench-analysis-mcp not discovered)", file=sys.stderr)
     if config.auth_token:
@@ -56,7 +70,14 @@ def main(argv: list[str] | None = None) -> None:
     print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━", file=sys.stderr)
 
     app = create_app(config)
-    uvicorn.run(app, host=config.host, port=config.port, log_level="info")
+    server = _PanelServer(
+        uvicorn.Config(app, host=config.host, port=config.port, log_level="info", workers=1),
+        app.state.begin_shutdown,
+    )
+    with suppress(KeyboardInterrupt):
+        server.run()
+    if not server.started:
+        raise SystemExit(STARTUP_FAILURE)
 
 
 if __name__ == "__main__":

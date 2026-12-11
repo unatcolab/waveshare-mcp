@@ -18,13 +18,15 @@ Complete reference for launching `hardware-decomp` via `./run-panel.sh` / `bench
 
 `./run-panel.sh` is a thin wrapper around `webpanel/.venv/bin/bench-panel`. On first run it automatically runs `uv sync --locked` for missing local virtualenvs (`webpanel`, plus `FastMCP` unless `--observe-only` or `--mcp-cmd`/`--mcp-dir` is set, plus `analysis-mcp` unless `--disable-analysis` or `--analysis-cmd`/`--analysis-dir` is set), creates the default `./workspace` directory with mode `0700` when `--workspace` / `HWBENCH_WORKSPACE` is unset, and forwards all CLI flags verbatim to `bench-panel`.
 
+For each MCP provider, CLI command/directory options replace the environment pair. If both are supplied at the selected level, the command selects the executable and the directory sets its working directory. An explicit directory without a command uses only that checkout (or its `FastMCP/` or `analysis-mcp/` subproject), not an unrelated executable on `PATH`. Bundled setup and checkout-based `uv` runs use the selected project's `.venv`, regardless of an inherited `UV_PROJECT_ENVIRONMENT`.
+
 ### Network & Security
 
 | CLI Flag | Environment Variable | Default | Description |
 |---|---|---|---|
 | `--host <addr>` | `BENCH_PANEL_HOST` | `0.0.0.0` | HTTP bind address (`0.0.0.0` for LAN access; use `127.0.0.1` for loopback-only). |
 | `--port <1..65535>` | `BENCH_PANEL_PORT` | `8745` | TCP listen port. |
-| `--auth-token <secret>` | `BENCH_PANEL_AUTH_TOKEN` | unset | Require bearer header (`Authorization: Bearer <secret>`) or session cookie on `/api/*` and `/mcp`. Recommended when enabling writes on a shared LAN. Stripped from child processes. |
+| `--auth-token <secret>` | `BENCH_PANEL_AUTH_TOKEN` | unset | Require auth (`Authorization: Bearer <secret>`, `X-Bench-Token`, `HttpOnly` session cookie, or `?token=` for SSE) on `/api/*` and `/mcp`. Must be valid UTF-8, ≤ 512 characters, with no `\r`/`\n` line breaks (non-cookie-safe tokens are URL-safe base64-encoded in the cookie). Recommended when enabling writes on a shared LAN. Stripped from child processes. |
 | `--allowed-hosts <csv>` | `BENCH_PANEL_ALLOWED_HOSTS` | unset | Comma-separated extra `Host` header hostnames permitted for DNS-rebinding protection beyond `localhost` and literal IP addresses (e.g. `bench.lan,lab.internal`). |
 
 ### Workspace & Hardware Map
@@ -40,9 +42,9 @@ Complete reference for launching `hardware-decomp` via `./run-panel.sh` / `bench
 |---|---|---|---|
 | `--observe-only` | — | `false` | Start directly in read-only **Observer Mode** without spawning `waveshare-bench-mcp` (tails `.audit/write_audit.jsonl`, inspects artifacts/hex/CAN logs; `bench-analysis-mcp` can still run unless `--disable-analysis` is also set). |
 | `--mcp-dir <path>` | `BENCH_PANEL_MCP_DIR` | auto (`../FastMCP`) | Checkout directory containing `FastMCP` (`waveshare-bench-mcp`). |
-| `--mcp-cmd <cmd>` | `BENCH_PANEL_MCP_CMD` | unset | Explicit shell-parsed launch command for `waveshare-bench-mcp` (overrides `--mcp-dir`). |
+| `--mcp-cmd <cmd>` | `BENCH_PANEL_MCP_CMD` | unset | Explicit shell-parsed launch command for `waveshare-bench-mcp` (at the same precedence level as `--mcp-dir`, selects the executable while `--mcp-dir` sets its working directory). |
 | `--analysis-dir <path>` | `BENCH_PANEL_ANALYSIS_DIR` | auto (`../analysis-mcp`) | Checkout directory containing `analysis-mcp` (`bench-analysis-mcp`). |
-| `--analysis-cmd <cmd>` | `BENCH_PANEL_ANALYSIS_CMD` | unset | Explicit shell-parsed launch command for `bench-analysis-mcp` (overrides `--analysis-dir`; e.g. `sudo -u re-sandbox ...` to run under a dedicated OS user). |
+| `--analysis-cmd <cmd>` | `BENCH_PANEL_ANALYSIS_CMD` | unset | Explicit shell-parsed launch command for `bench-analysis-mcp` (at the same precedence level as `--analysis-dir`, selects the executable while `--analysis-dir` sets its working directory; e.g. `sudo -u re-sandbox ...` to run under a dedicated OS user). |
 | `--disable-analysis` | `BENCH_PANEL_DISABLE_ANALYSIS` (`1`/`true`/`yes`) | `false` | Skip syncing and spawning the companion `bench-analysis-mcp` process. |
 | `--sandbox-ghidra` | `BENCH_PANEL_SANDBOX_GHIDRA` (`1`/`true`/`yes`) | `false` | Forward `--sandbox-ghidra` to `bench-analysis-mcp` (never to `waveshare-bench-mcp`) so Headless Ghidra runs inside a fail-closed `bwrap` namespace with no `/dev` hardware nodes and no network. |
 
@@ -50,7 +52,7 @@ Complete reference for launching `hardware-decomp` via `./run-panel.sh` / `bench
 
 | CLI Flag | Environment Variable | Default | Description |
 |---|---|---|---|
-| `--copilot-gate` | `BENCH_PANEL_COPILOT_GATE` (`1`/`true`/`yes`) | `false` | Pause destructive `/mcp` agent calls (all write-capability tools plus `jtag_probe_and_dump` when `mode="dump_memory"` or `target_cfg` is set) in the Web Panel for 1-click **Approve / Deny**. For SPI/JTAG programming, binds the previewed image's SHA-256 into FastMCP's `expected_sha256` to prevent TOCTOU swaps. Strictly a narrowing layer—cannot enable writes. |
+| `--copilot-gate` | `BENCH_PANEL_COPILOT_GATE` (`1`/`true`/`yes`) | `false` | Pause destructive `/mcp` agent calls (all write-capability tools plus `jtag_probe_and_dump` when `mode="dump_memory"` or `target_cfg` is set) in the Web Panel for 1-click **Approve / Deny** (requiring explicit acknowledgement before approving when the argument preview is truncated). For SPI/JTAG programming, binds the previewed image's SHA-256 into FastMCP's `expected_sha256` to prevent TOCTOU swaps. Strictly a narrowing layer—cannot enable writes. |
 | `--copilot-gate-timeout <sec>` | `BENCH_PANEL_COPILOT_GATE_TIMEOUT` | `60.0` | Timeout in seconds (`5..300`) before an unapproved Co-Pilot Gate prompt aborts fail-closed. Pending prompts also auto-cancel immediately if the MCP HTTP client disconnects. |
 
 ### Hardware Write Policy Pass-Through (Forwarded to `waveshare-bench-mcp`)
@@ -73,7 +75,7 @@ Run standalone over stdio via `uv run --locked --directory FastMCP waveshare-ben
 
 | CLI Flag | Environment Variable | Default | Description |
 |---|---|---|---|
-| `--workspace <path>` | `HWBENCH_WORKSPACE` | `./workspace` | Bench workspace root (`dumps/` and exclusive `flock`'d `.audit/write_audit.jsonl`). |
+| `--workspace <path>` | `HWBENCH_WORKSPACE` | `./workspace` | Bench workspace root (exclusive `flock` on the directory and `.audit/write_audit.jsonl`). |
 | `--devices <path>` | `HWBENCH_DEVICES` | bundled `devices.yaml` | Path to operator-owned `devices.yaml` (≤ 256 KiB regular UTF-8 file, opened with `O_NOFOLLOW`). |
 | `--allow-writes` / `--no-allow-writes` | `HWBENCH_ALLOW_WRITES` | `false` | Master startup write gate (strict boolean). |
 | `--write-capabilities <csv\|all>` | `HWBENCH_WRITE_CAPABILITIES` | unset (none) | Allowed write capability list (only honored when writes are enabled). |

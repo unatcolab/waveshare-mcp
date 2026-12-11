@@ -11,15 +11,20 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
-from pydantic import Field, FiniteFloat
+from mcp.types import Tool
+from pydantic import Field, FiniteFloat, ValidationError
 
 from . import diffing, reconstruct, sandbox, triage
+from .errors import ToolInputError
 from .ghidra_client import (
     DEFAULT_ANALYSIS_TIMEOUT_SEC,
     DEFAULT_IDLE_TIMEOUT_SEC,
     GhidraWorkerClient,
     default_ghidra_max_heap,
 )
+from .ghidra_inputs import FunctionParameter, StructureField
+from .ghidra_protocol import MAX_SIGNATURE_ITEMS, MAX_STRUCT_FIELDS
+from .lifecycle import run_cancellable
 from .workspace import (
     MAX_LIST_FILES_LIMIT,
     MAX_TEXT_SLICE_BYTES,
@@ -31,6 +36,48 @@ from .workspace import (
 from .workspace import (
     read_workspace_text as _read_workspace_text,
 )
+
+
+class _AnalysisMCP(FastMCP):
+    """Use the SDK's generated contracts without its legacy argument coercion."""
+
+    async def list_tools(self) -> list[Tool]:
+        tools = await super().list_tools()
+        for tool in tools:
+            tool.inputSchema = {**tool.inputSchema, "additionalProperties": False}
+        return tools
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        tool = self._tool_manager.get_tool(name)
+        if tool is None:
+            raise ToolInputError("Unknown analysis tool")
+        metadata = tool.fn_metadata
+        try:
+            parsed = metadata.arg_model.model_validate(arguments, strict=True, extra="forbid")
+        except ValidationError as exc:
+            count = exc.error_count()
+            if count > 8:
+                raise ToolInputError(f"Invalid arguments ({count} validation errors); see the tool's schema") from None
+            details: list[str] = []
+            for error in exc.errors(include_input=False, include_context=False, include_url=False):
+                if error["type"] == "extra_forbidden":
+                    details.append("Unexpected argument or object field")
+                    continue
+                # Only display the declared top-level parameter, not user-controlled
+                # keys (such as the keys of a local variable rename map).
+                location = error["loc"]
+                field = location[0] if location else None
+                prefix = f"{field}: " if field in metadata.arg_model.model_fields else ""
+                details.append(prefix + error["msg"])
+            raise ToolInputError("; ".join(details)) from None
+
+        kwargs = parsed.model_dump_one_level()
+        if tool.context_kwarg is not None:
+            kwargs[tool.context_kwarg] = self.get_context()
+        result = tool.fn(**kwargs)
+        if tool.is_async:
+            result = await result
+        return metadata.convert_result(result)
 
 
 def build_server(
@@ -57,7 +104,7 @@ def build_server(
         finally:
             await ghidra.shutdown()
 
-    mcp = FastMCP("bench-analysis-mcp", lifespan=lifespan)
+    mcp = _AnalysisMCP("bench-analysis-mcp", lifespan=lifespan)
 
     # ── Phase 2A: Zero-JVM Firmware Triage ────────────────────────────────────
 
@@ -73,6 +120,8 @@ def build_server(
         Safely skips protected paths (.audit, devices.yaml) and symlinks. Use returned
         ``rel_path`` values directly with triage tools, ``read_workspace_text``, and
         ``run_analysis_python``.
+        A partial scan sets ``scan_truncated``; only inspected files are ranked. Retry if a
+        directory was replaced during listing.
         """
         return await asyncio.to_thread(
             _list_workspace_files,
@@ -88,8 +137,13 @@ def build_server(
         path: str,
         offset: Annotated[int, Field(strict=True, ge=0)] = 0,
         max_bytes: Annotated[int, Field(strict=True, ge=1, le=MAX_TEXT_SLICE_BYTES)] = 32768,
+        revision: str | None = None,
     ) -> dict[str, Any]:
         """Read a bounded UTF-8 text slice (up to 64 KiB) from a workspace capture or log.
+
+        Continue with ``next_offset`` and the returned ``revision`` to reject a changed file.
+        Offsets and lengths count source bytes. A budget below four bytes can extend to
+        complete the first UTF-8 character instead of splitting it.
 
         Designed for paging long UART console captures (``serial_*.bin`` / ``serial_tx_*.bin``)
         without hex-dump expansion or needing direct host filesystem access.
@@ -100,6 +154,7 @@ def build_server(
             path,
             offset=offset,
             max_bytes=max_bytes,
+            revision=revision,
         )
 
     @mcp.tool()
@@ -107,8 +162,10 @@ def build_server(
         path: str,
         run_binwalk: bool = True,
     ) -> dict[str, Any]:
-        """Inspect firmware signatures, ELF/uImage/FDT/Cortex-M headers, and optional external probe output."""
-        return await asyncio.to_thread(triage.inspect_binary_headers, ws, path, run_binwalk=run_binwalk)
+        """Inspect firmware signatures and optional probe output. Cancelling stops the probes."""
+        return await run_cancellable(
+            lambda cancel: triage.inspect_binary_headers(ws, path, run_binwalk=run_binwalk, cancel=cancel)
+        )
 
     @mcp.tool()
     async def scan_entropy(
@@ -162,12 +219,13 @@ def build_server(
         path: str,
         max_extract_mb: Annotated[int, Field(strict=True, ge=1, le=128)] = 64,
     ) -> dict[str, Any]:
-        """Extract embedded firmware payloads using binwalk inside a bwrap sandbox (fail-closed)."""
-        return await asyncio.to_thread(
-            triage.unpack_firmware_signatures,
-            ws,
-            path,
-            max_extract_mb=max_extract_mb,
+        """Extract embedded firmware payloads with fail-closed sandboxed binwalk.
+
+        The source snapshot and published outputs belong to the same workspace.
+        Cancellation stops extraction and discards outputs that have not been atomically published.
+        """
+        return await run_cancellable(
+            lambda cancel: triage.unpack_firmware_signatures(ws, path, max_extract_mb=max_extract_mb, cancel=cancel)
         )
 
     @mcp.tool()
@@ -179,16 +237,16 @@ def build_server(
     ) -> dict[str, Any]:
         """Stream-compare two workspace binaries with SHA-256, entropy delta, and bounded diff regions.
 
+        Both operands are opened in one workspace and rechecked before returning the result.
+        Cancelling the request stops the comparison between reads.
+
         Pass ``pad_byte=255`` (0xFF) when comparing a shorter patched image against a full SPI NOR
         dump so flashrom's erased tail padding is evaluated accurately.
         """
-        return await asyncio.to_thread(
-            diffing.diff_workspace_binaries,
-            ws,
-            path_a,
-            path_b,
-            max_regions=max_regions,
-            pad_byte=pad_byte,
+        return await run_cancellable(
+            lambda cancel: diffing.diff_workspace_binaries(
+                ws, path_a, path_b, max_regions=max_regions, pad_byte=pad_byte, cancel=cancel,
+            )
         )
 
     @mcp.tool()
@@ -197,17 +255,18 @@ def build_server(
         action_path: str,
         max_ids: Annotated[int, Field(strict=True, ge=1, le=diffing.MAX_CAN_DIFF_IDS)] = 512,
     ) -> dict[str, Any]:
-        """Compare a baseline CAN .jsonl capture against an action capture to isolate candidate signals.
+        """Compare a passive baseline CAN .jsonl capture against a passive action capture.
 
         Identifies new/disappeared arbitration IDs, novel bit-flips (bits taking values in action
         that never occurred in baseline), constant bytes, rolling byte/nibble counters, and frequency shifts.
+        Transmit logs and UDS transcripts are not passive captures and cannot be compared.
+        Rates estimate host receipt, not on-bus timing. An ID needs a timestamp for every frame
+        and a positive time span; a backwards clock step invalidates the log's rate estimates.
+        Both log paths are rechecked before returning. A scan that hits its frame or record-read
+        budget cannot establish missing IDs, complete rate evidence, or unchanged traffic.
         """
-        return await asyncio.to_thread(
-            diffing.diff_can_logs,
-            ws,
-            baseline_path,
-            action_path,
-            max_ids=max_ids,
+        return await run_cancellable(
+            lambda cancel: diffing.diff_can_logs(ws, baseline_path, action_path, max_ids=max_ids, cancel=cancel)
         )
 
     @mcp.tool()
@@ -224,17 +283,24 @@ def build_server(
 
         Publishes the reconstructed binary under ``analysis_cache/scripts/`` and reports exact
         address coverage, gaps, skipped lines, endianness, and checksum verification status.
+        For Intel HEX and S-records, a verified result requires a valid terminator and no invalid
+        records. Malformed captures can still produce an unverified artifact from valid records.
+        Canonical hexdump repeat markers need both offsets. Use ``format="hexdump"`` for xxd
+        byte streams without autoskip; specify U-Boot or Cisco format for console word swapping.
+        The input and output belong to the same workspace; cancellation discards uncommitted output.
         """
-        return await asyncio.to_thread(
-            reconstruct.reconstruct_binary_dump,
-            ws,
-            path,
-            format=format,
-            word_endianness=word_endianness,
-            fill_byte=fill_byte,
-            start_address=start_address,
-            end_address=end_address,
-            output_name=output_name,
+        return await run_cancellable(
+            lambda cancel: reconstruct.reconstruct_binary_dump(
+                ws,
+                path,
+                format=format,
+                word_endianness=word_endianness,
+                fill_byte=fill_byte,
+                start_address=start_address,
+                end_address=end_address,
+                output_name=output_name,
+                cancel=cancel,
+            )
         )
 
     # ── Phase 2B: On-Demand Headless Ghidra (PyGhidra) ────────────────────────
@@ -363,7 +429,7 @@ def build_server(
     async def re_define_struct(
         program_id: str,
         name: str,
-        fields: list[dict[str, Any]],
+        fields: Annotated[list[StructureField], Field(min_length=1, max_length=MAX_STRUCT_FIELDS)],
         category: str = "/bench",
         packing: bool = True,
         replace: bool = True,
@@ -387,9 +453,9 @@ def build_server(
         program_id: str,
         address_or_name: str,
         return_type: str | None = None,
-        parameters: list[dict[str, Any]] | None = None,
+        parameters: Annotated[list[FunctionParameter] | None, Field(max_length=MAX_SIGNATURE_ITEMS)] = None,
         calling_convention: str | None = None,
-        local_renames: dict[str, str] | None = None,
+        local_renames: Annotated[dict[str, str] | None, Field(max_length=MAX_SIGNATURE_ITEMS)] = None,
     ) -> dict[str, Any]:
         """Retype a function's return/parameter types (including custom structs/pointers) and/or rename locals."""
         return await ghidra.retype_function(
@@ -485,23 +551,26 @@ def build_server(
     ) -> dict[str, Any]:
         """Run custom Python analysis code inside a kernel-enforced bwrap Linux namespace sandbox.
 
-        Mounts up to 64 private read-only snapshots (128 MiB total) under /in.
+        Mounts up to 64 private read-only snapshots (128 MiB total) from one workspace under /in.
         ``INPUTS`` is a ``dict[str, pathlib.Path]`` mapping each workspace-relative path and
         each unique basename to its ``Path`` under ``/in`` (use ``str(p)`` or ``p.name`` /
         ``p.read_bytes()``, not string methods directly on values). ``OUT_DIR`` is
         ``pathlib.Path('/work/out')``. The sandbox has no network or host device access,
         a 128 MiB /work tmpfs, and resource limits (128 MiB max file/output size). With
         ``allow_save_outputs``, validated files from ``OUT_DIR`` are published together
-        under ``analysis_cache/scripts/`` after a successful run. Fails closed if
-        bubblewrap is unavailable.
+        under ``analysis_cache/scripts/`` in that same workspace after a successful run.
+        Refuses publication if the workspace was replaced. Fails closed if bubblewrap is unavailable.
+        Cancellation stops the sandbox and discards outputs until atomic publication starts.
         """
-        return await asyncio.to_thread(
-            sandbox.run_analysis_python,
-            ws,
-            code,
-            input_files=input_files,
-            timeout_sec=timeout_sec,
-            allow_save_outputs=allow_save_outputs,
+        return await run_cancellable(
+            lambda cancel: sandbox.run_analysis_python(
+                ws,
+                code,
+                input_files=input_files,
+                timeout_sec=timeout_sec,
+                allow_save_outputs=allow_save_outputs,
+                cancel=cancel,
+            )
         )
 
     return mcp

@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from mcp.server.fastmcp.exceptions import ToolError
 
 from waveshare_bench_mcp import server
 from waveshare_bench_mcp.drivers import can_adapter, flashrom_writer, openocd_reader, openocd_writer
 from waveshare_bench_mcp.drivers.waveshare_can_a import CanFrame, encode_frame
 from waveshare_bench_mcp.errors import (
+    AdapterIdentityError,
     CanConfigurationUnconfirmedError,
     CanRestoreFailedError,
     ToolInputError,
     VerificationError,
 )
-from waveshare_bench_mcp.safety import ensure_workspace
+from waveshare_bench_mcp.safety import PinnedDirectory, ensure_workspace
 
 from .conftest import all_caps_policy, can, ch347, make_settings, spi_census
 
@@ -33,7 +36,7 @@ class _FakeUdsSerial:
         self.closed = False
         self.out_waiting = 0
 
-    def write(self, data: bytes) -> int:
+    def write(self, data: bytes, *, deadline: float | None = None) -> int:
         self.writes.append(bytes(data))
         # Config frames start with 0xAA 0x55
         if data.startswith(b"\xaa\x55"):
@@ -129,6 +132,126 @@ def test_uds_sweep_dids_positive_nrc_timeout_and_lockout_abort(
     assert res.entries[1].nrc_code == "0x31"
     assert res.entries[2].status == "timeout"
     assert Path(res.log_path).is_file()
+
+
+async def test_uds_sweep_preserves_completed_results_if_transcript_publication_fails(
+    write_context, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_context.settings = replace(write_context.settings, allow_unconfirmed_can_tx=True)
+    workspace = write_context.settings.workspace
+    fake = _FakeUdsSerial({
+        0xF180: [CanFrame(0x7E8, False, False, bytes.fromhex("04 62 F1 80 41"))],
+        0xF182: [CanFrame(0x7E8, False, False, bytes.fromhex("03 7F 22 36"))],
+    })
+    monkeypatch.setattr(can_adapter, "open_port", lambda *_: fake)
+    sync = PinnedDirectory.sync
+
+    def fail_publication(directory):
+        transcript = next(workspace.glob("uds_sweep_*.jsonl"), None)
+        if transcript is not None:
+            assert fake.closed
+            records = [json.loads(line) for line in transcript.read_text().splitlines()]
+            assert [row["dir"] for row in records] == ["tx", "rx", "tx", "tx", "rx"]
+            raise OSError("transcript directory sync failed")
+        sync(directory)
+
+    monkeypatch.setattr(PinnedDirectory, "sync", fail_publication)
+    with pytest.raises(ToolError, match=r"post_transmit_error:.*transcript directory sync failed.*Do not repeat"):
+        await server.build_server(context=write_context).call_tool("uds_sweep_dids", {
+            "dids": ["F180", "F181", "F182", "F183"],
+            "timeout_sec": 0.1,
+            "inter_request_gap_ms": 10,
+        })
+    terminal = json.loads(write_context.audit.path.read_text().splitlines()[-1])
+    assert terminal["phase"] == "completed"
+    assert not write_context.audit.blocked
+    outcome = terminal["outcome"]
+    assert (outcome["dids_attempted"], outcome["positive_count"], outcome["nrc_count"], outcome["timeout_count"]) == (
+        3, 1, 1, 1,
+    )
+    assert outcome["aborted_early"] and "0x36" in outcome["abort_reason"]
+    assert outcome["adapter_restored_silent"]
+    assert "log_path" not in outcome
+    assert not list(workspace.glob("uds_sweep_*.jsonl"))
+    assert not list(workspace.glob(".wire_log_*.tmp"))
+
+
+@pytest.mark.parametrize(
+    ("fault", "fail_restore", "attempted", "drained", "positive", "error", "phases"),
+    [
+        ("arm", False, 0, 0, 0, "can_protocol_error", ["started", "failed"]),
+        ("identity", False, 1, 1, 1, "post_transmit_error", ["started", "completed"]),
+        ("drain", False, 2, 1, 1, "indeterminate_hardware", ["started", "latched", "failed"]),
+        ("read", False, 2, 2, 1, "post_transmit_error", ["started", "completed"]),
+        ("read", True, 2, 2, 1, "can_restore_failed", ["started", "latched", "failed"]),
+    ],
+    ids=["arm-refused", "second-request-refused", "second-drain-failed", "second-read-failed", "restore-failed"],
+)
+async def test_uds_sweep_audit_distinguishes_attempted_dids_from_observed_results(
+    write_context, monkeypatch, fault, fail_restore, attempted, drained, positive, error, phases,
+) -> None:
+    write_context.settings = replace(write_context.settings, allow_unconfirmed_can_tx=True)
+    fake = _FakeUdsSerial(
+        {0xF180: [CanFrame(0x7E8, False, False, bytes.fromhex("04 62 F1 80 41"))]},
+        fail_restore=fail_restore,
+    )
+    write, read = fake.write, fake.read
+
+    def write_checked(data, *, deadline=None):
+        if fault == "identity" and len(fake.writes) == 2 and not data.startswith(b"\xaa\x55"):
+            raise AdapterIdentityError("refused before accepting second DID request")
+        return write(data, deadline=deadline)
+
+    def read_checked(size):
+        if fault == "read" and len(fake.writes) == 3:
+            raise OSError("receive failed during second DID")
+        return read(size)
+
+    def drain_checked(port, deadline):
+        return not ((fault == "drain" and len(fake.writes) == 3) or (fault == "arm" and len(fake.writes) == 1))
+
+    monkeypatch.setattr(fake, "write", write_checked)
+    monkeypatch.setattr(fake, "read", read_checked)
+    monkeypatch.setattr(can_adapter, "open_port", lambda *_: fake)
+    monkeypatch.setattr(can_adapter, "drain", drain_checked)
+    with pytest.raises(ToolError, match=error + ":"):
+        await server.build_server(context=write_context).call_tool("uds_sweep_dids", {
+            "dids": ["F180", "F181", "F182"],
+            "timeout_sec": 0.1,
+            "inter_request_gap_ms": 10,
+        })
+    events = [json.loads(line) for line in write_context.audit.path.read_text().splitlines()]
+    assert [event["phase"] for event in events] == phases
+    assert write_context.audit.blocked is ("latched" in phases)
+    assert fake.closed
+    outcome = events[-1]["outcome"]
+    assert outcome["dids_attempted"] == attempted
+    assert outcome["frames_tx"] == drained
+    assert outcome["positive_count"] == positive
+    assert outcome["timeout_count"] == outcome["nrc_count"] == 0
+    assert outcome["aborted_early"] and "interrupted" in outcome["abort_reason"]
+    assert outcome["adapter_restored_silent"] is not fail_restore
+    assert outcome.get("frame_submission_indeterminate", False) is (fault == "drain")
+    transcript = [json.loads(line) for line in Path(outcome["log_path"]).read_text().splitlines()]
+    assert [row["dir"] for row in transcript].count("tx") == drained
+
+
+async def test_uds_sweep_flow_control_is_not_counted_as_a_did_request(write_context, monkeypatch) -> None:
+    write_context.settings = replace(write_context.settings, allow_unconfirmed_can_tx=True)
+    fake = _FakeUdsSerial({
+        0xF180: [
+            CanFrame(0x7E8, False, False, bytes.fromhex("10 08 62 F1 80 41 42 43")),
+            CanFrame(0x7E8, False, False, bytes.fromhex("21 44 45")),
+        ],
+    })
+    monkeypatch.setattr(can_adapter, "open_port", lambda *_: fake)
+    _, result = await server.build_server(context=write_context).call_tool("uds_sweep_dids", {"dids": ["F180"]})
+    terminal = json.loads(write_context.audit.path.read_text().splitlines()[-1])
+    assert terminal["phase"] == "completed"
+    assert result["entries"][0]["payload_hex"] == "41 42 43 44 45"
+    assert terminal["outcome"]["frames_tx"] == result["frames_tx"] == 2
+    assert terminal["outcome"]["dids_attempted"] == result["dids_attempted"] == 1
+    assert terminal["outcome"]["positive_count"] == result["positive_count"] == 1
 
 
 def test_uds_sweep_dids_requires_unconfirmed_tx_and_latches_on_restore_failure(
@@ -310,23 +433,39 @@ def test_uds_sweep_ignores_stale_first_frame_without_sending_fc(
     assert res.entries[0].payload_hex == "56 49"
 
 
-def test_uds_sweep_flushes_leftover_nrc_before_next_did(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("frame_mode", ["variable", "fixed20"])
+def test_uds_sweep_discards_queued_and_partial_frames_before_next_did(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frame_mode: str,
 ) -> None:
-    """A leftover DID-less 0x7F NRC buffered behind DID 0 must not be attributed to DID 1."""
+    """Neither a queued NRC nor a partial serial frame may cross a DID boundary."""
     settings = replace(make_settings(tmp_path, all_caps_policy()), allow_unconfirmed_can_tx=True)
     ensure_workspace(settings)
 
-    # DID 0xF180 gets its positive reply PLUS a trailing 0x7F 0x22 0x31 from another responder/late frame
-    did0_pos = CanFrame(0x7E8, False, False, bytes([4, 0x62, 0xF1, 0x80, 0x41, 0x55, 0x55, 0x55]))
-    leftover_nrc = CanFrame(0x7E8, False, False, bytes([3, 0x7F, 0x22, 0x31, 0x55, 0x55, 0x55, 0x55]))
-    did1_pos = CanFrame(0x7E8, False, False, bytes([4, 0x62, 0xF1, 0x81, 0x42, 0x55, 0x55, 0x55]))
+    did0_pos = CanFrame(0x7E8, False, False, bytes.fromhex("04 62 F1 80 41 55 55 55"))
+    leftover_nrc = CanFrame(0x7E8, False, False, bytes.fromhex("03 7F 22 31 55 55 55 55"))
+    did1_pos = CanFrame(0x7E8, False, False, bytes.fromhex("05 62 F1 81 55 42 55 55"))
+    # The second reply contains a 0x55 delimiter at the position expected by
+    # the old variable prefix. In fixed mode its 0xAA header would complete
+    # the checksum of the old prefix. Either merge would consume reply bytes.
+    partial = (
+        encode_frame(CanFrame(0x123, False, False, b"\x82"), frame_mode)[:-1]
+        if frame_mode == "fixed20"
+        else encode_frame(CanFrame(0x123, False, False, b"\0" * 8), frame_mode)[:4]
+    )
+    replies = {
+        encode_frame(CanFrame(0x7E0, False, False, bytes.fromhex("03 22 F1 80 55 55 55 55")), frame_mode):
+            encode_frame(did0_pos, frame_mode) + encode_frame(leftover_nrc, frame_mode) + partial,
+        encode_frame(CanFrame(0x7E0, False, False, bytes.fromhex("03 22 F1 81 55 55 55 55")), frame_mode):
+            encode_frame(did1_pos, frame_mode),
+    }
 
-    class _ResettableFakeSerial(_FakeUdsSerial):
-        def reset_input_buffer(self) -> None:
-            self._rx_buf.clear()
+    class _RawReplySerial(_FakeUdsSerial):
+        def write(self, data: bytes, *, deadline: float | None = None) -> int:
+            self.writes.append(data)
+            self._rx_buf.extend(replies.get(data, b""))
+            return len(data)
 
-    fake_ser = _ResettableFakeSerial({0xF180: [did0_pos, leftover_nrc], 0xF181: [did1_pos]})
+    fake_ser = _RawReplySerial({})
     monkeypatch.setattr(can_adapter, "open_port", lambda *_a, **_kw: fake_ser)
     monkeypatch.setattr(can_adapter, "drain", lambda *_a, **_kw: True)
     from waveshare_bench_mcp.drivers.serial_endpoint import SerialEndpoint
@@ -335,7 +474,7 @@ def test_uds_sweep_flushes_leftover_nrc_before_next_did(
         endpoint=SerialEndpoint.from_device(can()),
         host_baudrate=2_000_000,
         bitrate=500_000,
-        frame_mode="variable",
+        frame_mode=frame_mode,
         silent_mode_code=2,
         tx_id=0x7E0,
         rx_ids=(0x7E8,),
@@ -350,7 +489,9 @@ def test_uds_sweep_flushes_leftover_nrc_before_next_did(
     )
     assert res.positive_count == 2
     assert res.nrc_count == 0
-    assert [e.payload_hex for e in res.entries] == ["41", "42"]
+    assert res.timeout_count == 0
+    assert res.frames_rx == 2
+    assert [e.payload_hex for e in res.entries] == ["41", "55 42"]
 
 
 @pytest.mark.asyncio

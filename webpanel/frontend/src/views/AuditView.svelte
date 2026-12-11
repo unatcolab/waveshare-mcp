@@ -1,42 +1,71 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { slide } from 'svelte/transition';
-  import { formatTime, shortSha } from '../lib/api';
+  import { api, formatTime, shortSha } from '../lib/api';
   import { bench } from '../lib/store.svelte';
+  import type { AuditSnapshot, AuditTransaction, AuditTransactionDetail } from '../lib/types';
 
-  let phaseFilter = $state<string>('all');
+  let phaseFilter = $state('');
   let search = $state('');
-  let expanded = $state<Record<string, boolean>>({});
+  let expanded = $state<string | null>(null);
+  let loadedDetail = $state.raw<{ value: AuditTransactionDetail; gen: number; rowTxRevision?: number } | null>(null);
+  let detailError = $state<string | null>(null);
+  let missingDetailId = $state<string | null>(null);
   let highlightedAuditId = $state<string | null>(null);
   let pendingScrollId = $state<string | null>(null);
+  let txList = $state<HTMLDivElement>();
+  let displayedFilters = $state.raw({ phase: '', q: '' });
+  let requestedFilters = $state.raw({ phase: '', q: '' });
+  let displayedPage: AuditSnapshot | null = null;
 
   const audit = $derived(bench.audit);
   const summary = $derived(bench.auditSummary);
   const txs = $derived(audit?.transactions ?? []);
+  const detail = $derived(loadedDetail && loadedDetail.gen === bench.authSessionGen ? loadedDetail.value : null);
+  const malformed = $derived(summary?.malformed_lines ?? audit?.malformed_lines ?? 0);
+  const currentPage = $derived(audit && audit.epoch === summary?.epoch && audit.revision === summary.revision ? audit : null);
+  const previousResults = $derived(phaseFilter !== displayedFilters.phase || search.trim() !== displayedFilters.q);
+  const pagerLocked = $derived(previousResults || bench.auditLoading ||
+    requestedFilters.phase !== displayedFilters.phase || requestedFilters.q !== displayedFilters.q);
+  const expandedRow = $derived(txs.find((tx) => tx.audit_id === expanded));
+  const detailKey = $derived.by(() => {
+    if (!audit || !expandedRow) return null;
+    const { audit_id, tx_revision } = expandedRow;
+    const legacyDetail = detail?.audit_id === audit_id && detail.epoch === audit.epoch &&
+      detail.tx_revision === undefined && loadedDetail?.rowTxRevision === tx_revision;
+    return tx_revision === undefined || legacyDetail
+      ? JSON.stringify([audit.epoch, audit_id, 'page', audit.revision])
+      : JSON.stringify([audit.epoch, audit_id, 'transaction', tx_revision]);
+  });
 
-  const filtered = $derived.by(() => {
-    const q = search.trim().toLowerCase();
-    const phase = phaseFilter;
-    if (!q && phase === 'all') return txs;
-    return txs.filter((tx) => {
-      if (phase !== 'all' && tx.status !== phase) return false;
-      if (
-        q &&
-        !tx.audit_id.toLowerCase().includes(q) &&
-        !tx.tool.toLowerCase().includes(q) &&
-        !(tx.error || '').toLowerCase().includes(q)
-      ) {
-        return false;
-      }
-      return true;
-    });
+  function recordDisplayedFilters(page: AuditSnapshot | null): void {
+    // The store only accepts responses for its latest requested query.
+    if (displayedPage === page) return;
+    displayedPage = page;
+    if (page) displayedFilters = requestedFilters;
+  }
+
+  function browse(phase: string, q: string, offset?: number): void {
+    recordDisplayedFilters(bench.audit);
+    if (phase !== requestedFilters.phase || q !== requestedFilters.q) requestedFilters = { phase, q };
+    bench.browseAudit(phase, q, offset);
+  }
+
+  function turnPage(offset: number): void {
+    if (!pagerLocked) browse(displayedFilters.phase, displayedFilters.q, offset);
+  }
+
+  $effect(() => {
+    const page = audit;
+    untrack(() => recordDisplayedFilters(page));
   });
 
   $effect(() => {
     if (bench.activeTab !== 'audit') return;
-    untrack(() => {
-      if (!bench.auditHistoryCurrent) void bench.refreshAudit();
-    });
+    const phase = phaseFilter;
+    const q = search.trim();
+    const debounce = setTimeout(() => browse(phase, q), q ? 180 : 0);
+    return () => clearTimeout(debounce);
   });
 
   $effect(() => {
@@ -46,21 +75,82 @@
     untrack(() => {
       highlightedAuditId = targetId;
       pendingScrollId = targetId;
-      if (phaseFilter !== 'all') phaseFilter = 'all';
-      if (search) search = '';
-      expanded = { ...expanded, [targetId]: true };
+      phaseFilter = '';
+      search = targetId;
+      expanded = targetId;
+      browse('', targetId, 0);
       bench.highlightAuditId = null;
     });
   });
 
   $effect(() => {
     const targetId = pendingScrollId;
-    if (!targetId || !filtered.some((tx) => tx.audit_id === targetId)) return;
-    const el = document.querySelector(`[data-audit-id="${CSS.escape(targetId)}"]`);
-    if (el) {
-      el.scrollIntoView({ block: 'nearest' });
-      pendingScrollId = null;
+    if (bench.activeTab !== 'audit' || !targetId || !txs.some((tx) => tx.audit_id === targetId)) return;
+    const el = txList?.querySelector(`[data-audit-id="${CSS.escape(targetId)}"]`);
+    if (!el?.getClientRects().length) return;
+    el.scrollIntoView({ block: 'nearest' });
+    pendingScrollId = null;
+  });
+
+  function matchesDetail(next: AuditTransactionDetail, page: AuditSnapshot, row: AuditTransaction): boolean {
+    return next.audit_id === row.audit_id && next.epoch === page.epoch &&
+      (next.tx_revision !== undefined && row.tx_revision !== undefined
+        ? next.tx_revision === row.tx_revision
+        : next.revision === page.revision);
+  }
+
+  function ownsDetailRequest(request: AbortController, key: string, gen: number): boolean {
+    return !request.signal.aborted && gen === bench.authSessionGen && bench.activeTab === 'audit' && key === detailKey;
+  }
+
+  async function loadDetail(id: string, key: string, gen: number, request: AbortController): Promise<void> {
+    // Reconcile and retry at most once for the same key. A changed key starts its own request.
+    for (let reconciled = false; ; reconciled = true) {
+      try {
+        const next = await api.getAuditTransaction(id, request.signal);
+        if (!ownsDetailRequest(request, key, gen)) return;
+        if (audit && expandedRow && matchesDetail(next, audit, expandedRow)) {
+          loadedDetail = { value: next, gen, rowTxRevision: expandedRow.tx_revision };
+          missingDetailId = null;
+          return;
+        }
+        if (reconciled) {
+          missingDetailId = null;
+          detailError = 'Ledger changed while loading evidence.';
+          return;
+        }
+      } catch (error: unknown) {
+        if (!ownsDetailRequest(request, key, gen) || bench.handleUnauthorized(error, gen)) return;
+        if (!error || typeof error !== 'object' || !('status' in error) || error.status !== 404) {
+          missingDetailId = null;
+          detailError = error instanceof Error ? error.message : String(error);
+          return;
+        }
+        missingDetailId = id;
+        if (reconciled) {
+          detailError = 'Transaction no longer present in current audit ledger';
+          return;
+        }
+      }
+      await bench.refreshAudit();
+      if (!ownsDetailRequest(request, key, gen)) return;
     }
+  }
+
+  $effect(() => {
+    const id = expanded;
+    const key = detailKey;
+    const gen = bench.authSessionGen;
+    if (bench.activeTab !== 'audit') return;
+    return untrack(() => {
+      if (missingDetailId !== id) missingDetailId = null;
+      if (detail && audit && expandedRow && matchesDetail(detail, audit, expandedRow)) return;
+      detailError = null;
+      if (!id || !key) return;
+      const request = new AbortController();
+      void loadDetail(id, key, gen, request);
+      return () => request.abort();
+    });
   });
 
   function phaseTone(phase: string): string {
@@ -70,17 +160,13 @@
     if (phase === 'latched' || phase === 'failed') return 'crimson';
     return '';
   }
-
-  function toggle(id: string): void {
-    expanded = { ...expanded, [id]: !expanded[id] };
-  }
 </script>
 
 <div class="view-stack">
   {#if bench.auditState === 'blocked'}
     <div class="notice crimson" role="status">
       {#if summary?.read_unavailable}
-        <strong>AUDIT UNAVAILABLE:</strong> Writes remain blocked in the panel. Only readable records are shown.
+        <strong>AUDIT UNAVAILABLE:</strong> Writes remain blocked in the panel. Showing last known cached records until the ledger is readable again.
       {:else if summary?.malformed_lines}
         <strong>AUDIT HISTORY INVALID:</strong> The ledger contains malformed or out-of-order records. Review the history before restarting.
       {:else if summary?.latched_ids.length}
@@ -111,9 +197,9 @@
     <div class="card-header">
       <div class="card-title">
         <span>APPEND-ONLY AUDIT LEDGER</span>
-        <span class="pill mono">{audit?.total_transactions ?? 0} tx · {audit?.total_records ?? 0} lines</span>
-        {#if audit?.malformed_lines}
-          <span class="pill crimson">{audit.malformed_lines} malformed</span>
+        <span class="pill mono">{audit?.total_transactions ?? summary?.total_transactions ?? 0} tx{currentPage ? ` · ${currentPage.total_records} lines` : ''}{summary?.read_unavailable ? ' · last known' : ''}</span>
+        {#if malformed}
+          <span class="pill crimson">{malformed} malformed</span>
         {/if}
       </div>
       <div class="head-right">
@@ -125,22 +211,49 @@
     </div>
 
     <div class="filter-bar">
-      <input class="mono" type="text" bind:value={search} aria-label="Search audit transactions" placeholder="Search audit ID, tool, or error…" />
+      <input class="mono" type="search" bind:value={search} oninput={() => (pendingScrollId = null)} maxlength="200"
+        aria-label="Search audit transactions" placeholder="Search audit ID, tool, or error…" />
       <div class="chips">
-        {#each ['all', 'started', 'completed', 'failed', 'denied', 'latched', 'operator_cleared'] as p}
-          <button class="chip mono" class:sel={phaseFilter === p} onclick={() => (phaseFilter = p)}>{p}</button>
+        {#each ['', 'started', 'completed', 'failed', 'denied', 'latched', 'operator_cleared'] as p}
+          <button class="chip mono" class:sel={phaseFilter === p} aria-pressed={phaseFilter === p}
+            onclick={() => { phaseFilter = p; pendingScrollId = null; }}>{p || 'all'}</button>
         {/each}
       </div>
     </div>
 
-    <div class="tx-list">
-      {#each filtered as tx (tx.audit_id)}
+    {#if audit}
+      <nav class="audit-pages" aria-label="Audit transaction pages">
+        <span class="mono" role="status">
+          {audit.transactions.length ? `${audit.offset + 1}–${audit.offset + audit.transactions.length}` : '0'}
+          of {audit.total_matched} matching {audit.total_matched === 1 ? 'transaction' : 'transactions'}
+          {#if previousResults} · Showing previous results{/if}
+        </span>
+        <div class="page-buttons">
+          <button class="tiny" disabled={pagerLocked || audit.offset === 0}
+            onclick={() => turnPage(Math.max(0, audit.offset - audit.limit))}>
+            Newer
+          </button>
+          <button class="tiny" disabled={pagerLocked || audit.offset + audit.limit >= audit.total_matched}
+            onclick={() => turnPage(audit.offset + audit.limit)}>
+            Older
+          </button>
+        </div>
+      </nav>
+    {/if}
+
+    {#if missingDetailId && missingDetailId === expanded && audit && !expandedRow}
+      <div class="notice amber" role="status">Transaction no longer present in current audit ledger</div>
+    {/if}
+
+    <div class="tx-list" bind:this={txList}>
+      {#each txs as tx (tx.audit_id)}
         <div
           class="tx-card flash-in"
           data-audit-id={tx.audit_id}
           class:highlight={highlightedAuditId === tx.audit_id}
         >
-          <button class="tx-head" onclick={() => toggle(tx.audit_id)}>
+          <button class="tx-head" aria-expanded={expanded === tx.audit_id}
+            onclick={() => (expanded = expanded === tx.audit_id ? null : tx.audit_id)}>
             <span class="pill {phaseTone(tx.status)} mono">{tx.status}</span>
             <span class="mono tx-tool">{tx.tool}</span>
             {#if tx.capability}
@@ -153,39 +266,53 @@
             <span class="mono tx-ts">{formatTime(tx.updated_at || tx.started_at)}</span>
           </button>
 
-          {#if expanded[tx.audit_id]}
+          {#if expanded === tx.audit_id}
             <div class="tx-detail" transition:slide={{ duration: 160 }}>
-              <div class="detail-meta mono">
-                <span>Phases: {tx.phases.join(' → ')}</span>
-                {#if tx.input_sha256}
-                  <span>input sha256: {shortSha(tx.input_sha256)}</span>
+              {#if detail && audit && matchesDetail(detail, audit, tx)}
+                <div class="detail-meta mono">
+                  {#if summary?.read_unavailable}
+                    <span class="pill crimson">LAST KNOWN</span>
+                  {/if}
+                  <span>{detail.total_records > detail.phases.length ? 'Recent phases' : 'Phases'}:
+                    {detail.phases.join(' → ')}</span>
+                  {#if detail.input_sha256}
+                    <span>input sha256: {shortSha(detail.input_sha256)}</span>
+                  {/if}
+                </div>
+                {#if detail.error}
+                  <div class="notice crimson mono">{detail.error}</div>
                 {/if}
-              </div>
-              {#if tx.error}
-                <div class="notice crimson mono">{tx.error}</div>
-              {/if}
-              {#if tx.note}
-                <div class="notice amber mono">Note: {tx.note}</div>
-              {/if}
-              {#if tx.target}
-                <div>
-                  <div class="sub-lbl">Target</div>
-                  <pre class="code-box">{JSON.stringify(tx.target, null, 2)}</pre>
-                </div>
-              {/if}
-              {#if tx.invocations.length > 0}
-                <div>
-                  <div class="sub-lbl">Observed Invocations ({tx.invocations.length})</div>
-                  <pre class="code-box">{JSON.stringify(tx.invocations, null, 2)}</pre>
-                </div>
+                {#if detail.note}
+                  <div class="notice amber mono">Note: {detail.note}</div>
+                {/if}
+                {#if detail.target}
+                  <div>
+                    <div class="sub-lbl">Target</div>
+                    <pre class="code-box">{JSON.stringify(detail.target, null, 2)}</pre>
+                  </div>
+                {/if}
+                {#if detail.invocations.length}
+                  <div>
+                    <div class="sub-lbl">Observed Invocations ({detail.invocations.length})</div>
+                    <pre class="code-box">{JSON.stringify(detail.invocations, null, 2)}</pre>
+                  </div>
+                {/if}
+              {:else if detailError && missingDetailId === tx.audit_id}
+                <div class="notice amber" role="status">{detailError}</div>
+              {:else if detailError}
+                <div class="notice crimson" role="status">Could not load transaction evidence. {detailError}</div>
+              {:else}
+                <div role="status">Loading transaction evidence…</div>
               {/if}
             </div>
           {/if}
         </div>
       {:else}
         <div class="empty">
-          {#if !audit}
-            {bench.auditLoading ? 'Loading audit history…' : 'No audit history loaded.'}
+          {#if bench.auditLoading}
+            Loading audit history…
+          {:else if !audit}
+            No audit history loaded.
           {:else if !audit.ledger_exists && !audit.read_unavailable}
             No <code>write_audit.jsonl</code> exists in this workspace yet (read-only sessions do not create write records).
           {:else if audit.read_unavailable}
@@ -266,6 +393,21 @@
     background: var(--cyan-dim);
     border-color: var(--cyan);
     color: var(--cyan);
+  }
+  .audit-pages {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+    color: var(--text-1);
+  }
+  .audit-pages > span {
+    margin-inline-end: auto;
+  }
+  .page-buttons {
+    display: flex;
+    gap: 8px;
   }
   .tx-list {
     display: flex;

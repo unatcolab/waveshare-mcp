@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from waveshare_bench_mcp.errors import (
     ToolInputError,
     WriteNotPermittedError,
 )
+from waveshare_bench_mcp.safety import PinnedArtifact
 from waveshare_bench_mcp.settings import Settings, WritePolicy
 
 from .conftest import DEVICES, can, uart
@@ -33,7 +35,7 @@ class _FakeSerial:
         self.fail_write_at = fail_write_at
         self.closed = False
 
-    def write(self, data: bytes) -> int:
+    def write(self, data: bytes, *, deadline: float | None = None) -> int:
         self.writes.append(data)
         if self.fail_write_at is not None and len(self.writes) == self.fail_write_at:
             raise OSError("simulated serial write failure")
@@ -51,7 +53,7 @@ class _FakeSerial:
 # ── CAN ID Summary Tests ─────────────────────────────────────────────────────
 
 
-def test_can_capture_computes_id_summaries_frequency_period_and_changing_mask(tmp_path, monkeypatch) -> None:
+def test_can_capture_summary_and_log_use_elapsed_time_despite_wall_clock_steps(tmp_path, monkeypatch) -> None:
     f1_a = CanFrame(0x100, False, False, bytes.fromhex("AA 10 00 01"))
     f1_b = CanFrame(0x100, False, False, bytes.fromhex("AA 13 00 05"))
     f1_c = CanFrame(0x100, False, False, bytes.fromhex("AA 10 00 03"))
@@ -60,18 +62,23 @@ def test_can_capture_computes_id_summaries_frequency_period_and_changing_mask(tm
     # RTR frame with ID 0x300 and wire DLC=4 (variable protocol: AA D4 00 03 55)
     f_rtr_wire = bytes.fromhex("AA D4 00 03 55")
 
-    chunks = iter(
-        [
-            encode_frame(f1_a) + encode_frame(f2) + encode_frame(f_ext) + f_rtr_wire,
-            encode_frame(f1_b),
-            encode_frame(f1_c),
-        ]
-    )
-    times = iter([10.0, 10.1, 10.2])
-    monotonic_vals = iter([0.0, 0.0, 0.05, 0.1, 0.2, 2.0])
+    chunks = iter([
+        (0.0, encode_frame(f1_a) + encode_frame(f2) + encode_frame(f_ext) + f_rtr_wire),
+        (0.1, encode_frame(f1_b)),
+        (0.2, encode_frame(f1_c)),
+    ])
+    # The epoch is sampled once; later forward and backward steps are not durations.
+    wall = iter([10.0, 1000.0, 5.0])
+    elapsed = 0.0
 
     port = _FakeSerial()
-    port.read = lambda _size: next(chunks, b"")  # type: ignore[method-assign]
+
+    def read(_size: int) -> bytes:
+        nonlocal elapsed
+        elapsed, data = next(chunks, (2.0, b""))
+        return data
+
+    port.read = read  # type: ignore[method-assign]
 
     monkeypatch.setattr(can_adapter, "open_port", lambda *_: port)
     monkeypatch.setattr(can_adapter, "drain", lambda *_: True)
@@ -79,8 +86,8 @@ def test_can_capture_computes_id_summaries_frequency_period_and_changing_mask(tm
         can_adapter,
         "time",
         SimpleNamespace(
-            monotonic=lambda: next(monotonic_vals, 2.0),
-            time=lambda: next(times, 10.2),
+            monotonic=lambda: elapsed,
+            time=lambda: next(wall),
             sleep=lambda _s: None,
         ),
     )
@@ -95,6 +102,9 @@ def test_can_capture_computes_id_summaries_frequency_period_and_changing_mask(tm
         workspace=tmp_path,
         max_preview_frames=50,
     )
+    rows = [json.loads(line) for line in Path(result.log_path).read_text().splitlines()]
+    assert [row["ts"] for row in rows] == [10.0, 10.0, 10.0, 10.0, 10.1, 10.2]
+    assert [frame.timestamp for frame in result.decoded_preview] == [row["ts"] for row in rows]
 
     by_key = {(s.arbitration_id, s.extended): s for s in result.id_summaries}
     assert len(by_key) == 4
@@ -470,10 +480,15 @@ async def test_uds_request_log_failure_preserves_response_in_audit(
     port = _FakeSerial(incoming)
     monkeypatch.setattr(can_adapter, "open_port", lambda *_: port)
 
-    def log_failure(*_):
-        raise OSError("transcript storage was unavailable")
+    hash_stage = PinnedArtifact.sha256
 
-    monkeypatch.setattr(can_adapter, "open_new_workspace_file", log_failure)
+    def corrupt_before_publication(stage, size):
+        assert port.closed
+        assert not list(write_context.settings.workspace.glob("uds_*.jsonl"))
+        os.pwrite(stage.fd, b"X", 0)
+        return hash_stage(stage, size)
+
+    monkeypatch.setattr(PinnedArtifact, "sha256", corrupt_before_publication)
     with pytest.raises(ToolError, match=r"post_transmit_error:.*audit_id=.*writing UDS log.*Do not repeat"):
         await app.call_tool("uds_request", {"service_id": "0x11", "data_hex": "00 " * 14 if early_rejection else "01"})
 
@@ -485,6 +500,8 @@ async def test_uds_request_log_failure_preserves_response_in_audit(
     assert terminal["outcome"]["nrc_code"] == ("0x13" if early_rejection else None)
     assert terminal["outcome"]["frames_tx"] == (2 if flow_control else 1)
     assert "log_path" not in terminal["outcome"]
+    assert not list(write_context.settings.workspace.glob("uds_*.jsonl"))
+    assert not list(write_context.settings.workspace.glob(".wire_log_*.tmp"))
 
 
 async def test_uds_late_matching_response_cannot_confirm_delivery(write_context, monkeypatch) -> None:

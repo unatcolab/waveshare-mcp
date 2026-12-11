@@ -25,7 +25,7 @@ from waveshare_bench_mcp.errors import (
 from waveshare_bench_mcp.models import JtagWriteResult
 from waveshare_bench_mcp.safety import ensure_workspace
 
-from .conftest import all_caps_policy, jtag_census, make_settings
+from .conftest import all_caps_policy, jtag_census, make_qualified_openocd, make_settings
 
 _LEGACY = "target/nrf52.cfg"
 _MODERN = "target/nordic/nrf52.cfg"
@@ -319,7 +319,7 @@ def qualification(tmp_path, monkeypatch, tclsh, openocd_install):
 
 def _active_markers(commands: str) -> tuple[str, str]:
     dispatch = re.search(r"^puts \{(HWBENCH_OPENOCD_DISPATCHED_[0-9a-f]{32})\}$", commands, re.MULTILINE)
-    complete = re.search(r"^echo (HWBENCH_OPENOCD_COMPLETE_[0-9a-f]{32})$", commands, re.MULTILINE)
+    complete = re.search(r"^puts \{(HWBENCH_OPENOCD_COMPLETE_[0-9a-f]{32})\}$", commands, re.MULTILINE)
     assert dispatch is not None and complete is not None
     return dispatch[1], complete[1]
 
@@ -352,14 +352,14 @@ def test_qualifies_exact_config_and_reuses_it_in_driver(tmp_path, monkeypatch, q
     assert qualified.executable == str(binary)
     assert os.path.samestat(qualified.executable_stat, binary.stat())
     assert qualified.request == request
-    monkeypatch.setattr(openocd_reader, "config_text", lambda **kw: pytest.fail("config was rendered again"))
+    monkeypatch.setattr(openocd_reader, "_render_config", lambda *a: pytest.fail("config was rendered again"))
 
     def run_real(args, *, executable, executable_fd, **kwargs):
         assert executable == str(binary)
         assert os.path.samestat(os.fstat(executable_fd), binary.stat())
         assert Path(args[args.index("-f") + 1]).read_text() == captured[0]
         dispatch, complete = _active_markers(args[-1])
-        return runner.RunResult((executable, *args), 0, f"{dispatch}\n", f"{complete}\n", False, 0)
+        return runner.RunResult((executable, *args), 0, f"{dispatch}\n{complete}\n", "", False, 0)
 
     monkeypatch.setattr(openocd_reader, "run_openocd", run_real)
     settings = make_settings(tmp_path)
@@ -412,6 +412,53 @@ def test_replaced_executable_invalidates_successful_qualification(monkeypatch, o
     assert closed.value.errno == errno.EBADF
 
 
+def test_profile_replaced_during_qualification_is_rejected(monkeypatch, openocd_install):
+    scripts, _ = openocd_install
+    profile = scripts / _GENERIC
+
+    def replace_profile(argv, **kwargs):
+        old = profile.stat()
+        swap = profile.with_name("replacement.cfg")
+        swap.write_bytes(profile.read_bytes())
+        os.utime(swap, ns=(old.st_atime_ns, old.st_mtime_ns))
+        swap.replace(profile)
+        return _accepted_qualification(argv)
+
+    monkeypatch.setattr(runner, "run", replace_profile)
+    with pytest.raises(VerificationError, match="target script changed since qualification"):
+        openocd_reader.qualify_target(target_cfg=_GENERIC, **_ADAPTER)
+
+
+@pytest.mark.parametrize("change", ["in_place", "replaced_root", "missing"])
+def test_profile_drift_after_guard_refuses_live_launch(tmp_path, monkeypatch, openocd_install, change):
+    scripts, _ = openocd_install
+    profile = scripts / _GENERIC
+    monkeypatch.setattr(runner, "run", _accepted_qualification)
+    qualified = openocd_reader.qualify_target(target_cfg=_GENERIC, **_ADAPTER)
+    monkeypatch.setattr(openocd_reader, "run_openocd", lambda *a, **kw: pytest.fail("changed profile reached backend"))
+    settings = make_settings(tmp_path)
+    ensure_workspace(settings)
+
+    def guard():
+        if change == "in_place":
+            before = profile.stat()
+            profile.write_bytes(b"#" * before.st_size)
+            os.utime(profile, ns=(before.st_atime_ns, before.st_mtime_ns))
+        elif change == "replaced_root":
+            saved = scripts.rename(scripts.with_name("old-scripts"))
+            scripts.mkdir()
+            (saved / "target").rename(scripts / "target")
+        else:
+            profile.unlink()
+
+    with pytest.raises(VerificationError, match="qualified OpenOCD target script|target script changed") as refusal:
+        openocd_reader.execute(
+            settings, target_cfg=_GENERIC, commands="scan_chain", timeout=1, qualified=qualified,
+            guard=guard, **_ADAPTER,
+        )
+    assert type(refusal.value) is VerificationError
+
+
 def test_qualification_rejects_nonregular_executable(monkeypatch, openocd_install):
     _, binary = openocd_install
     binary.unlink()
@@ -431,11 +478,10 @@ def test_live_exec_uses_verified_pin_when_original_path_is_replaced(tmp_path, mo
             f'printf "%s\\n" {label}\n'
             'while IFS= read -r line; do\n'
             '    case "$line" in\n'
-            '        "puts {HWBENCH_OPENOCD_DISPATCHED_"*"}")\n'
+            '        "puts {HWBENCH_OPENOCD_DISPATCHED_"*"}"|"puts {HWBENCH_OPENOCD_COMPLETE_"*"}")\n'
             '            marker=${line#"puts {"}\n'
             '            printf "%s\\n" "${marker%\\}}"\n'
             '            ;;\n'
-            '        "echo HWBENCH_OPENOCD_COMPLETE_"*) printf "%s\\n" "${line#echo }" >&2 ;;\n'
             '    esac\n'
             'done <<EOF\n'
             '$commands\n'
@@ -475,8 +521,8 @@ def test_live_exec_uses_verified_pin_when_original_path_is_replaced(tmp_path, mo
     )
     assert execution.result.ok
     dispatch, complete = _active_markers(execution.argv[-1])
-    assert execution.result.stdout.splitlines() == ["original", dispatch]
-    assert execution.result.stderr.splitlines() == [complete]
+    assert execution.result.stdout.splitlines() == ["original", dispatch, complete]
+    assert execution.result.stderr == ""
     assert execution.argv[0] == str(binary)
     fd, = pins
     with pytest.raises(OSError) as closed:
@@ -598,14 +644,15 @@ def test_target_probe_guard_runs_once_after_isolated_qualification(tmp_path, mon
         assert Path(args[args.index("-f") + 1]).read_text() == captured[0]
         script = args[-1]
         assert script.count("proc jtag_init") == 1
-        dispatch, flush, init, stable, scan, echo, shutdown = script.splitlines()[-7:]
+        dispatch, flush, init, stable, scan, completion, end_flush, shutdown = script.splitlines()[-8:]
         assert dispatch.startswith("puts {HWBENCH_OPENOCD_DISPATCHED_")
-        assert flush == "flush stdout"
+        assert flush == end_flush == "flush stdout"
         assert init == "init" and stable == openocd_reader.REQUIRE_STABLE_CONNECTION
         assert scan == "scan_chain" and shutdown == "shutdown"
         checkpoint, complete = _active_markers(script)
-        assert dispatch == f"puts {{{checkpoint}}}" and echo == f"echo {complete}"
-        return runner.RunResult(tuple(args), 0, f"{checkpoint}\n 0  chip.tap Y 0x4ba00477\n", f"{complete}\n", False, 0)
+        assert dispatch == f"puts {{{checkpoint}}}" and completion == f"puts {{{complete}}}"
+        stdout = f"{checkpoint}\n 0  chip.tap Y 0x4ba00477\n{complete}\n"
+        return runner.RunResult(tuple(args), 0, stdout, "", False, 0)
 
     monkeypatch.setattr(openocd_reader, "run_openocd", run)
     settings = make_settings(tmp_path, all_caps_policy())
@@ -908,6 +955,7 @@ def test_generic_target_binding_is_restored_after_sourcing(tmp_path) -> None:
     (0, False, "rejection-stdout"),
     (0, False, "rejection-stderr"),
     (0, False, "dispatch-stderr"),
+    (0, False, "configured-stderr"),
 ])
 def test_qualification_requires_clean_exit_and_fresh_completion(
     monkeypatch, qualification, returncode, timed_out, extra_receipt,
@@ -924,6 +972,8 @@ def test_qualification_requires_clean_exit_and_fresh_completion(
                 stdout += f"\n{rejected}"
             elif extra_receipt == "rejection-stderr":
                 stderr = rejected
+            elif extra_receipt == "configured-stderr":
+                stderr = rejected.replace("CONFIG_REJECTED", "CONFIGURED")
             else:
                 stderr = rejected.replace("CONFIG_REJECTED", "DISPATCHED")
         return runner.RunResult(tuple(argv), returncode, stdout, stderr, timed_out, 0)
@@ -1088,9 +1138,8 @@ async def test_program_qualification_precedes_staging_and_transaction(
         assert "started" not in phases()
         if not approve:
             raise VerificationError("incompatible OpenOCD profile")
-        qualification = openocd_reader.QualifiedOpenOcd(
-            executable=str(executable), config_text="exact config",
-            request=openocd_reader.OpenOcdRequest(**kwargs), executable_stat=executable.stat(),
+        qualification = make_qualified_openocd(
+            executable, openocd_reader.OpenOcdRequest(**kwargs), text="exact config",
         )
         return qualification
 

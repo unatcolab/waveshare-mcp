@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import functools
 import hashlib
+import heapq
 import json
 import logging
 import math
@@ -14,19 +15,20 @@ import stat
 import sys
 import threading
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import Future
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, BinaryIO, cast
+from typing import Any, BinaryIO, TypeVar, cast
 from uuid import uuid4
 
 import cantools
 import yaml
 from cantools.database.errors import UnsupportedDatabaseFormatError
 
-from .wire_json import SURROGATE_RE, decode_wire_json
+from .wire_json import SURROGATE_RE, _unique_object, decode_wire_json
 
 logger = logging.getLogger(__name__)
 
@@ -48,16 +50,23 @@ _ASCII_UNITS = re.compile(_ASCII_UNIT + rb"++")
 _ASCII_TAIL_DELIMITER = re.compile(rb".*[^\x20-\x7e]", re.DOTALL)
 _MAX_STRING_DISPLAY_LEN = 256
 _DBC_CACHE_MAX = 8
+_MAX_SAFE_JSON_INTEGER = (1 << 53) - 1
 _CAN_INDEX_CACHE_MAX = 8
 _CAN_INDEX_STRIDE = 32
 _CAN_INDEX_CHECKPOINTS = 1024
+_MAX_CAN_LOG_BYTES = 128 * 1024 * 1024
+_MAX_CAN_LOG_RECORD_READS = 1_000_000
+_CAN_LOG_RECORD_LIMIT_ERROR = "CAN log exceeds the pagination record-read limit"
 _VERIFIED_SUFFIX = ".verified.json"
+_VERIFIED_DIGEST = re.compile(r"[0-9a-f]{64}")
 _SAFE_FILENAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
 _UPLOAD_STAGE_PREFIX = ".panel-upload-"
 _READ_LEAF_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-_CAN_STD_LOG_ID = re.compile(r"0x[0-7][0-9A-Fa-f]{2}")
-_CAN_EXT_LOG_ID = re.compile(r"0x[01][0-9A-Fa-f]{7}")
+_DIR_READ_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_CAN_STD_LOG_ID = re.compile(r"0[xX][0-7][0-9A-Fa-f]{2}")
+_CAN_EXT_LOG_ID = re.compile(r"0[xX][01][0-9A-Fa-f]{7}")
 _CAN_LOG_DATA = re.compile(r"(?:[0-9A-Fa-f]{2}){0,8}")
+_CAN_LOG_JSON_DECODER = json.JSONDecoder(object_pairs_hook=_unique_object)
 
 _FileVersion = tuple[int, int, int, int, int]
 _dbc_cache_lock = threading.Lock()
@@ -78,19 +87,63 @@ class WorkspaceAccessError(ValueError):
         self.status_code = status_code
 
 
-def _read_all_bounded(fd: int, max_bytes: int) -> bytes | None:
-    """Read an entire regular file safely against short reads; returns None if > max_bytes."""
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        chunk = os.read(fd, min(65536, max_bytes - total + 1))
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > max_bytes:
-            return None
-        chunks.append(chunk)
-    return b"".join(chunks)
+class _WorkspaceFileUnavailable(WorkspaceAccessError):
+    """A validated path can no longer be opened as a regular file."""
+
+    def revision_conflict(self, label: str) -> WorkspaceAccessError:
+        return WorkspaceAccessError(f"{label} is no longer available as the same regular file", status_code=409)
+
+
+class FileReadCancelled(Exception):
+    """The request no longer needs this workspace read."""
+
+
+def _check_file_read_cancelled(stop: threading.Event | None) -> None:
+    if stop is not None and stop.is_set():
+        raise FileReadCancelled
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceRoot:
+    """A held workspace directory, or an observed absence, for multi-source reads."""
+
+    path: Path
+    fd: int | None
+
+    def require_current(self) -> None:
+        try:
+            current = self.path.lstat()
+            if self.fd is not None and os.path.samestat(current, os.fstat(self.fd)):
+                return
+        except FileNotFoundError:
+            if self.fd is None:
+                return
+        except OSError as exc:
+            raise WorkspaceAccessError("Workspace directory changed; retry", status_code=409) from exc
+        raise WorkspaceAccessError("Workspace directory changed; retry", status_code=409)
+
+
+def open_workspace_root(workspace: Path, root: WorkspaceRoot | None = None) -> int:
+    if root is None:
+        return os.open(workspace, _DIR_READ_FLAGS)
+    if root.fd is None:
+        raise FileNotFoundError(errno.ENOENT, "Workspace was absent", root.path)
+    return os.dup(root.fd)
+
+
+@contextmanager
+def pin_workspace_root(workspace: Path) -> Iterator[WorkspaceRoot]:
+    try:
+        fd = open_workspace_root(workspace)
+    except FileNotFoundError:
+        yield WorkspaceRoot(workspace, None)
+        return
+    except OSError as exc:
+        raise _workspace_file_open_error("Unable to open workspace directory", exc) from exc
+    try:
+        yield WorkspaceRoot(workspace, fd)
+    finally:
+        os.close(fd)
 
 
 def _validate_rel_parts(rel_path: str) -> tuple[str, ...]:
@@ -115,38 +168,52 @@ def _validate_rel_parts(rel_path: str) -> tuple[str, ...]:
     return parts
 
 
-def open_workspace_file_ro(workspace: Path, rel_path: str) -> tuple[int, os.stat_result, str]:
-    """Open a regular file inside workspace without following symlinks on any path component."""
-    parts = _validate_rel_parts(rel_path)
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+def _workspace_file_open_error(message: str, exc: OSError) -> WorkspaceAccessError:
+    if exc.errno == errno.ENOENT:
+        return _WorkspaceFileUnavailable(message, status_code=404)
+    if exc.errno in (errno.ENOTDIR, errno.EISDIR, errno.ELOOP, errno.ENXIO, errno.ENODEV):
+        return _WorkspaceFileUnavailable(message, status_code=403)
+    return WorkspaceAccessError(message, status_code=403)
 
+
+@contextmanager
+def _workspace_file_parent(workspace: Path, parts: tuple[str, ...], root: WorkspaceRoot | None) -> Iterator[int]:
+    borrowed = root.fd if root is not None else None
     try:
-        cur_fd = os.open(os.fspath(workspace), dir_flags)
+        cur_fd = borrowed if borrowed is not None else open_workspace_root(workspace, root)
     except OSError as exc:
-        raise WorkspaceAccessError(f"Workspace unavailable: {exc.strerror}", status_code=404) from exc
-
+        raise _WorkspaceFileUnavailable(f"Workspace unavailable: {exc.strerror}", status_code=404) from exc
     try:
         for segment in parts[:-1]:
             try:
-                next_fd = os.open(segment, dir_flags, dir_fd=cur_fd)
+                next_fd = os.open(segment, _DIR_READ_FLAGS, dir_fd=cur_fd)
             except OSError as exc:
-                status = 404 if exc.errno == errno.ENOENT else 403
-                raise WorkspaceAccessError(f"Cannot enter {segment!r}: {exc.strerror}", status_code=status) from exc
-            os.close(cur_fd)
+                raise _workspace_file_open_error(f"Cannot enter {segment!r}: {exc.strerror}", exc) from exc
+            if cur_fd != borrowed:
+                os.close(cur_fd)
             cur_fd = next_fd
 
+        yield cur_fd
+    finally:
+        if cur_fd != borrowed:
+            os.close(cur_fd)
+
+
+def open_workspace_file_ro(
+    workspace: Path, rel_path: str, *, root: WorkspaceRoot | None = None,
+) -> tuple[int, os.stat_result, str]:
+    """Open a regular file inside workspace without following symlinks on any path component."""
+    parts = _validate_rel_parts(rel_path)
+    with _workspace_file_parent(workspace, parts, root) as cur_fd:
         try:
             file_fd = os.open(parts[-1], _READ_LEAF_FLAGS, dir_fd=cur_fd)
         except OSError as exc:
-            status = 404 if exc.errno == errno.ENOENT else 403
-            raise WorkspaceAccessError(f"Cannot open {rel_path!r}: {exc.strerror}", status_code=status) from exc
-    finally:
-        os.close(cur_fd)
+            raise _workspace_file_open_error(f"Cannot open {rel_path!r}: {exc.strerror}", exc) from exc
 
     try:
         st = os.fstat(file_fd)
         if not stat.S_ISREG(st.st_mode):
-            raise WorkspaceAccessError("Target is not a regular file", status_code=400)
+            raise _WorkspaceFileUnavailable("Target is not a regular file")
         return file_fd, st, "/".join(parts)
     except BaseException:
         os.close(file_fd)
@@ -196,36 +263,62 @@ def is_artifact_listing_path(rel_path: str) -> bool:
     )
 
 
-def _read_sidecar_json(dir_fd: int, filename: str) -> dict[str, Any] | None:
+def _entry_is_current(dir_fd: int, name: str, observed: os.stat_result) -> bool:
+    try:
+        current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return False
+    return _file_version(current) == _file_version(observed)
+
+
+def _read_sidecar_json(dir_fd: int, filename: str, observed: os.stat_result) -> dict[str, Any] | None:
+    if observed.st_size > MAX_SIDECAR_BYTES:
+        return None
     try:
         fd = os.open(filename, _READ_LEAF_FLAGS, dir_fd=dir_fd)
     except OSError:
         return None
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SIDECAR_BYTES:
+        version = _file_version(observed)
+        if _file_version(os.fstat(fd)) != version:
             return None
-        raw = _read_all_bounded(fd, MAX_SIDECAR_BYTES)
-        if raw is None:
-            return None
-        parsed = decode_wire_json(raw)
-        return parsed if isinstance(parsed, dict) else None
+        parsed = decode_wire_json(_read_file_version(fd, version))
+        if isinstance(parsed, dict) and _entry_is_current(dir_fd, filename, observed):
+            return parsed
+        return None
     except (OSError, RecursionError, ValueError):
         return None
     finally:
         os.close(fd)
 
 
-def list_artifacts(workspace: Path) -> dict[str, Any]:
-    """List workspace/ and workspace/dumps/ regular files, pairing dumps with .verified.json."""
+def _matches_dump_receipt(record: dict[str, Any], name: str, size: int, directories: tuple[Path, ...]) -> bool:
+    digest = record.get("sha256")
+    chip_name = record.get("chip_name")
+    size_bytes = record.get("size_bytes")
+    recorded_path = record.get("path")
+    return (
+        record.get("tool") == "dump_spi_flash_verified"
+        and isinstance(digest, str)
+        and _VERIFIED_DIGEST.fullmatch(digest) is not None
+        and isinstance(chip_name, str)
+        and bool(chip_name.strip())
+        and type(size_bytes) is int
+        and size == size_bytes > 0
+        and any(recorded_path == str(directory / name) for directory in directories)
+    )
+
+
+def list_artifacts(workspace: Path, *, root: WorkspaceRoot | None = None) -> dict[str, Any]:
+    """List visible workspace artifacts without publishing entries from detached directories."""
     items: list[dict[str, Any]] = []
     verified_backups: list[dict[str, Any]] = []
     dbc_files: list[str] = []
     binary_images: list[dict[str, Any]] = []
 
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dir_flags = _DIR_READ_FLAGS
     try:
-        ws_fd = os.open(os.fspath(workspace), dir_flags)
+        ws_fd = open_workspace_root(workspace, root)
     except OSError:
         return {
             "workspace_dir": str(workspace),
@@ -235,6 +328,17 @@ def list_artifacts(workspace: Path) -> dict[str, Any]:
             "dbc_files": [],
             "binary_images": [],
         }
+
+    # Keep these descriptors alive until their path bindings are checked together.
+    directories: list[tuple[Path | str, int | None, int]] = [(workspace, None, ws_fd)]
+
+    def open_listed_directory(parent_fd: int, name: str) -> int | None:
+        try:
+            fd = os.open(name, dir_flags, dir_fd=parent_fd)
+        except OSError:
+            return None
+        directories.append((name, parent_fd, fd))
+        return fd
 
     def scan_directory(dir_fd: int, prefix: str, *, in_dumps: bool) -> None:
         raw_entries: dict[str, os.stat_result] = {}
@@ -256,14 +360,26 @@ def list_artifacts(workspace: Path) -> dict[str, Any]:
 
         sidecar_names = {n for n in raw_entries if n.endswith(_VERIFIED_SUFFIX)}
         paired_sidecars: set[str] = set()
+        receipt_directories: tuple[Path, ...] = ()
+        if in_dumps and sidecar_names:
+            root = workspace.absolute()
+            # FastMCP can resolve trusted ancestor aliases before recording a dump's path.
+            canonical_root = Path(os.path.realpath(root.parent)) / root.name
+            receipt_directories = (root / prefix, canonical_root / prefix)
 
         for name, st in raw_entries.items():
             if name in sidecar_names:
                 continue
             rel = f"{prefix}/{name}" if prefix else name
             verification: dict[str, Any] | None = None
-            if sidecar_names and (sidecar_name := name + _VERIFIED_SUFFIX) in sidecar_names:
-                verification = _read_sidecar_json(dir_fd, sidecar_name)
+            if receipt_directories and (sidecar_name := name + _VERIFIED_SUFFIX) in sidecar_names:
+                record = _read_sidecar_json(dir_fd, sidecar_name, raw_entries[sidecar_name])
+                if (
+                    record is not None
+                    and _matches_dump_receipt(record, name, st.st_size, receipt_directories)
+                    and _entry_is_current(dir_fd, name, st)
+                ):
+                    verification = record
                 paired_sidecars.add(sidecar_name)
 
             kind = _classify_artifact(name, in_dumps=in_dumps, has_verified=verification is not None)
@@ -289,24 +405,25 @@ def list_artifacts(workspace: Path) -> dict[str, Any]:
                         "name": name,
                         "size_bytes": st.st_size,
                         "mtime": mtime_iso,
-                        "verified": bool(verification),
+                        "verified": verification is not None,
                     }
                 )
-            if in_dumps and verification is not None:
+            if verification is not None:
+                vendor = verification.get("vendor")
                 verified_backups.append(
                     {
                         "path": rel,
                         "name": name,
                         "size_bytes": st.st_size,
                         "mtime": mtime_iso,
-                        "chip_name": verification.get("chip_name") or verification.get("model"),
-                        "vendor": verification.get("vendor"),
-                        "sha256": verification.get("sha256"),
+                        "chip_name": verification["chip_name"],
+                        "vendor": vendor if isinstance(vendor, str) else None,
+                        "sha256": verification["sha256"],
                         "verification": verification,
                     }
                 )
 
-        # Surface orphan sidecars if any exist without their .bin
+        # A standalone sidecar is inspectable metadata, not a verified artifact.
         for orphan in sorted(sidecar_names - paired_sidecars):
             st = raw_entries[orphan]
             rel = f"{prefix}/{orphan}" if prefix else orphan
@@ -318,16 +435,15 @@ def list_artifacts(workspace: Path) -> dict[str, Any]:
                     "kind": "verification_sidecar",
                     "size_bytes": st.st_size,
                     "mtime": datetime.fromtimestamp(st.st_mtime, tz=UTC).isoformat(),
-                    "verification": _read_sidecar_json(dir_fd, orphan),
+                    "verification": None,
                 }
             )
 
     def scan_cache_bucket(root_fd: int, prefix: str) -> None:
         # Keep the newest visible files encountered within a bounded directory walk.
-        candidates: list[tuple[float, str, str, str, int]] = []
         scanned = 0
 
-        def walk_cache(dir_fd: int, rel_prefix: str, depth: int) -> None:
+        def walk_cache(dir_fd: int, rel_prefix: str, depth: int) -> Generator[tuple[int, str, str, int], None, None]:
             nonlocal scanned
             if scanned >= _MAX_CACHE_SCAN_ENTRIES:
                 return
@@ -348,22 +464,22 @@ def list_artifacts(workspace: Path) -> dict[str, Any]:
                             except OSError:
                                 continue
                             try:
-                                walk_cache(sub_fd, f"{rel_prefix}/{name}", depth + 1)
+                                yield from walk_cache(sub_fd, f"{rel_prefix}/{name}", depth + 1)
                             finally:
                                 os.close(sub_fd)
                         elif stat.S_ISREG(st.st_mode):
-                            candidates.append((st.st_mtime, f"{rel_prefix}/{name}", name, rel_prefix, st.st_size))
+                            yield st.st_mtime_ns, rel_prefix, name, st.st_size
             except OSError:
                 return
 
-        walk_cache(root_fd, prefix, 0)
-        candidates.sort(key=lambda row: row[0], reverse=True)
-        for mtime, rel, name, rel_prefix, size in candidates[:_MAX_CACHE_ARTIFACTS]:
-            mtime_iso = datetime.fromtimestamp(mtime, tz=UTC).isoformat()
+        with closing(walk_cache(root_fd, prefix, 0)) as files:
+            newest = heapq.nlargest(_MAX_CACHE_ARTIFACTS, files)
+        for mtime_ns, rel_prefix, name, size in newest:
+            mtime_iso = datetime.fromtimestamp(mtime_ns / 1_000_000_000, tz=UTC).isoformat()
             kind = _classify_artifact(name, in_dumps=False, has_verified=False)
             items.append(
                 {
-                    "path": rel,
+                    "path": f"{rel_prefix}/{name}",
                     "name": name,
                     "directory": rel_prefix,
                     "kind": kind,
@@ -375,84 +491,128 @@ def list_artifacts(workspace: Path) -> dict[str, Any]:
 
     try:
         scan_directory(ws_fd, "", in_dumps=False)
-        try:
-            dumps_fd = os.open("dumps", dir_flags, dir_fd=ws_fd)
-        except OSError:
-            dumps_fd = None
+        dumps_fd = open_listed_directory(ws_fd, "dumps")
         if dumps_fd is not None:
-            try:
-                scan_directory(dumps_fd, "dumps", in_dumps=True)
-            finally:
-                os.close(dumps_fd)
-        try:
-            cache_fd = os.open("analysis_cache", dir_flags, dir_fd=ws_fd)
-        except OSError:
-            cache_fd = None
+            scan_directory(dumps_fd, "dumps", in_dumps=True)
+        cache_fd = open_listed_directory(ws_fd, "analysis_cache")
         if cache_fd is not None:
-            try:
-                for bucket in _CACHE_ARTIFACT_BUCKETS:
-                    try:
-                        bucket_fd = os.open(bucket, dir_flags, dir_fd=cache_fd)
-                    except OSError:
-                        continue
-                    try:
-                        scan_cache_bucket(bucket_fd, f"analysis_cache/{bucket}")
-                    finally:
-                        os.close(bucket_fd)
-            finally:
-                os.close(cache_fd)
-    finally:
-        os.close(ws_fd)
+            for bucket in _CACHE_ARTIFACT_BUCKETS:
+                bucket_fd = open_listed_directory(cache_fd, bucket)
+                if bucket_fd is not None:
+                    scan_cache_bucket(bucket_fd, f"analysis_cache/{bucket}")
 
-    items.sort(key=lambda x: x["mtime"], reverse=True)
-    verified_backups.sort(key=lambda x: x["mtime"], reverse=True)
-    binary_images.sort(key=lambda x: x["mtime"], reverse=True)
+        items.sort(key=lambda x: x["mtime"], reverse=True)
+        verified_backups.sort(key=lambda x: x["mtime"], reverse=True)
+        binary_images.sort(key=lambda x: x["mtime"], reverse=True)
+        dbc_files.sort()
+        for name, parent_fd, fd in reversed(directories):
+            try:
+                current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                still_bound = os.path.samestat(current, os.fstat(fd))
+            except OSError as exc:
+                raise WorkspaceAccessError("Artifact directory changed during listing; retry", status_code=409) from exc
+            if not still_bound:
+                raise WorkspaceAccessError("Artifact directory changed during listing; retry", status_code=409)
+    finally:
+        for _, _, fd in reversed(directories):
+            os.close(fd)
     return {
         "workspace_dir": str(workspace),
         "workspace_exists": True,
         "artifacts": items,
         "verified_backups": verified_backups,
-        "dbc_files": sorted(dbc_files),
+        "dbc_files": dbc_files,
         "binary_images": binary_images,
     }
 
 
-def read_hex_slice(workspace: Path, rel_path: str, *, offset: int = 0, length: int = 4096) -> dict[str, Any]:
+def _pread_exact(fd: int, count: int, offset: int, label: str) -> bytes:
+    if count <= 0:
+        return b""
+    data = os.pread(fd, count, offset)
+    if len(data) == count:
+        return data
+    chunks = [data]
+    read = len(data)
+    while read < count:
+        if not data:
+            raise WorkspaceAccessError(f"{label} shortened while reading", status_code=409)
+        data = os.pread(fd, count - read, offset + read)
+        chunks.append(data)
+        read += len(data)
+    return b"".join(chunks)
+
+
+def _check_stable(fd: int, initial_st: os.stat_result, label: str) -> None:
+    if _file_version(os.fstat(fd)) != _file_version(initial_st):
+        raise WorkspaceAccessError(f"{label} changed while being read", status_code=409)
+
+
+@dataclass(frozen=True, slots=True)
+class _ArtifactSnapshot:
+    root: WorkspaceRoot
+    fd: int
+    stat: os.stat_result
+    path: str
+
+    def require_current(self) -> None:
+        _require_current_workspace_file(self.root, self.path, self.stat)
+        self.root.require_current()
+
+
+@contextmanager
+def _open_artifact_snapshot(
+    workspace: Path, rel_path: str, *, revision_pinned: bool = False,
+) -> Iterator[_ArtifactSnapshot]:
+    try:
+        with pin_workspace_root(workspace) as root:
+            fd, info, path = open_workspace_file_ro(workspace, rel_path, root=root)
+            try:
+                yield _ArtifactSnapshot(root, fd, info, path)
+            finally:
+                os.close(fd)
+    except _WorkspaceFileUnavailable as exc:
+        if revision_pinned:
+            raise exc.revision_conflict("Artifact") from exc
+        raise
+
+
+def _require_artifact_revision(st: os.stat_result, revision: str | None) -> str:
+    current = hashlib.sha256(repr(_file_version(st)).encode("ascii")).hexdigest()
+    if revision is not None and revision != current:
+        raise WorkspaceAccessError("Artifact changed between requests", status_code=409)
+    return current
+
+
+def read_hex_slice(
+    workspace: Path,
+    rel_path: str,
+    *,
+    offset: int = 0,
+    length: int = 4096,
+    revision: str | None = None,
+    stop: threading.Event | None = None,
+) -> dict[str, Any]:
     if offset < 0:
         raise WorkspaceAccessError("offset must be >= 0")
     clamped_len = max(1, min(int(length), MAX_HEX_SLICE_BYTES))
-    fd, st, clean_rel = open_workspace_file_ro(workspace, rel_path)
-    try:
-        total = st.st_size
-        data = b""
-        if offset < total:
-            count = min(clamped_len, total - offset)
-            data = os.pread(fd, count, offset)
-            if len(data) < count:
-                chunks = [data]
-                read = len(data)
-                while read < count:
-                    if not data:
-                        raise WorkspaceAccessError("Artifact shortened while reading hex", status_code=409)
-                    data = os.pread(fd, count - read, offset + read)
-                    chunks.append(data)
-                    read += len(data)
-                data = b"".join(chunks)
-        after = os.fstat(fd)
-        if after.st_size < total or (
-            after.st_size == total and (after.st_mtime_ns != st.st_mtime_ns or after.st_ctime_ns != st.st_ctime_ns)
-        ):
-            raise WorkspaceAccessError("Artifact changed while reading hex", status_code=409)
-        return {
-            "path": clean_rel,
-            "total_size": total,
-            "offset": offset,
-            "length": len(data),
-            "bytes": list(data),
-            "slice_sha256": hashlib.sha256(data).hexdigest(),
-        }
-    finally:
-        os.close(fd)
+    _check_file_read_cancelled(stop)
+    with _open_artifact_snapshot(workspace, rel_path, revision_pinned=revision is not None) as snapshot:
+        current_revision = _require_artifact_revision(snapshot.stat, revision)
+        total = snapshot.stat.st_size
+        count = min(clamped_len, max(0, total - offset))
+        data = _pread_exact(snapshot.fd, count, offset, snapshot.path)
+        _check_file_read_cancelled(stop)
+        snapshot.require_current()
+    return {
+        "path": snapshot.path,
+        "revision": current_revision,
+        "total_size": total,
+        "offset": offset,
+        "length": len(data),
+        "bytes": list(data),
+        "slice_sha256": hashlib.sha256(data).hexdigest(),
+    }
 
 
 @functools.lru_cache(maxsize=64)
@@ -482,18 +642,21 @@ def extract_strings(
     min_len: int = 4,
     query: str = "",
     limit: int = 200,
+    revision: str | None = None,
+    stop: threading.Event | None = None,
 ) -> dict[str, Any]:
     """C-accelerated streaming ASCII string extractor with chunk-boundary carry-over."""
     min_len = max(3, min(int(min_len), 64))
     limit = max(1, min(int(limit), 500))
     can_match = not query or (query.isascii() and query.isprintable())
     needle_bytes = query.lower().encode("ascii") if can_match else b""
-    fd, st, clean_rel = open_workspace_file_ro(workspace, rel_path)
     matches: list[dict[str, Any]] = []
     scanned = 0
     truncated = False
-    cap = min(st.st_size, MAX_STRINGS_SCAN_BYTES)
-    with os.fdopen(fd, "rb") as fh:
+    _check_file_read_cancelled(stop)
+    with _open_artifact_snapshot(workspace, rel_path, revision_pinned=revision is not None) as snapshot:
+        current_revision = _require_artifact_revision(snapshot.stat, revision)
+        cap = min(snapshot.stat.st_size, MAX_STRINGS_SCAN_BYTES)
         min_chars = max(min_len, len(needle_bytes))
         if can_match and min_chars <= cap:
             pattern = None if needle_bytes else _ascii_run_regex(min_len)
@@ -531,11 +694,12 @@ def extract_strings(
                     suffix = lower[max(lo, hi - overlap) : hi]
 
             while True:
+                _check_file_read_cancelled(stop)
                 base = scanned
                 requested = min(_STRINGS_CHUNK_BYTES, cap - base)
-                chunk = fh.read(requested)
+                chunk = _pread_exact(snapshot.fd, requested, base, snapshot.path)
                 scanned += len(chunk)
-                final = scanned == cap or len(chunk) < requested
+                final = scanned == cap
                 lower: bytes | None = None
                 start = 0
 
@@ -590,13 +754,14 @@ def extract_strings(
                 if split < len(chunk):
                     run_start = base + split
                     extend(chunk, split, len(chunk))
-            if _file_version(os.fstat(fd)) != _file_version(st):
-                raise WorkspaceAccessError(f"File {clean_rel!r} changed while scanning strings", status_code=409)
-    truncated |= st.st_size > cap
+        _check_file_read_cancelled(stop)
+        snapshot.require_current()
+    truncated |= snapshot.stat.st_size > cap
 
     return {
-        "path": clean_rel,
-        "total_size": st.st_size,
+        "path": snapshot.path,
+        "revision": current_revision,
+        "total_size": snapshot.stat.st_size,
         "scanned_bytes": scanned,
         "min_len": min_len,
         "query": query,
@@ -609,6 +774,18 @@ def _file_version(st: os.stat_result) -> _FileVersion:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
+def _require_current_workspace_file(root: WorkspaceRoot, path: str, expected: os.stat_result) -> None:
+    try:
+        # The path is the normalized name returned by open_workspace_file_ro.
+        parts = tuple(path.split("/"))
+        with _workspace_file_parent(root.path, parts, root) as parent:
+            current = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+    except (OSError, WorkspaceAccessError) as exc:
+        raise WorkspaceAccessError(f"{path!r} changed while being read; retry", status_code=409) from exc
+    if _file_version(current) != _file_version(expected):
+        raise WorkspaceAccessError(f"{path!r} changed while being read; retry", status_code=409)
+
+
 def _read_file_version(fd: int, version: _FileVersion) -> bytes:
     size = version[2]
     try:
@@ -618,7 +795,7 @@ def _read_file_version(fd: int, version: _FileVersion) -> bytes:
     except OSError as exc:
         raise WorkspaceAccessError(f"Unable to read workspace file: {exc.strerror}") from exc
     if len(data) != size or after != version:
-        raise WorkspaceAccessError("File changed while being read")
+        raise WorkspaceAccessError("File changed while being read", status_code=409)
     return data
 
 
@@ -639,42 +816,50 @@ def _parse_dbc(data: bytes | bytearray) -> cantools.database.Database:
     return db
 
 
-def _load_dbc_safe(workspace: Path, dbc_rel_path: str) -> cantools.database.Database:
-    if Path(dbc_rel_path).suffix.lower() != ".dbc":
-        raise WorkspaceAccessError("DBC path must name a .dbc file")
-    fd, st, _ = open_workspace_file_ro(workspace, dbc_rel_path)
+_CanResult = TypeVar("_CanResult")
+
+
+def _wait_for_can_read(flight: Future[_CanResult], stop: threading.Event | None) -> _CanResult:
+    if stop is None:
+        return flight.result()
+    while True:
+        _check_file_read_cancelled(stop)
+        try:
+            return flight.result(timeout=0.05)
+        except TimeoutError:
+            if flight.done():
+                return flight.result()  # Preserve a TimeoutError from the owner.
+
+
+def _load_dbc(fd: int, version: _FileVersion, stop: threading.Event | None) -> cantools.database.Database:
+    if version[2] > MAX_UPLOAD_DBC_BYTES:
+        raise WorkspaceAccessError("DBC file exceeds 1 MiB limit")
+    with _dbc_cache_lock:
+        cached = _dbc_cache.get(version)
+        if cached is not None:
+            _dbc_cache.move_to_end(version)
+            return cached
+        flight = _dbc_loading.get(version)
+        owner = flight is None
+        if flight is None:
+            flight = _dbc_loading[version] = Future()
+    if not owner:
+        return _wait_for_can_read(flight, stop)
     try:
-        if st.st_size > MAX_UPLOAD_DBC_BYTES:
-            raise WorkspaceAccessError("DBC file exceeds 1 MiB limit")
-        key = _file_version(st)
+        db = _parse_dbc(_read_file_version(fd, version))
         with _dbc_cache_lock:
-            cached = _dbc_cache.get(key)
-            if cached is not None:
-                _dbc_cache.move_to_end(key)
-                return cached
-            flight = _dbc_loading.get(key)
-            owner = flight is None
-            if flight is None:
-                flight = _dbc_loading[key] = Future()
-        if owner:
-            try:
-                db = _parse_dbc(_read_file_version(fd, key))
-                with _dbc_cache_lock:
-                    _dbc_cache[key] = db
-                    if len(_dbc_cache) > _DBC_CACHE_MAX:
-                        _dbc_cache.popitem(last=False)
-            except BaseException as exc:
-                flight.set_exception(exc)
-                raise
-            else:
-                flight.set_result(db)
-                return db
-            finally:
-                with _dbc_cache_lock:
-                    del _dbc_loading[key]
+            _dbc_cache[version] = db
+            if len(_dbc_cache) > _DBC_CACHE_MAX:
+                _dbc_cache.popitem(last=False)
+    except BaseException as exc:
+        flight.set_exception(exc)
+        raise
+    else:
+        flight.set_result(db)
+        return db
     finally:
-        os.close(fd)
-    return flight.result()
+        with _dbc_cache_lock:
+            del _dbc_loading[version]
 
 
 def _decode_can_with_dbc(
@@ -687,18 +872,19 @@ def _decode_can_with_dbc(
     if msg.is_fd or len(payload) != msg.length:
         return None
     try:
-        decoded = msg.decode(payload, decode_choices=True, allow_truncated=False)
+        decoded = cast("dict[str, Any]", msg.decode_simple(payload))
     except (cantools.database.DecodeError, OverflowError, ValueError):
         return None
-    clean: dict[str, Any] = {}
-    for k, v in decoded.items():
-        if isinstance(v, float) and not math.isfinite(v):
-            clean[str(k)] = None
-        elif isinstance(v, (int, float, str, bool)) or v is None:
-            clean[str(k)] = v
-        else:
-            clean[str(k)] = str(v)
-    return clean
+    for key, value in decoded.items():
+        if type(value) is int:
+            if not -_MAX_SAFE_JSON_INTEGER <= value <= _MAX_SAFE_JSON_INTEGER:
+                decoded[key] = str(value) if -sys.float_info.max <= value <= sys.float_info.max else None
+        elif type(value) is float:
+            if not math.isfinite(value):
+                decoded[key] = None
+        elif not isinstance(value, str):
+            decoded[key] = str(value)  # cantools named choice
+    return decoded
 
 
 @dataclass(frozen=True, slots=True)
@@ -715,13 +901,28 @@ _CanLogRow = tuple[int, str, bool, bool, int, str, int | float | None]
 _CanIndexKey = tuple[_FileVersion, str, str]
 _can_index_lock = threading.Lock()
 _can_indexes: OrderedDict[_CanIndexKey, _CanLogIndex] = OrderedDict()
-_can_index_loading: dict[_CanIndexKey, Future[_CanLogIndex | None]] = {}
+# A string is a deterministic scan-limit rejection, None is a failed owner that may be retried.
+_can_index_loading: dict[_CanIndexKey, Future[_CanLogIndex | str | None]] = {}
 
 
-def _iter_can_log_rows(fh: BinaryIO, position: int, end: int) -> Iterator[_CanLogRow]:
+def _passive_can_capture_required(path: str) -> WorkspaceAccessError:
+    return WorkspaceAccessError(f"CAN diffs require passive captures; {path!r} is a transmit log or UDS transcript")
+
+
+def _iter_can_log_rows(
+    fh: BinaryIO,
+    position: int,
+    end: int,
+    *,
+    capture_path: str | None = None,
+    allow_read: Callable[[], bool] | None = None,
+) -> Iterator[_CanLogRow]:
+    """Read CAN log rows, optionally requiring passive capture evidence for a diff."""
     discarding = False
     max_timestamp = sys.float_info.max
     while position < end:
+        if allow_read is not None and not allow_read():
+            return
         start = position
         raw_line = fh.readline(min(end - position, MAX_CAN_LINE_BYTES + 1))
         if not raw_line:
@@ -730,12 +931,14 @@ def _iter_can_log_rows(fh: BinaryIO, position: int, end: int) -> Iterator[_CanLo
         if discarding or len(raw_line) > MAX_CAN_LINE_BYTES:
             discarding = not raw_line.endswith(b"\n")
             continue
+        if not raw_line.startswith(b"{") and not raw_line.lstrip(b" \t\r\n").startswith(b"{"):
+            continue
         try:
-            rec = json.loads(raw_line.decode("utf-8"))
+            rec = _CAN_LOG_JSON_DECODER.decode(raw_line.decode("utf-8"))
         except (RecursionError, ValueError):
             continue
-        if not isinstance(rec, dict):
-            continue
+        if capture_path is not None and ("submitted" in rec or "submission_indeterminate" in rec or "dir" in rec):
+            raise _passive_can_capture_required(capture_path)
         aid = rec.get("id")
         extended = rec.get("extended")
         rtr = rec.get("rtr", False)  # UDS transcripts contain data frames only.
@@ -746,15 +949,12 @@ def _iter_can_log_rows(fh: BinaryIO, position: int, end: int) -> Iterator[_CanLo
             continue
         if not isinstance(data, str) or not _CAN_LOG_DATA.fullmatch(data) or (rtr and data):
             continue
+        payload_size = len(data) // 2
+        dlc = rec.get("dlc", payload_size)
+        if type(dlc) is not int or not 0 <= dlc <= 8 or (not rtr and dlc != payload_size):
+            continue
         timestamp = rec.get("ts")
-        if "ts" in rec:
-            if type(timestamp) not in (int, float) or not -max_timestamp <= timestamp <= max_timestamp:
-                continue
-            dlc = rec.get("dlc")
-        else:
-            # Batch transmit receipts have no timestamp or explicit DLC.
-            dlc = len(data) // 2
-        if type(dlc) is not int or not 0 <= dlc <= 8:
+        if "ts" in rec and (type(timestamp) not in (int, float) or not -max_timestamp <= timestamp <= max_timestamp):
             continue
         yield start, aid, extended, rtr, dlc, data, timestamp
 
@@ -768,6 +968,7 @@ def _scan_can_page(
     data_filter: str,
     db: cantools.database.Database | None,
     cached: _CanLogIndex | None,
+    stop: threading.Event | None,
 ) -> tuple[list[dict[str, Any]], _CanLogIndex]:
     frames: list[dict[str, Any]] = []
     if cached is not None:
@@ -783,13 +984,29 @@ def _scan_can_page(
         stride = _CAN_INDEX_STRIDE
         checkpoints: list[tuple[int, int]] = []
 
+    remaining = _MAX_CAN_LOG_RECORD_READS
+    cancelled = stop.is_set if stop is not None else None
+
+    def allow_read() -> bool:
+        nonlocal remaining
+        if cancelled is not None and cancelled():
+            raise FileReadCancelled
+        if remaining == 0:
+            raise WorkspaceAccessError(_CAN_LOG_RECORD_LIMIT_ERROR, status_code=413)
+        remaining -= 1
+        return True
+
     decode_cache: dict[tuple[str, bool, bytes], dict[str, Any] | None] | None = None
-    for start, aid, extended, rtr, dlc, data, timestamp in _iter_can_log_rows(fh, position, size):
+    for start, aid, extended, rtr, dlc, data, timestamp in _iter_can_log_rows(
+        fh, position, size, allow_read=allow_read,
+    ):
         row_index = total_frames
         total_frames += 1
-        aid_key = aid.lower()
         if cached is None and len(unique_ids) < 512:
+            aid_key = aid.lower()
             unique_ids.setdefault(aid_key, aid)
+        else:
+            aid_key = aid.lower() if arb_filter else ""
         if arb_filter and arb_filter not in aid_key:
             continue
         if data_filter and data_filter not in data.lower():
@@ -804,10 +1021,10 @@ def _scan_can_page(
         if matched >= offset and len(frames) < limit:
             payload = bytes.fromhex(data)
             decoded = None
-            if db is not None and not rtr and dlc == len(payload):
+            if db is not None and not rtr:
                 if decode_cache is None:
                     decode_cache = {}
-                cache_key = (aid_key, extended, payload)
+                cache_key = (aid_key or aid.lower(), extended, payload)
                 if cache_key not in decode_cache:
                     decode_cache[cache_key] = _decode_can_with_dbc(db, aid, extended, payload)
                 decoded = decode_cache[cache_key]
@@ -833,43 +1050,57 @@ def _scan_can_page(
 
 
 def _read_can_page(
-    fh: BinaryIO, key: _CanIndexKey, offset: int, limit: int, db: cantools.database.Database | None
+    fh: BinaryIO,
+    st: os.stat_result,
+    clean_rel: str,
+    key: _CanIndexKey,
+    *,
+    offset: int,
+    limit: int,
+    db: cantools.database.Database | None,
+    stop: threading.Event | None,
 ) -> tuple[list[dict[str, Any]], _CanLogIndex]:
-    version, arb_filter, data_filter = key
-    waiting: Future[_CanLogIndex | None] | None = None
-    loader: Future[_CanLogIndex | None] | None = None
-    with _can_index_lock:
-        cached = _can_indexes.get(key)
-        if cached is not None:
-            _can_indexes.move_to_end(key)
-        else:
+    _, arb_filter, data_filter = key
+    fd = fh.fileno()
+    loader: Future[_CanLogIndex | str | None] | None = None
+    while True:
+        _check_file_read_cancelled(stop)
+        with _can_index_lock:
+            cached = _can_indexes.get(key)
+            if cached is not None:
+                _can_indexes.move_to_end(key)
+                break
             waiting = _can_index_loading.get(key)
             if waiting is None:
                 loader = _can_index_loading[key] = Future()
+                break
+        outcome = _wait_for_can_read(waiting, stop)
+        if isinstance(outcome, str):
+            raise WorkspaceAccessError(outcome, status_code=413)
+        if outcome is not None:
+            cached = outcome
+            break
+        # Retry transient failures on a stable descriptor, with a single replacement owner.
+        _check_stable(fd, st, clean_rel)
 
-    if waiting is not None:
-        cached = waiting.result()
-
-    published = None
+    published: _CanLogIndex | str | None = None
     try:
-        size = version[2]
-        frames, index = _scan_can_page(fh, size, offset, limit, arb_filter, data_filter, db, cached)
-        final = _file_version(os.fstat(fh.fileno()))
-        if final[2] < size or (final[2] == size and final != version):
-            raise WorkspaceAccessError("CAN log changed while being read", status_code=409)
-        # Waiters share only an index of an unchanged log, never the leader's
-        # page, DBC, or failure. On change they can read their own open snapshot.
-        if cached is None and final == version:
-            with _can_index_lock:
-                _can_indexes[key] = index
-                _can_indexes.move_to_end(key)
-                if len(_can_indexes) > _CAN_INDEX_CACHE_MAX:
-                    _can_indexes.popitem(last=False)
-            published = index
+        frames, index = _scan_can_page(fh, st.st_size, offset, limit, arb_filter, data_filter, db, cached, stop)
+        _check_stable(fd, st, clean_rel)
+        published = index
         return frames, index
+    except WorkspaceAccessError as exc:
+        if exc.status_code == 413:
+            _check_stable(fd, st, clean_rel)
+            published = _CAN_LOG_RECORD_LIMIT_ERROR
+        raise
     finally:
         if loader is not None:
             with _can_index_lock:
+                if isinstance(published, _CanLogIndex):
+                    _can_indexes[key] = published
+                    if len(_can_indexes) > _CAN_INDEX_CACHE_MAX:
+                        _can_indexes.popitem(last=False)
                 del _can_index_loading[key]
             loader.set_result(published)
 
@@ -883,25 +1114,66 @@ def read_can_log(
     arb_id: str | None = None,
     data_query: str | None = None,
     dbc_rel_path: str | None = None,
+    revision: str | None = None,
+    stop: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Read a workspace CAN .jsonl log with optional arbitration ID/payload filter & cached DBC decode."""
+    """Read CAN rows pinned to a log, filters and optional DBC snapshot."""
     offset = max(0, int(offset))
     limit = max(1, min(int(limit), 500))
     arb_filter = arb_id.strip().lower() if arb_id else ""
     data_filter = re.sub(r"[\s:_-]+", "", data_query.strip()).lower() if data_query else ""
 
-    fd, st, clean_rel = open_workspace_file_ro(workspace, rel_path)
-    key = (_file_version(st), arb_filter, data_filter)
+    _check_file_read_cancelled(stop)
     try:
-        with os.fdopen(fd, "rb") as fh:
-            db = _load_dbc_safe(workspace, dbc_rel_path) if dbc_rel_path else None
-            frames, index = _read_can_page(fh, key, offset, limit, db)
+        with pin_workspace_root(workspace) as root, ExitStack() as files:
+            try:
+                fd, st, clean_rel = open_workspace_file_ro(workspace, rel_path, root=root)
+            except _WorkspaceFileUnavailable as exc:
+                if revision is not None:
+                    raise exc.revision_conflict("CAN log") from exc
+                raise
+            files.callback(os.close, fd)
+            key = (_file_version(st), arb_filter, data_filter)
+            dbc_file = None
+            dbc_version = None
+            if dbc_rel_path:
+                if Path(dbc_rel_path).suffix.lower() != ".dbc":
+                    raise WorkspaceAccessError("DBC path must name a .dbc file")
+                try:
+                    dbc_file = open_workspace_file_ro(workspace, dbc_rel_path, root=root)
+                except _WorkspaceFileUnavailable as exc:
+                    if revision is not None:
+                        raise exc.revision_conflict("DBC") from exc
+                    raise
+                files.callback(os.close, dbc_file[0])
+                dbc_version = _file_version(dbc_file[1])
+            current_revision = hashlib.sha256(repr((key, dbc_version)).encode()).hexdigest()
+            if revision is not None and revision != current_revision:
+                raise WorkspaceAccessError("CAN log, filters or DBC changed between pages", status_code=409)
+            if st.st_size > _MAX_CAN_LOG_BYTES:
+                raise WorkspaceAccessError("CAN log exceeds the 128 MiB pagination limit", status_code=413)
+            _check_file_read_cancelled(stop)
+            db = _load_dbc(dbc_file[0], dbc_version, stop) if dbc_file is not None and dbc_version is not None else None
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                frames, index = _read_can_page(
+                    fh, st, clean_rel, key=key, offset=offset, limit=limit, db=db, stop=stop
+                )
+            _check_file_read_cancelled(stop)
+            _require_current_workspace_file(root, clean_rel, st)
+            if dbc_file is not None:
+                _require_current_workspace_file(root, dbc_file[2], dbc_file[1])
+            root.require_current()
+    except _WorkspaceFileUnavailable as exc:
+        if revision is not None:
+            raise exc.revision_conflict("CAN log") from exc
+        raise
     except OSError as exc:
         raise WorkspaceAccessError(f"Failed reading CAN log: {exc}") from exc
 
     return {
         "path": clean_rel,
         "size_bytes": st.st_size,
+        "revision": current_revision,
         "total_frames": index.total_frames,
         "total_matched": index.total_matched,
         "offset": offset,
@@ -936,6 +1208,27 @@ def _write_all_fd(fd: int, data: bytes | bytearray) -> None:
         remaining = memoryview(remaining)[n:]
 
 
+def _require_upload_workspace(workspace: Path, observed: os.stat_result) -> None:
+    try:
+        current = workspace.lstat()
+    except OSError as exc:
+        raise WorkspaceAccessError("Workspace directory changed during upload", status_code=409) from exc
+    if not os.path.samestat(current, observed):
+        raise WorkspaceAccessError("Workspace directory changed during upload", status_code=409)
+
+
+def _unlink_upload_entry(dir_fd: int, name: str, fd: int) -> bool:
+    """Remove this upload's link, not a different inode now using the name."""
+    try:
+        entry = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if os.path.samestat(entry, os.fstat(fd)):
+            os.unlink(name, dir_fd=dir_fd)
+            return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
 def save_uploaded_stream(workspace: Path, filename: str, stream: BinaryIO) -> dict[str, Any]:
     """Publish a complete, validated upload without exposing partial content or overwriting an artifact."""
     max_bytes, is_dbc = _upload_limit(filename)
@@ -950,6 +1243,7 @@ def save_uploaded_stream(workspace: Path, filename: str, stream: BinaryIO) -> di
         ) from exc
 
     try:
+        ws_info = os.fstat(ws_fd)
         # Fail an existing-name upload before parsing or copying it. The link below
         # also refuses a name claimed after this check.
         try:
@@ -988,19 +1282,28 @@ def save_uploaded_stream(workspace: Path, filename: str, stream: BinaryIO) -> di
                     _parse_dbc(dbc_data)
                     _write_all_fd(file_fd, dbc_data)
                 os.fsync(file_fd)
+                _require_upload_workspace(workspace, ws_info)
                 # Publish the synced descriptor, not whatever now names the draft.
                 os.link(f"/proc/self/fd/{file_fd}", filename, dst_dir_fd=ws_fd, follow_symlinks=True)
                 published = True
             finally:
                 try:
-                    draft_st = os.stat(draft, dir_fd=ws_fd, follow_symlinks=False)
-                    file_st = os.fstat(file_fd)
-                    if draft_st.st_dev == file_st.st_dev and draft_st.st_ino == file_st.st_ino:
-                        os.unlink(draft, dir_fd=ws_fd)
-                except FileNotFoundError:
-                    pass
+                    _unlink_upload_entry(ws_fd, draft, file_fd)
                 except OSError:
                     logger.warning("Could not remove upload draft %s (published=%s)", draft, published, exc_info=True)
+            os.fsync(ws_fd)
+            if not _entry_is_current(ws_fd, filename, os.fstat(file_fd)):
+                raise WorkspaceAccessError(f"Published upload {filename!r} changed", status_code=409)
+            _require_upload_workspace(workspace, ws_info)
+        except BaseException as exc:
+            if published:
+                try:
+                    if _unlink_upload_entry(ws_fd, filename, file_fd):
+                        os.fsync(ws_fd)
+                except OSError as rollback_error:
+                    exc.add_note(f"Could not roll back upload {filename!r}: {rollback_error}")
+                    logger.warning("Could not roll back upload %s", filename, exc_info=True)
+            raise
         finally:
             try:
                 os.close(file_fd)

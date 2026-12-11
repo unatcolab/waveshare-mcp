@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { slide } from 'svelte/transition';
   import { copyText, formatBytes, formatTime, shortSha, toWorkspaceRelative } from '../lib/api';
   import {
     domainTone,
     groupIntoEpisodes,
+    isDisplayError,
     narrateActivity,
     narrateOperation,
     type ActivityNarration,
@@ -28,6 +29,8 @@
   let episodeOpenOverride = $state<Record<string, boolean>>({});
   let copiedMcpUrl = $state(false);
   let copiedJsonKey = $state<string | null>(null);
+  let timelinePane: HTMLElement;
+  let scrollSeq = 0;
 
   const mcpUrl = $derived.by(() => {
     if (typeof window === 'undefined') return 'http://127.0.0.1:8745/mcp';
@@ -64,6 +67,21 @@
   const allActivity = $derived(bench.recentActivity);
   const displayedSource = $derived(paused ? pausedSnapshot : allActivity);
 
+  $effect(() => {
+    const live = allActivity;
+    const snapshot = pausedSnapshot;
+    untrack(() => {
+      const anchors = Object.keys(episodeOpenOverride);
+      if (anchors.length === 0) return;
+      const residentIds = new Set<string>();
+      for (const entry of live) residentIds.add(entry.op_id);
+      for (const entry of snapshot) residentIds.add(entry.op_id);
+      for (const anchorId of anchors) {
+        if (!residentIds.has(anchorId)) delete episodeOpenOverride[anchorId];
+      }
+    });
+  });
+
   const pendingWhilePaused = $derived.by(() => {
     if (!paused) return 0;
     const snapIds = new Set(pausedSnapshot.map((e) => e.op_id));
@@ -81,7 +99,7 @@
     for (const item of allActivity) {
       if (item.source === 'mcp-client') mcp += 1;
       else if (item.source === 'web-ui') ui += 1;
-      if (!item.ok) errors += 1;
+      if (isDisplayError(item)) errors += 1;
     }
     return { total: allActivity.length, mcp, ui, errors };
   });
@@ -100,7 +118,7 @@
     return displayedSource.filter((item) => {
       if (hiddenOpIds.has(item.op_id)) return false;
       if (sourceFilter !== 'all' && item.source !== sourceFilter) return false;
-      if (errorsOnly && item.ok) return false;
+      if (errorsOnly && !isDisplayError(item)) return false;
       if (!q) return true;
       return getSearchHaystack(item).includes(q);
     });
@@ -108,15 +126,17 @@
 
   const episodes = $derived.by<WorkflowEpisode[]>(() => groupIntoEpisodes(filtered, wsDir));
 
+  const followingLive = $derived(bench.followLive && !bench.selectedLiveOpId);
+
   // Resolve what the Sticky Verbose Evidence Inspector currently displays:
   // - If a specific active op is pinned (or Follow Live is ON): show that active op.
-  // - Otherwise show the pinned finished step or newest filtered step (never leak hidden entries when filtered is empty).
+  // - Otherwise show the pinned finished step or newest filtered step.
   const inspectedActive = $derived.by<ActiveOperation | null>(() => {
     if (bench.selectedLiveOpId) {
       const pinned = bench.activeOps.find((o) => o.op_id === bench.selectedLiveOpId);
       if (pinned) return pinned;
     }
-    if (bench.followLive) {
+    if (followingLive) {
       return bench.activeOps[0] ?? null;
     }
     return null;
@@ -124,10 +144,8 @@
 
   const inspectedEntry = $derived.by<ActivityEntry | null>(() => {
     if (inspectedActive) return null;
-    if (!bench.followLive && bench.selectedLiveOpId) {
-      const found =
-        filtered.find((e) => e.op_id === bench.selectedLiveOpId) ??
-        allActivity.find((e) => e.op_id === bench.selectedLiveOpId);
+    if (bench.selectedLiveOpId) {
+      const found = displayedSource.find((e) => e.op_id === bench.selectedLiveOpId);
       if (found) return found;
     }
     return filtered[0] ?? null;
@@ -146,6 +164,7 @@
   const inspectedArgsJson = $derived(
     inspectedEntry ? prettyJson(inspectedEntry.arguments ?? {}) : '',
   );
+  const inspectedEntryFailed = $derived(inspectedEntry ? isDisplayError(inspectedEntry) : false);
   const inspectedResultJson = $derived.by(() => {
     if (!inspectedEntry) return '';
     return inspectedEntry.ok
@@ -167,8 +186,9 @@
   $effect(() => {
     const targetId = bench.highlightOpId;
     if (!targetId) return;
-    // Consume one-shot jump inside untrack so user filter/pause toggles are never reverted.
+    // Reset filters only for external jumps, not when inspecting a visible row.
     untrack(() => {
+      bench.highlightOpId = null;
       if (paused) {
         paused = false;
         pausedSnapshot = [];
@@ -181,38 +201,37 @@
         next.delete(targetId);
         hiddenOpIds = next;
       }
-      const containing = episodes.find((ep) => ep.entries.some((e) => e.op_id === targetId));
-      if (containing) {
-        episodeOpenOverride = { ...episodeOpenOverride, [containing.id]: true };
-      }
-      bench.highlightOpId = null;
+      void revealStep(targetId);
     });
-    const timer = setTimeout(() => {
-      const el = document.querySelector(`[data-op-id="${CSS.escape(targetId)}"]`);
-      el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }, 30);
-    return () => clearTimeout(timer);
   });
+
+  function episodeAnchor(ep: WorkflowEpisode): string {
+    return ep.entries[ep.entries.length - 1].op_id;
+  }
+
+  async function revealStep(targetId: string): Promise<void> {
+    if (viewMode === 'grouped' && !bench.activeOps.some((op) => op.op_id === targetId)) {
+      const containing = episodes.find((ep) => ep.entries.some((entry) => entry.op_id === targetId));
+      if (containing) episodeOpenOverride[episodeAnchor(containing)] = true;
+    }
+    const seq = ++scrollSeq;
+    await tick();
+    if (seq !== scrollSeq) return;
+    timelinePane?.querySelector(`[data-op-id="${CSS.escape(targetId)}"]`)
+      ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
 
   function isEpisodeOpen(ep: WorkflowEpisode, idx: number): boolean {
     if (search.trim().length > 0) return true;
-    if (ep.id in episodeOpenOverride) return episodeOpenOverride[ep.id];
-    return idx === 0;
+    return episodeOpenOverride[episodeAnchor(ep)] ?? idx === 0;
   }
 
   function toggleEpisode(ep: WorkflowEpisode, idx: number): void {
-    const current = isEpisodeOpen(ep, idx);
-    episodeOpenOverride = { ...episodeOpenOverride, [ep.id]: !current };
+    episodeOpenOverride[episodeAnchor(ep)] = !isEpisodeOpen(ep, idx);
   }
 
   function selectStep(opId: string): void {
     bench.selectLiveOp(opId);
-  }
-
-  function selectActive(opId: string): void {
-    bench.selectedLiveOpId = opId;
-    bench.highlightOpId = opId;
-    bench.followLive = bench.activeOps.length <= 1;
   }
 
   function togglePause(): void {
@@ -228,6 +247,7 @@
   function clearView(): void {
     const next = new Set<string>();
     for (const item of allActivity) next.add(item.op_id);
+    for (const item of pausedSnapshot) next.add(item.op_id);
     hiddenOpIds = next;
     bench.resumeFollowLive();
   }
@@ -252,15 +272,8 @@
         ? Math.min(filtered.length - 1, curIdx + 1)
         : Math.max(0, curIdx <= 0 ? 0 : curIdx - 1);
     const target = filtered[nextIdx];
-    if (target) {
-      selectStep(target.op_id);
-      const ep = episodes.find((g) => g.entries.some((it) => it.op_id === target.op_id));
-      if (ep) episodeOpenOverride = { ...episodeOpenOverride, [ep.id]: true };
-      setTimeout(() => {
-        const el = document.querySelector(`[data-op-id="${CSS.escape(target.op_id)}"]`);
-        el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      }, 15);
-    }
+    selectStep(target.op_id);
+    void revealStep(target.op_id);
   }
 
   function formatDuration(ms: number): string {
@@ -321,6 +334,11 @@
   }
 
   function runHandoff(narration: ActivityNarration, entry: ActivityEntry): void {
+    if (narration.handoffDiff) {
+      const { pathA, pathB, padByte } = narration.handoffDiff;
+      bench.openBinaryDiff(pathA, pathB, padByte ?? null);
+      return;
+    }
     const args = asRecord(entry.arguments) ?? {};
     if (narration.handoffTab === 'uart') {
       const alias = typeof args.device_alias_or_port === 'string' ? args.device_alias_or_port : '';
@@ -366,6 +384,41 @@
 </script>
 
 <svelte:window onkeydown={onTimelineKeydown} />
+
+{#snippet finishedStep(entry: ActivityEntry, flat: boolean)}
+  {@const info = narrateActivity(entry, wsDir)}
+  {@const failed = isDisplayError(entry)}
+  {@const fileCount = entry.artifact_paths?.length ?? 0}
+  <button
+    class="step-row"
+    data-op-id={entry.op_id}
+    class:flat-row={flat}
+    class:selected={!inspectedActive && inspectedEntry?.op_id === entry.op_id}
+    class:err-row={failed}
+    onclick={() => selectStep(entry.op_id)}
+  >
+    <div class="step-main">
+      <span class="dot {failed ? 'crimson' : 'emerald'}"></span>
+      <div class="step-copy">
+        <div class="step-headline">{info.headline}</div>
+        <div class="step-sub">
+          <span class="actor-tag {sourceTone(entry.source)}">{sourceLabel(entry.source)}</span>
+          <span class="mono muted-lbl">{entry.tool}</span>
+          {#each info.metrics.slice(0, 2) as m}
+            <span class="pill {m.tone || ''} mini-pill">{m.label}</span>
+          {/each}
+          {#if fileCount > 0}
+            <span class="pill cyan mini-pill">{fileCount} file{fileCount > 1 ? 's' : ''}</span>
+          {/if}
+        </div>
+      </div>
+    </div>
+    <div class="step-right mono">
+      <span class="step-dur">{formatDuration(entry.duration_ms)}</span>
+      <span class="step-ts">{formatTime(entry.finished_at)}</span>
+    </div>
+  </button>
+{/snippet}
 
 <div class="copilot-live">
   <!-- Slim Stream Control Toolbar -->
@@ -464,7 +517,7 @@
   <!-- Dual-Pane Split: Mission Timeline (left) + Sticky Verbose Evidence Inspector (right) -->
   <div class="split-body">
     <!-- LEFT PANE: Mission Timeline -->
-    <section class="timeline-pane" aria-label="Mission timeline">
+    <section class="timeline-pane" aria-label="Mission timeline" bind:this={timelinePane}>
       {#if bench.mode === 'observer'}
         <div class="notice amber obs-strip">
           <div>
@@ -489,9 +542,10 @@
             {@const activeInfo = narrateOperation(op, wsDir)}
             <button
               class="active-step-row"
+              data-op-id={op.op_id}
               class:selected={inspectedActive?.op_id === op.op_id}
               transition:slide={{ duration: 150 }}
-              onclick={() => selectActive(op.op_id)}
+              onclick={() => selectStep(op.op_id)}
             >
               <div class="step-main">
                 <span class="dot {op.source === 'mcp-client' ? 'violet' : 'cyan'} pulse"></span>
@@ -516,7 +570,9 @@
       {#if filtered.length === 0}
         <div class="empty-timeline">
           <h2 class="empty-heading">
-            {#if allActivity.length === 0}
+            {#if displayedSource.length === 0 && pendingWhilePaused > 0}
+              Feed paused ({pendingWhilePaused} new step{pendingWhilePaused === 1 ? '' : 's'} queued)
+            {:else if displayedSource.length === 0}
               Waiting for AI agent or manual activity
             {:else if activeHiddenCount > 0}
               Timeline cleared ({activeHiddenCount} hidden)
@@ -525,8 +581,10 @@
             {/if}
           </h2>
           <p class="empty-copy">
-            {#if allActivity.length === 0}
-              Connect an MCP HTTP client (Claude, Codex, Antigravity) to <code class="mono">{mcpUrl}</code> or run any hardware or Ghidra tool from the tabs above. Every action appears here in plain English alongside full decoded output.
+            {#if displayedSource.length === 0 && pendingWhilePaused > 0}
+              The live feed was paused before new activity arrived. Resume to inspect queued steps.
+            {:else if displayedSource.length === 0}
+              Connect an MCP HTTP client (Claude, Codex, Antigravity) to <code class="mono">{mcpUrl}</code> or run any hardware or Ghidra tool from the tabs above. Activity appears here with decoded telemetry previews.
             {:else if activeHiddenCount > 0}
               Previous calls are still held in the session buffer.
             {:else}
@@ -534,7 +592,9 @@
             {/if}
           </p>
           <div class="empty-actions">
-            {#if allActivity.length === 0}
+            {#if displayedSource.length === 0 && pendingWhilePaused > 0}
+              <button class="primary" onclick={togglePause}>Resume (+{pendingWhilePaused})</button>
+            {:else if displayedSource.length === 0}
               <button class="primary" onclick={() => void copyMcpEndpoint()}>
                 {copiedMcpUrl ? 'Copied /mcp URL' : 'Copy /mcp Endpoint'}
               </button>
@@ -581,38 +641,9 @@
               </button>
 
               {#if open}
-                <div class="episode-rows" transition:slide={{ duration: 140 }}>
+                <div class="episode-rows">
                   {#each ep.entries as entry (entry.op_id)}
-                    {@const info = narrateActivity(entry, wsDir)}
-                    {@const isSelected = !inspectedActive && inspectedEntry?.op_id === entry.op_id}
-                    <button
-                      class="step-row"
-                      data-op-id={entry.op_id}
-                      class:selected={isSelected}
-                      class:err-row={!entry.ok}
-                      onclick={() => selectStep(entry.op_id)}
-                    >
-                      <div class="step-main">
-                        <span class="dot {entry.ok ? 'emerald' : 'crimson'}"></span>
-                        <div class="step-copy">
-                          <div class="step-headline">{info.headline}</div>
-                          <div class="step-sub">
-                            <span class="actor-tag {sourceTone(entry.source)}">{sourceLabel(entry.source)}</span>
-                            <span class="mono muted-lbl">{entry.tool}</span>
-                            {#each info.metrics.slice(0, 2) as m}
-                              <span class="pill {m.tone || ''} mini-pill">{m.label}</span>
-                            {/each}
-                            {#if (entry.artifact_paths?.length ?? 0) > 0}
-                              <span class="pill cyan mini-pill">{entry.artifact_paths?.length} file{(entry.artifact_paths?.length ?? 0) > 1 ? 's' : ''}</span>
-                            {/if}
-                          </div>
-                        </div>
-                      </div>
-                      <div class="step-right mono">
-                        <span class="step-dur">{formatDuration(entry.duration_ms)}</span>
-                        <span class="step-ts">{formatTime(entry.finished_at)}</span>
-                      </div>
-                    </button>
+                    {@render finishedStep(entry, false)}
                   {/each}
                 </div>
               {/if}
@@ -622,36 +653,7 @@
       {:else}
         <div class="flat-list">
           {#each filtered as entry (entry.op_id)}
-            {@const info = narrateActivity(entry, wsDir)}
-            {@const isSelected = !inspectedActive && inspectedEntry?.op_id === entry.op_id}
-            <button
-              class="step-row"
-              data-op-id={entry.op_id}
-              class:selected={isSelected}
-              class:err-row={!entry.ok}
-              onclick={() => selectStep(entry.op_id)}
-            >
-              <div class="step-main">
-                <span class="dot {entry.ok ? 'emerald' : 'crimson'}"></span>
-                <div class="step-copy">
-                  <div class="step-headline">{info.headline}</div>
-                  <div class="step-sub">
-                    <span class="actor-tag {sourceTone(entry.source)}">{sourceLabel(entry.source)}</span>
-                    <span class="mono muted-lbl">{entry.tool}</span>
-                    {#each info.metrics.slice(0, 2) as m}
-                      <span class="pill {m.tone || ''} mini-pill">{m.label}</span>
-                    {/each}
-                    {#if (entry.artifact_paths?.length ?? 0) > 0}
-                      <span class="pill cyan mini-pill">{entry.artifact_paths?.length} file{(entry.artifact_paths?.length ?? 0) > 1 ? 's' : ''}</span>
-                    {/if}
-                  </div>
-                </div>
-              </div>
-              <div class="step-right mono">
-                <span class="step-dur">{formatDuration(entry.duration_ms)}</span>
-                <span class="step-ts">{formatTime(entry.finished_at)}</span>
-              </div>
-            </button>
+            {@render finishedStep(entry, true)}
           {/each}
         </div>
       {/if}
@@ -671,6 +673,9 @@
               <span class="mono muted-lbl">{sessionClientName(inspectedActive.session_id)}</span>
             {/if}
             <span class="mono muted-lbl">{inspectedActive.tool}</span>
+            {#if !followingLive}
+              <button class="tiny" onclick={() => bench.resumeFollowLive()}>Follow Live</button>
+            {/if}
             {#if inspectedActiveNarration.handoffTab !== 'live'}
               <button
                 class="tiny primary ml-auto"
@@ -689,9 +694,9 @@
           </div>
           <div class="raw-block">
             <div class="raw-head">
-              <span>Live Input Arguments</span>
+              <span>Input Arguments Preview</span>
               {#if inspectedActive.arguments_truncated}
-                <span class="pill amber">truncated to 16 KiB</span>
+                <span class="pill amber">truncated preview</span>
               {/if}
             </div>
             <pre class="code-box verbose-code">{inspectedActiveArgsJson}</pre>
@@ -700,8 +705,8 @@
       {:else if inspectedEntry && inspectedNarration}
         <div class="insp-head">
           <div class="insp-status-row">
-            <span class="pill {inspectedEntry.ok ? 'emerald' : 'crimson'}">
-              {inspectedEntry.ok ? 'Completed' : 'Failed'} · {formatDuration(inspectedEntry.duration_ms)}
+            <span class="pill {inspectedEntryFailed ? 'crimson' : 'emerald'}">
+              {inspectedEntryFailed ? 'Failed' : 'Completed'} · {formatDuration(inspectedEntry.duration_ms)}
             </span>
             <span class="pill {sourceTone(inspectedEntry.source)}">{sourceLabel(inspectedEntry.source)}</span>
             {#if inspectedEntry.session_id}
@@ -710,7 +715,7 @@
             <span class="mono muted-lbl">{formatTime(inspectedEntry.finished_at)}</span>
 
             <div class="insp-head-right">
-              {#if !bench.followLive}
+              {#if !followingLive}
                 <button class="tiny primary" onclick={() => bench.resumeFollowLive()}>
                   Follow Live
                 </button>
@@ -736,7 +741,9 @@
                     error_message: inspectedEntry.error_message ?? null,
                     audit_id: inspectedEntry.audit_id,
                     arguments: inspectedEntry.arguments ?? null,
+                    arguments_truncated: inspectedEntry.arguments_truncated ?? false,
                     result: inspectedEntry.result ?? null,
+                    result_truncated: inspectedEntry.result_truncated ?? false,
                   })}
               >
                 {copiedJsonKey === inspectedEntry.op_id ? 'Copied' : 'Copy JSON'}
@@ -777,7 +784,7 @@
             {/if}
           </div>
 
-          <!-- Decoded vs Raw MCP JSON Switcher -->
+          <!-- Decoded and JSON Views of the Same Telemetry Preview -->
           <div class="insp-tabs" role="tablist" aria-label="Evidence view">
             <button
               class="insp-tab-btn"
@@ -795,9 +802,9 @@
               class:active={inspectorTab === 'raw'}
               onclick={() => (inspectorTab = 'raw')}
             >
-              Raw MCP JSON
+              Telemetry JSON
               {#if inspectedEntry.arguments_truncated || inspectedEntry.result_truncated}
-                <span class="pill amber mini-pill">16 KiB cap</span>
+                <span class="pill amber mini-pill">truncated</span>
               {/if}
             </button>
           </div>
@@ -805,6 +812,11 @@
 
         <div class="insp-body">
           {#if inspectorTab === 'decoded'}
+            {#if inspectedEntry.result_truncated}
+              <div class="notice amber">
+                <strong>Result preview truncated.</strong> SSE telemetry clips nested strings at 8 KiB and caps the payload at 16 KiB. Decoded output can be incomplete even below 16 KiB.
+              </div>
+            {/if}
             {#if !inspectedEntry.ok}
               <div class="notice crimson err-detail-box">
                 <div class="err-head-line">
@@ -819,7 +831,7 @@
                 {/if}
               </div>
               <div class="raw-block">
-                <div class="raw-head"><span>Arguments Sent</span></div>
+                <div class="raw-head"><span>Arguments Preview</span></div>
                 <pre class="code-box verbose-code">{inspectedArgsJson}</pre>
               </div>
             {:else if inspectedResObj}
@@ -906,9 +918,6 @@
                 <div class="decoded-meta mono">
                   <span>{String(inspectedResObj.bitrate ?? '')} bps</span>
                   <span>{String(inspectedResObj.frames_submitted ?? 0)} frame(s) submitted</span>
-                  <span class="pill {inspectedResObj.adapter_restored_silent ? 'emerald' : 'crimson'}">
-                    silent {inspectedResObj.adapter_restored_silent ? 'restored' : 'failed'}
-                  </span>
                 </div>
 
               {:else if inspectedEntry.tool === 'dump_spi_flash_verified' || inspectedEntry.tool === 'write_spi_flash_verified' || inspectedEntry.tool === 'erase_spi_flash_chip'}
@@ -963,8 +972,6 @@
                 <div class="decoded-meta mono">
                   <span>{String(inspectedResObj.bitrate ?? '')} bps</span>
                   <span>{String(inspectedResObj.total_frames ?? 0)} frames</span>
-                  <span>{Array.isArray(inspectedResObj.unique_arbitration_ids) ? inspectedResObj.unique_arbitration_ids.length : 0} IDs</span>
-                  <span>{String(inspectedResObj.device_mode ?? 'silent')}</span>
                 </div>
                 {#if frames.length > 0}
                   <div class="mini-table mono">
@@ -989,8 +996,8 @@
                   <span class="c-cyan">{String(inspectedResObj.tx_id ?? '')} → {String(inspectedResObj.rx_id ?? '')}</span>
                   <span>SID {String(inspectedResObj.service_id ?? '')}</span>
                   <span>{String(inspectedResObj.frames_tx ?? 0)} TX / {String(inspectedResObj.frames_rx ?? 0)} RX</span>
-                  <span class="pill {inspectedResObj.adapter_restored_silent ? 'emerald' : 'crimson'}">
-                    silent {inspectedResObj.adapter_restored_silent ? 'restored' : 'failed'}
+                  <span class="pill {inspectedResObj.adapter_restored_silent ? 'amber' : 'crimson'}">
+                    {inspectedResObj.adapter_restored_silent ? 'silent restore queued (unconfirmed)' : 'silent restore failed'}
                   </span>
                 </div>
                 {#if typeof inspectedResObj.payload_hex === 'string' && inspectedResObj.payload_hex}
@@ -1382,7 +1389,6 @@
               {:else if inspectedEntry.tool === 'run_analysis_python'}
                 {@const outs = Array.isArray(inspectedResObj.saved_outputs) ? inspectedResObj.saved_outputs : []}
                 <div class="decoded-meta mono">
-                  <span class="pill {inspectedResObj.ok ? 'emerald' : 'crimson'}">exit {String(inspectedResObj.exit_code ?? '')}</span>
                   {#if typeof inspectedResObj.elapsed_sec === 'number'}
                     <span>{inspectedResObj.elapsed_sec.toFixed(2)}s</span>
                   {/if}
@@ -1420,13 +1426,13 @@
               <pre class="code-box verbose-code">{inspectedResultJson}</pre>
             {/if}
           {:else}
-            <!-- Full Raw MCP Wire JSON (Arguments + Result) -->
+            <!-- Bounded SSE Arguments and Result Previews -->
             <div class="raw-block">
               <div class="raw-head">
-                <span>Arguments</span>
+                <span>Arguments Preview</span>
                 <div class="raw-head-right">
                   {#if inspectedEntry.arguments_truncated}
-                    <span class="pill amber mini-pill">truncated to 16 KiB</span>
+                    <span class="pill amber mini-pill">truncated</span>
                   {/if}
                   <button class="tiny" onclick={() => void copyPayload(`${inspectedEntry.op_id}:args`, inspectedEntry.arguments ?? {})}>
                     {copiedJsonKey === `${inspectedEntry.op_id}:args` ? 'Copied' : 'Copy'}
@@ -1438,10 +1444,10 @@
 
             <div class="raw-block">
               <div class="raw-head">
-                <span>{inspectedEntry.ok ? 'Result Payload' : 'Error Details'}</span>
+                <span>{inspectedEntry.ok ? 'Result Preview' : 'Error Details'}</span>
                 <div class="raw-head-right">
                   {#if inspectedEntry.result_truncated}
-                    <span class="pill amber mini-pill">truncated to 16 KiB</span>
+                    <span class="pill amber mini-pill">truncated</span>
                   {/if}
                   <button
                     class="tiny"
@@ -1464,7 +1470,7 @@
         <div class="insp-empty">
           <h2 class="empty-heading">Ready to Co-Pilot</h2>
           <p class="empty-copy">
-            Select any step on the left to inspect its full decoded output and raw MCP wire payloads here. While <strong>Follow Live</strong> is active, this pane automatically tracks what the AI agent is running right now.
+            Select a step to inspect its decoded output and bounded SSE telemetry JSON. While <strong>Follow Live</strong> is active, this pane tracks the latest activity.
           </p>
 
           <div class="ready-list">
@@ -1719,10 +1725,10 @@
     border-bottom-color: var(--border);
     border-radius: 0;
   }
-  .episode-rows .step-row:last-child {
+  .step-row:not(.flat-row):last-child {
     border-bottom-color: transparent;
   }
-  .flat-list .step-row {
+  .step-row.flat-row {
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--bg-1);

@@ -273,7 +273,17 @@ def test_launched_read_failure_leaves_protection_unknown(tmp_path, monkeypatch, 
         acquire(make_settings(tmp_path).dumps_dir / "x.bin")
 
 
-def test_matching_read_with_transport_error_leaves_protection_unknown(tmp_path, monkeypatch, acquire):
+@pytest.mark.parametrize(
+    ("report", "fatal"),
+    [
+        ("Could not change CS!", "Could not change CS!"),
+        ("status\r\nCH347 read error\r\n", "CH347 read error"),
+        ("status\rError: Programmer initialization failed.\r", "Programmer initialization failed"),
+    ],
+)
+def test_matching_read_with_fatal_diagnostic_leaves_protection_unknown(
+    tmp_path, monkeypatch, acquire, report, fatal,
+):
     reads = 0
 
     def fake_run(argv, **kwargs):
@@ -282,11 +292,11 @@ def test_matching_read_with_transport_error_leaves_protection_unknown(tmp_path, 
             return rr(argv, out=CHIP_PROBE)
         reads += 1
         Path(argv[argv.index("-r") + 1]).write_bytes(FIRMWARE)
-        return rr(argv, err="Could not change CS!" if reads == 2 else "Warning: test notice")
+        return rr(argv, err=report if reads == 2 else "Warning: test notice")
 
     monkeypatch.setattr("waveshare_bench_mcp.runner.run", fake_run)
     destination = make_settings(tmp_path).dumps_dir / "firmware.bin"
-    with pytest.raises(IndeterminateHardwareError, match="Could not change CS!"):
+    with pytest.raises(IndeterminateHardwareError, match=fatal):
         acquire(destination)
     assert reads == 2
     assert not list(destination.parent.iterdir())

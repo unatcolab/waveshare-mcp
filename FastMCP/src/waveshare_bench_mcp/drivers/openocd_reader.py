@@ -32,6 +32,7 @@ from ..safety import (
     PinnedArtifact,
     open_dump_directory,
     open_workspace_directory,
+    publish_artifact_files,
     require_tcl_safe_path,
 )
 from ..settings import Settings
@@ -42,7 +43,7 @@ from .discovery import (
     run_openocd,
     target_cfg_path,
 )
-from .flashrom_reader import publish_dump_files, require_unused_dump_path, verification_record_path
+from .flashrom_reader import require_unused_dump_path, verification_record_path
 
 _USB_LOCATION = re.compile(r"[0-9]+-[0-9]+(?:\.[0-9]+)*")
 # OpenOCD's adapter layer silently truncates longer selectors in config mode.
@@ -62,7 +63,9 @@ _BWRAP_USERNS_DENIAL = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _BWRAP_FD_BIND_UNSUPPORTED = re.compile(r"^bwrap: Unknown option --ro-bind-fd$", re.MULTILINE)
-_RECEIPT_PREFIX = re.compile(r"HWBENCH_OPENOCD_(CONFIG_REJECTED|DISPATCHED|COMPLETE|SESSION_INVALID|QUALIFIED)_")
+_RECEIPT_PREFIX = re.compile(
+    r"HWBENCH_OPENOCD_(CONFIG_REJECTED|CONFIGURED|DISPATCHED|COMPLETE|SESSION_INVALID|QUALIFIED)_"
+)
 
 _MAX_TAP_IDS = 128
 _TAP_LINE = re.compile(
@@ -313,7 +316,7 @@ class OpenOcdRequest:
     pid: int
     speed_khz: int
     transport: str
-    target_cfg: str
+    target_cfg: str | None
     serial_number: str | None = None
     usb_location: str | None = None
     nrf_flash: bool = False
@@ -328,12 +331,46 @@ class OpenOcdRequest:
             object.__setattr__(self, "nrf_flash", True)
 
 
+@dataclass(frozen=True, slots=True)
+class _TargetScript:
+    root: Path
+    path: Path
+    root_stat: os.stat_result
+    file_stat: os.stat_result
+
+    @classmethod
+    def capture(cls, target_cfg: str, scripts: Path | None) -> _TargetScript:
+        root = scripts.resolve() if scripts is not None else openocd_scripts_dir()
+        path = target_cfg_path(target_cfg, scripts=root)
+        try:
+            root_stat, file_stat = root.lstat(), path.lstat()
+        except OSError as exc:
+            raise VerificationError(f"Could not inspect the OpenOCD target script {path}: {exc}") from exc
+        if not stat.S_ISDIR(root_stat.st_mode) or not stat.S_ISREG(file_stat.st_mode):
+            raise VerificationError(f"OpenOCD scripts root or target script changed before qualification: {path}")
+        return cls(root, path, root_stat, file_stat)
+
+    def require_current(self) -> None:
+        try:
+            root_stat, file_stat = self.root.lstat(), self.path.lstat()
+        except OSError as exc:
+            raise VerificationError(f"Could not verify the qualified OpenOCD target script {self.path}: {exc}") from exc
+        if (
+            not stat.S_ISDIR(root_stat.st_mode)
+            or not os.path.samestat(root_stat, self.root_stat)
+            or not stat.S_ISREG(file_stat.st_mode)
+            or _file_fingerprint(file_stat) != _file_fingerprint(self.file_stat)
+        ):
+            raise VerificationError(f"OpenOCD scripts root or target script changed since qualification: {self.path}")
+
+
 @dataclass(frozen=True)
 class QualifiedOpenOcd:
     executable: str
     config_text: str
     request: OpenOcdRequest
     executable_stat: os.stat_result
+    target_script: _TargetScript
 
 
 @dataclass(frozen=True)
@@ -502,14 +539,13 @@ def _marker(stage: str, nonce: str) -> str:
 
 
 def _scan_receipts(result: runner.RunResult, nonce: str) -> tuple[set[str], set[str], bool]:
-    """Return seen stages, exact unique stages, and whether dispatch follows completion in one stream."""
+    """Track all occurrences and prove dispatch/completion order only on stdout."""
     seen: set[str] = set()
     exact_unique: set[str] = set()
-    dispatch_after_completion = False
+    ordered_stdout = False
     nonce_length = len(nonce)
-    for output in (result.stdout, result.stderr):
+    for stream, output in enumerate((result.stdout, result.stderr)):
         size = len(output)
-        complete_seen = False
         for match in _RECEIPT_PREFIX.finditer(output):
             nonce_start = match.end()
             if not output.startswith(nonce, nonce_start):
@@ -522,23 +558,21 @@ def _scan_receipts(result: runner.RunResult, nonce: str) -> tuple[set[str], set[
             start = match.start()
             end = nonce_start + nonce_length
             if (start == 0 or output[start - 1] == "\n") and (end == size or output[end] == "\n"):
-                if stage == "COMPLETE":
-                    complete_seen = True
-                elif stage == "DISPATCHED" and complete_seen:
-                    dispatch_after_completion = True
+                if stream == 0 and stage == "COMPLETE" and "DISPATCHED" in exact_unique:
+                    ordered_stdout = True
                 exact_unique.add(stage)
-    return seen, exact_unique, dispatch_after_completion
+    return seen, exact_unique, ordered_stdout
 
 
-def _executable_fingerprint(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    # Ignore atime: qualification itself may read/execute the file.
+def _file_fingerprint(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    # Ignore atime: qualification itself reads scripts and executes the backend.
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _require_matching_executable(
     executable: str | Path, current: os.stat_result, expected: os.stat_result,
 ) -> None:
-    if not stat.S_ISREG(current.st_mode) or _executable_fingerprint(current) != _executable_fingerprint(expected):
+    if not stat.S_ISREG(current.st_mode) or _file_fingerprint(current) != _file_fingerprint(expected):
         raise VerificationError(f"OpenOCD executable changed since qualification began: {executable}")
 
 
@@ -590,9 +624,9 @@ def qualify_target(
 ) -> QualifiedOpenOcd:
     """Exercise the exact target configuration with no access to bench hardware.
 
-    Both executions pin the selected file against pathname replacement. This
-    does not freeze in-place writes, libraries or scripts. Keep the installed
-    toolchain operator-controlled.
+    Pin the executable and check the selected script and scripts-root identity.
+    These checks do not freeze dependencies, runtime libraries, or in-place writes.
+    Keep the installed toolchain operator-controlled.
     """
     effective_profile = flash_profile or ("nrf52" if nrf_flash else None)
     request = OpenOcdRequest(
@@ -608,12 +642,9 @@ def qualify_target(
         if resolved != effective_profile:
             raise VerificationError(f"target_cfg {target_cfg!r} does not match flash profile {effective_profile!r}")
     require_openocd_selector(serial_number, usb_location)
-    scripts = openocd_scripts_dir()
-    text = config_text(
-        pid=pid, speed_khz=speed_khz, transport=transport, target_cfg=target_cfg,
-        serial_number=serial_number, usb_location=usb_location, scripts=scripts,
-        nrf_flash=nrf_flash, flash_profile=effective_profile,
-    )
+    text, target_script = _render_config(request, None)
+    assert target_script is not None
+    scripts = target_script.root
     try:
         executable = Path(runner.require_binary("openocd")).resolve(strict=True)
     except OSError as exc:
@@ -644,6 +675,7 @@ def qualify_target(
             raise DependencyMissingError(f"Could not run isolated OpenOCD qualification: {exc}") from exc
         finally:
             _require_unchanged_executable(executable, executable_stat)
+            target_script.require_current()
     if not result.ok and _BWRAP_FD_BIND_UNSUPPORTED.search(result.stderr):
         raise DependencyMissingError(
             "OpenOCD qualification requires bubblewrap with --ro-bind-fd support. "
@@ -660,6 +692,7 @@ def qualify_target(
         if "QUALIFIED" in exact_unique and len(seen) == 1:
             return QualifiedOpenOcd(
                 executable=str(executable), config_text=text, request=request, executable_stat=executable_stat,
+                target_script=target_script,
             )
     raise VerificationError(
         f"Hardware-free OpenOCD qualification failed for {executable} with {scripts}: {result.tail()}"
@@ -678,13 +711,23 @@ def config_text(
     nrf_flash: bool = False,
     flash_profile: str | None = None,
 ) -> str:
+    request = OpenOcdRequest(
+        pid=pid, speed_khz=speed_khz, transport=transport, target_cfg=target_cfg,
+        serial_number=serial_number, usb_location=usb_location,
+        nrf_flash=nrf_flash, flash_profile=flash_profile,
+    )
+    return _render_config(request, scripts)[0]
+
+
+def _render_config(request: OpenOcdRequest, scripts: Path | None) -> tuple[str, _TargetScript | None]:
+    transport = request.transport
     if transport not in {"jtag", "swd"}:
         raise VerificationError("transport must be 'jtag' or 'swd'")
-    serial = _checked_serial(serial_number)
-    location = resolve_openocd_location(usb_location, serial_number=serial)
+    serial = _checked_serial(request.serial_number)
+    location = resolve_openocd_location(request.usb_location, serial_number=serial)
     binding = [
         CH347_GENERIC_USB_DIALECT,
-        f"adapter usb vid_pid 0x1a86 0x{pid:04x}",
+        f"adapter usb vid_pid 0x1a86 0x{request.pid:04x}",
         # The generic driver may also support product name filtering; clear
         # it to keep VID/PID and the selected stable identifier authoritative.
         'if {[command mode adapter usb product_name] eq "config"} { adapter usb product_name {} }',
@@ -708,24 +751,23 @@ def config_text(
         ))
     else:
         omitted_selectors.append("adapter usb location")
-    speed = _capped_speed(speed_khz, transport)
+    speed = _capped_speed(request.speed_khz, transport)
     setup = [
         "adapter driver ch347", *binding, f"adapter speed {speed}", _DISABLE_PORTS,
         f"transport select {transport}",
     ]
-    if target_cfg is None:
-        return "\n".join(("noinit", *setup, ""))
-    scripts = scripts.resolve() if scripts is not None else openocd_scripts_dir()
-    root = require_tcl_safe_path(scripts, "OpenOCD scripts directory")
-    profile = target_cfg_path(target_cfg, scripts=scripts)
-    effective_profile = flash_profile or ("nrf52" if nrf_flash else None)
+    if request.target_cfg is None:
+        return "\n".join(("noinit", *setup, "")), None
+    target_script = _TargetScript.capture(request.target_cfg, scripts)
+    root = require_tcl_safe_path(target_script.root, "OpenOCD scripts directory")
+    effective_profile = request.flash_profile
     if effective_profile is not None:
         allowed_scripts = _FLASH_PROFILES.get(effective_profile, frozenset())
-        if profile.relative_to(scripts).as_posix() not in allowed_scripts:
+        if target_script.path.relative_to(target_script.root).as_posix() not in allowed_scripts:
             raise VerificationError(
                 f"The selected {effective_profile} profile resolves to an unapproved target script"
             )
-    source = require_tcl_safe_path(profile, "target_cfg path")
+    source = require_tcl_safe_path(target_script.path, "target_cfg path")
     lines = [
         "noinit",
         "if {[catch {",
@@ -752,7 +794,7 @@ def config_text(
         "    error $hwbench_config_error",
         "}",
     ]
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n", target_script
 
 
 def execute(
@@ -801,13 +843,14 @@ def execute(
         rejected = _marker("CONFIG_REJECTED", nonce)
         prefix = ["-c", f"set ::hwbench_config_rejected {rejected}"]
         text = qualified.config_text
+        script = f"puts {{{complete}}}\nflush stdout\nshutdown"
     else:
         prefix = []
         text = config_text(
             pid=pid, speed_khz=speed_khz, transport=transport, target_cfg=None,
             serial_number=serial_number, usb_location=usb_location,
         )
-    script = f"echo {complete}\nshutdown"
+        script = f"echo {complete}\nshutdown"
     if commands:
         invalid = _marker("SESSION_INVALID", nonce)
         dispatched = _marker("DISPATCHED", nonce)
@@ -839,6 +882,7 @@ def execute(
             executable_fd, _ = descriptors.enter_context(
                 _pin_executable(qualified.executable, expected=qualified.executable_stat)
             )
+            qualified.target_script.require_current()
         try:
             result = run_openocd(
                 argv, timeout=timeout, executable=executable, pass_fds=backend_fds, executable_fd=executable_fd,
@@ -849,15 +893,22 @@ def execute(
                     f"OpenOCD supervision failed; target state is indeterminate: {exc}"
                 ) from exc
             raise
+        if qualified is not None and not result.timed_out:
+            try:
+                qualified.target_script.require_current()
+            except VerificationError as exc:
+                raise IndeterminateHardwareError(
+                    f"OpenOCD target script evidence changed during execution; target state is indeterminate: {exc}"
+                ) from exc
     if qualified is None:
         if result.ok and not result.has_unique_marker(complete):
             raise VerificationError(f"OpenOCD did not confirm adapter configuration acceptance: {result.tail()}")
     elif not result.timed_out:
-        seen, exact_unique, dispatch_after_completion = _scan_receipts(result, nonce)
+        seen, exact_unique, ordered_stdout = _scan_receipts(result, nonce)
         # Unsupported phases never authorize the run. Even malformed active
         # receipts make a pre-init refusal uncertain.
         if (
-            "QUALIFIED" in seen
+            not seen.isdisjoint(("QUALIFIED", "CONFIGURED"))
             or (not commands and not seen.isdisjoint(("DISPATCHED", "SESSION_INVALID")))
             or ("CONFIG_REJECTED" in seen and (result.ok or len(seen) > 1))
         ):
@@ -867,8 +918,8 @@ def execute(
         if result.returncode > 0 and "CONFIG_REJECTED" in exact_unique:
             raise VerificationError(f"OpenOCD rejected the target configuration before init: {result.tail()}")
         if result.ok:
-            # OpenOCD can still report a transition while polling at the
-            # completion echo or shutdown. Any emission invalidates, even repeats.
+            # Shutdown can still report a transition after completion.
+            # Any emission invalidates the session, even repeats.
             if "SESSION_INVALID" in seen:
                 raise IndeterminateHardwareError(
                     "OpenOCD reported a power, reset, or target-selection transition; target state is indeterminate"
@@ -878,9 +929,10 @@ def execute(
                     "OpenOCD did not confirm target operation completion; "
                     f"target state is indeterminate: {result.tail()}"
                 )
-            if commands and ("DISPATCHED" not in exact_unique or dispatch_after_completion):
+            if commands and ("DISPATCHED" not in exact_unique or not ordered_stdout):
                 raise IndeterminateHardwareError(
-                    "OpenOCD did not confirm target dispatch; target state is indeterminate: "
+                    "OpenOCD did not confirm target dispatch before completion on stdout; "
+                    "target state is indeterminate: "
                     f"{result.tail()}"
                 )
     return OpenOcdExecution(result=result, argv=result.argv, config_text=text)
@@ -1035,7 +1087,7 @@ def dump_memory(
         stdout, stderr = execution.result.stdout, execution.result.stderr
         try:
             digest, verified_stat = temporary.sha256(length_bytes)
-            receipt = publish_dump_files(
+            receipt = publish_artifact_files(
                 dumps, (name, temporary, verified_stat), reserved_name=verification_record_path(output).name,
             )
         except (OSError, WorkspaceViolation) as exc:

@@ -21,12 +21,13 @@
 
   let infoOpen = $state(false);
   let copiedUrl = $state(false);
+  let copyTimer: number | null = null;
   let infoTriggerEl = $state<HTMLButtonElement | null>(null);
   let infoCloseEl = $state<HTMLButtonElement | null>(null);
   let hadInfoOpen = false;
 
   $effect(() => {
-    if (bench.railOverlayOpen && infoOpen) {
+    if ((bench.railOverlayOpen || bench.paletteOpen) && infoOpen) {
       infoOpen = false;
       return;
     }
@@ -41,6 +42,12 @@
     }
   });
 
+  $effect(() => () => {
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+  });
   const mcpUrl = $derived.by(() => {
     if (typeof window === 'undefined') return 'http://127.0.0.1:8745/mcp';
     return `${window.location.origin}/mcp`;
@@ -60,7 +67,7 @@
 
   const safetyTone = $derived.by(() => {
     if (mode === 'observer') return 'amber';
-    if (mode !== 'bridge') return '';
+    if (mode !== 'bridge' || !inv) return '';
     if (writesArmed && bench.auditState === 'blocked') return 'crimson';
     if (writesArmed) return 'amber';
     return 'emerald';
@@ -69,12 +76,16 @@
   async function copyMcpUrl(): Promise<void> {
     if (await copyText(mcpUrl)) {
       copiedUrl = true;
-      setTimeout(() => (copiedUrl = false), 1500);
+      if (copyTimer !== null) clearTimeout(copyTimer);
+      copyTimer = window.setTimeout(() => {
+        copiedUrl = false;
+        copyTimer = null;
+      }, 1500);
     }
   }
 
   function onWindowKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Escape' && infoOpen) {
+    if (e.key === 'Escape' && !e.defaultPrevented && !bench.paletteOpen && infoOpen) {
       infoOpen = false;
     }
   }

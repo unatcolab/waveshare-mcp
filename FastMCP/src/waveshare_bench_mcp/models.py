@@ -248,7 +248,7 @@ class UdsDidSweepResult(BaseModel):
     rx_ids: list[str]
     service_id: str = "0x22"
     dids_requested: int
-    dids_attempted: int
+    dids_attempted: int = Field(description="DID requests submitted or possibly submitted to the adapter.")
     positive_count: int
     nrc_count: int
     timeout_count: int

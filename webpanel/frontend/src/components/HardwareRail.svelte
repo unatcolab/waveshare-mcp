@@ -1,6 +1,7 @@
 <script lang="ts">
   import { copyText, formatTime } from '../lib/api';
   import {
+    isDisplayError,
     matchDeviceActiveCue,
     narrateActivity,
     narrateOperation,
@@ -38,9 +39,14 @@
     });
   });
 
-  let copiedHint = $state(false);
+  let copiedCanKey = $state<string | null>(null);
+  let copyCanTimer: number | null = null;
   let closeRailButton = $state<HTMLButtonElement>();
   let wasOverlayOpen = false;
+
+  function deviceKey(dev: HardwareDevice, idx: number): string {
+    return `${dev.device_class}:${dev.alias}:${dev.serial_port || ''}:${dev.usb_location || ''}:${idx}`;
+  }
 
   $effect(() => {
     const overlayOpen = bench.railOverlayOpen;
@@ -53,6 +59,12 @@
     }
   });
 
+  $effect(() => () => {
+    if (copyCanTimer !== null) {
+      clearTimeout(copyCanTimer);
+      copyCanTimer = null;
+    }
+  });
   function dismissOverlay(): void {
     if (bench.railOverlayOpen) bench.railCollapsed = true;
   }
@@ -75,25 +87,32 @@
       bench.preferredUartAlias = dev.alias;
       bench.activeTab = 'uart';
     } else if (dev.device_class === 'can') {
-      bench.activeTab = 'can';
+      bench.openCanForDevice(dev.alias);
     } else if (dev.device_class === 'ch347') {
-      bench.activeTab = dev.jtag_available && !dev.spi_available ? 'jtag' : 'spi';
+      if (!dev.spi_available && !dev.jtag_available && dev.uart_available) {
+        bench.activeTab = 'uart';
+      } else {
+        bench.activeTab = dev.jtag_available && !dev.spi_available ? 'jtag' : 'spi';
+      }
     } else {
       return;
     }
     dismissOverlay();
   }
 
-  async function copyCanYaml(dev: HardwareDevice): Promise<void> {
-    const loc = dev.usb_location || '1-2.3';
+  async function copyCanGuidance(dev: HardwareDevice, key: string): Promise<void> {
     const snippet = [
-      '- alias: waveshare_can_a',
-      `  usb_location: "${loc}"`,
-      '  silent_mode_code: 1  # verify 1 vs 2 off live bus first',
+      `# Edit the existing ${JSON.stringify(dev.alias)} entry in devices.yaml.`,
+      '# Set serial_number or usb_location to the value observed for this adapter.',
+      '# Set silent_mode_code only after verifying silent mode for its firmware off the live bus.',
     ].join('\n');
     if (await copyText(snippet)) {
-      copiedHint = true;
-      setTimeout(() => (copiedHint = false), 1600);
+      copiedCanKey = key;
+      if (copyCanTimer !== null) clearTimeout(copyCanTimer);
+      copyCanTimer = window.setTimeout(() => {
+        copiedCanKey = null;
+        copyCanTimer = null;
+      }, 1600);
     }
   }
 </script>
@@ -145,13 +164,13 @@
       {:else if isManualTab}
         <!-- Compact hardware rows while working on manual tabs -->
         <div class="compact-list">
-          {#each [...ch347Usb, ...uartDevs, ...canDevs, ...flipperDevs] as dev (dev.alias + (dev.serial_port || dev.usb_location || ''))}
+          {#each [...ch347Usb, ...uartDevs, ...canDevs, ...flipperDevs] as dev, idx (deviceKey(dev, idx))}
             {@const cue = matchDeviceActiveCue(dev, bench.activeOps, bench.wchLocked, bench.status?.workspace_dir)}
             <button
               class="compact-dev"
               class:live-active={Boolean(cue)}
               class:muted-card={dev.device_class === 'flipper'}
-              onclick={() => (cue ? bench.jumpToLiveOp(cue.opId) : openDeviceTab(dev))}
+              onclick={() => (cue ? openLive(cue.opId) : openDeviceTab(dev))}
               title={cue ? cue.headline : `${dev.alias} · ${dev.serial_port || dev.status}`}
             >
               <span class="dot {cue ? cue.tone || 'cyan' : statusTone(dev.status)} {cue ? 'pulse' : ''}"></span>
@@ -171,7 +190,7 @@
         </div>
       {:else}
         <!-- Full hardware cards with live signal-path highlighting when on Live Feed -->
-        {#each ch347Usb as dev (dev.alias + (dev.usb_location || ''))}
+        {#each ch347Usb as dev, idx (deviceKey(dev, idx))}
           {@const cue = matchDeviceActiveCue(dev, bench.activeOps, bench.wchLocked, bench.status?.workspace_dir)}
           <div class="dev-card" class:live-active={Boolean(cue)}>
             <button type="button" class="dev-card-hit" onclick={() => openDeviceTab(dev)}>
@@ -200,7 +219,7 @@
               <button
                 type="button"
                 class="cue-banner"
-                onclick={() => bench.jumpToLiveOp(cue.opId)}
+                onclick={() => openLive(cue.opId)}
               >
                 {cue.headline}
               </button>
@@ -208,7 +227,7 @@
           </div>
         {/each}
 
-        {#each uartDevs as dev (dev.alias + (dev.serial_port || ''))}
+        {#each uartDevs as dev, idx (deviceKey(dev, idx))}
           {@const cue = matchDeviceActiveCue(dev, bench.activeOps, bench.wchLocked, bench.status?.workspace_dir)}
           <div class="dev-card" class:live-active={Boolean(cue)}>
             <button type="button" class="dev-card-hit" onclick={() => openDeviceTab(dev)}>
@@ -235,7 +254,7 @@
               <button
                 type="button"
                 class="cue-banner"
-                onclick={() => bench.jumpToLiveOp(cue.opId)}
+                onclick={() => openLive(cue.opId)}
               >
                 {cue.headline}
               </button>
@@ -243,7 +262,8 @@
           </div>
         {/each}
 
-        {#each canDevs as dev (dev.alias + (dev.serial_port || ''))}
+        {#each canDevs as dev, idx (deviceKey(dev, idx))}
+          {@const devKey = deviceKey(dev, idx)}
           {@const cue = matchDeviceActiveCue(dev, bench.activeOps, bench.wchLocked, bench.status?.workspace_dir)}
           <div class="dev-card" class:live-active={Boolean(cue)}>
             <button type="button" class="dev-card-hit" onclick={() => openDeviceTab(dev)}>
@@ -267,7 +287,7 @@
               <button
                 type="button"
                 class="cue-banner"
-                onclick={() => bench.jumpToLiveOp(cue.opId)}
+                onclick={() => openLive(cue.opId)}
               >
                 {cue.headline}
               </button>
@@ -278,16 +298,16 @@
                 <button
                   type="button"
                   class="tiny-btn"
-                  onclick={() => void copyCanYaml(dev)}
+                  onclick={() => void copyCanGuidance(dev, devKey)}
                 >
-                  {copiedHint ? 'Copied' : 'Copy YAML'}
+                  {copiedCanKey === devKey ? 'Copied' : 'Copy setup guidance'}
                 </button>
               </div>
             {/if}
           </div>
         {/each}
 
-        {#each flipperDevs as dev (dev.alias + (dev.usb_location || ''))}
+        {#each flipperDevs as dev, idx (deviceKey(dev, idx))}
           <div class="dev-card muted-card">
             <div class="dev-top">
               <span class="dot {statusTone(dev.status)}"></span>
@@ -345,14 +365,15 @@
                   <span class="phase-sub mono">{item.info.episodeSubtitle}</span>
                 </div>
               {/if}
+              {@const entryErr = isDisplayError(item.entry)}
               <button
                 class="story-row"
-                class:err-row={!item.entry.ok}
+                class:err-row={entryErr}
                 onclick={() => openLive(item.entry.op_id)}
                 title={`${item.entry.tool} — click to open full verbose evidence`}
               >
                 <div class="story-row-top">
-                  <span class="dot {item.entry.ok ? 'emerald' : 'crimson'}"></span>
+                  <span class="dot {entryErr ? 'crimson' : 'emerald'}"></span>
                   <span class="story-actor {item.entry.source === 'mcp-client' ? 'c-violet' : 'c-cyan'}">
                     {item.entry.source === 'mcp-client' ? 'Agent' : item.entry.source === 'web-ui' ? 'Manual' : 'Sys'}
                   </span>

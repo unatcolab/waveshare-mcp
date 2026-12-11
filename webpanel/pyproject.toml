@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hardware-decomp-web-panel"
-version = "0.1.0"
+version = "0.1.1"
 description = "Slim dark-mode hybrid web panel and MCP proxy for waveshare-bench-mcp"
 requires-python = ">=3.11"
 dependencies = [

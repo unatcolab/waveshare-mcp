@@ -18,9 +18,10 @@ import os
 import re
 import stat
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from itertools import islice
@@ -48,6 +49,9 @@ _LEDGER_NAME = "write_audit.jsonl"
 _HISTORY_CHANGED = "Audit history changed on disk; writes are blocked."
 _MARKER_CHANGED = "An outstanding audit marker changed on disk; writes are blocked."
 _MarkerStamp = tuple[int, int, int, int]
+_MarkerDirectoryStamp = tuple[int, int, int]
+# Do not cache a listing sampled within a coarse filesystem timestamp tick.
+_MARKER_DIRECTORY_SETTLE_NS = 50_000_000
 # Includes the terminating LF. Use the same byte limit for replay and append.
 _MAX_RECORD_BYTES = 1024 * 1024
 _JSON_INTEGER_LIMIT = 10**JSON_INTEGER_DIGITS
@@ -127,11 +131,15 @@ def observe_serial_write_count(ser: object, accepted_bytes: int) -> None:
         _serial_write_observation.set((ser, accepted_bytes))
 
 
-def record_serial_write(ser: object, payload: bytes, *, operation: str) -> Any:
-    """Return the host write result without logging the payload or exception text."""
+def record_serial_write(
+    ser: object, payload: bytes, *, operation: str, deadline: float | None = None,
+) -> Any:
+    """Observe a host write, preserving any absolute deadline for its submission."""
     records = _invocations.get()
     if records is None:
-        return ser.write(payload)  # type: ignore[attr-defined]
+        if deadline is None:
+            return ser.write(payload)  # type: ignore[attr-defined]
+        return ser.write(payload, deadline=deadline)  # type: ignore[attr-defined]
     event: _SerialWrite = {
         "kind": "serial_write",
         "operation": operation,
@@ -143,7 +151,10 @@ def record_serial_write(ser: object, payload: bytes, *, operation: str) -> Any:
     records.append(event)
     token = _serial_write_observation.set((ser, None))
     try:
-        written = ser.write(payload)  # type: ignore[attr-defined]
+        if deadline is None:
+            written = ser.write(payload)  # type: ignore[attr-defined]
+        else:
+            written = ser.write(payload, deadline=deadline)  # type: ignore[attr-defined]
     except BaseException as exc:
         event["error_type"] = type(exc).__name__
         observation = _serial_write_observation.get()
@@ -192,6 +203,7 @@ class AuditLog:
         self.directory = settings.audit_dir
         self.path = self.directory / _LEDGER_NAME
         self._lock = threading.RLock()
+        self._workspace_fd: int | None = None
         self._fd: int | None = None
         self._expected_ledger_stamp: tuple[int, int, int] | None = None
         self._directory_fd: int | None = None
@@ -199,7 +211,9 @@ class AuditLog:
         self._audit_failure: str | None = None
         self._marker_changed = False
         self._outstanding: dict[str, _MarkerStamp] = {}
+        self._verified_marker_directory: _MarkerDirectoryStamp | None = None
         self._latched: set[str] = set()
+        self._startup_clearance = settings.resolve_indeterminate
         if open_now:
             self.open()
 
@@ -215,7 +229,7 @@ class AuditLog:
             if self._fd is None or self._directory_fd is None:
                 return "closed"
             try:
-                self._require_current_ledger()
+                self._require_admission_locked()
             except IndeterminateAuditError:
                 return "latched"
             return "ready"
@@ -229,11 +243,10 @@ class AuditLog:
     def dispatch(self, audit_id: str) -> Iterator[None]:
         """Validate the ledger and marker, then guard only the in-memory dispatch commit."""
         with self._lock:
-            self._require_admission_locked()
-            self._require_outstanding(audit_id)
+            self._require_admission_locked(audit_id)
             yield
 
-    def _require_admission_locked(self) -> None:
+    def _require_admission_locked(self, audit_id: str | None = None) -> None:
         if self._audit_failure is not None:
             raise IndeterminateAuditError(self._audit_failure)
         if self._marker_changed:
@@ -241,6 +254,7 @@ class AuditLog:
         if self._blocked_reason is not None:
             raise IndeterminateAuditError(self._blocked_reason)
         self._require_current_ledger()
+        self._require_current_markers(audit_id)
 
     def _require_current_ledger(self) -> None:
         """Refuse edited, detached or substituted audit history without following it."""
@@ -263,16 +277,13 @@ class AuditLog:
         return metadata
 
     def close(self) -> None:
-        with self._lock:
+        with self._lock, ExitStack() as descriptors:
             self._expected_ledger_stamp = None
-            try:
-                if self._fd is not None:
-                    fd, self._fd = self._fd, None
-                    os.close(fd)
-            finally:
-                if self._directory_fd is not None:
-                    fd, self._directory_fd = self._directory_fd, None
-                    os.close(fd)
+            self._verified_marker_directory = None
+            for fd in (self._workspace_fd, self._directory_fd, self._fd):
+                if fd is not None:
+                    descriptors.callback(os.close, fd)
+            self._workspace_fd = self._directory_fd = self._fd = None
 
     def latched(self, audit_id: str, *, tool: str, capability: str, reason: str) -> None:
         """Durably latch an operation by UUIDv4; use ``latch()`` without an operation ID."""
@@ -310,32 +321,33 @@ class AuditLog:
 
     def _open(self) -> None:
         try:
-            workspace_fd = open_private_directory(self.settings.workspace, create=True)
+            workspace_fd = self._workspace_fd = open_private_directory(self.settings.workspace, create=True)
+            # Keep ownership on the workspace inode, even if the audit name is replaced.
+            self._lock_owner(workspace_fd, "workspace lease")
+            directory_fd = self._directory_fd = open_private_directory(
+                self.directory.name, parent_fd=workspace_fd, create=True
+            )
             try:
-                directory_fd = open_private_directory(self.directory.name, parent_fd=workspace_fd, create=True)
-                self._directory_fd = directory_fd
-                try:
-                    fd = open_private_state_file_fd(_LEDGER_NAME, dir_fd=directory_fd, append=True)
-                except WorkspaceViolation as exc:
-                    raise StartupError(
-                        f"audit log {self.path} must be a singly linked, server-owned regular file"
-                    ) from exc
-                self._fd = fd
-                directory = PinnedDirectory(self.directory, directory_fd, private_parent=True)
-                self._lock_ledger(fd)
-                try:
-                    directory.require_current()
-                    metadata = directory.require_entry(_LEDGER_NAME, fd)
-                    if not _is_owned_regular_file(metadata):
-                        raise WorkspaceViolation("audit ledger is no longer an owned, singly linked regular file")
-                except (OSError, WorkspaceViolation) as exc:
-                    raise StartupError(f"audit history {self.path} changed before startup replay") from exc
-                if stat.S_IMODE(metadata.st_mode) != 0o600:
-                    os.fchmod(fd, 0o600)
-                os.fsync(directory_fd)
-                os.fsync(workspace_fd)
-            finally:
-                os.close(workspace_fd)
+                fd = self._fd = open_private_state_file_fd(_LEDGER_NAME, dir_fd=directory_fd, append=True)
+            except WorkspaceViolation as exc:
+                raise StartupError(
+                    f"audit log {self.path} must be a singly linked, server-owned regular file"
+                ) from exc
+            directory = PinnedDirectory(self.directory, directory_fd, private_parent=True)
+            self._lock_owner(fd, "ledger lease")
+            try:
+                directory.require_current()
+                metadata = directory.require_entry(_LEDGER_NAME, fd)
+                if not _is_owned_regular_file(metadata):
+                    raise WorkspaceViolation("audit ledger is no longer an owned, singly linked regular file")
+            except (OSError, WorkspaceViolation) as exc:
+                raise StartupError(f"audit history {self.path} changed before startup replay") from exc
+            if stat.S_IMODE(metadata.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
+            os.fsync(directory_fd)
+            os.fsync(workspace_fd)
+            marker_directory = _marker_directory_stamp(directory_fd)
+            cache_markers = _marker_directory_settled(marker_directory)
             try:
                 stamp = _ledger_stamp(os.fstat(fd))
                 unresolved, latched = self._replay(fd)
@@ -345,6 +357,14 @@ class AuditLog:
             except (WorkspaceViolation, IndeterminateAuditError) as exc:
                 self._audit_failure = _HISTORY_CHANGED
                 raise StartupError(f"audit history {self.path} changed during startup replay") from exc
+            if _marker_directory_stamp(directory_fd) != marker_directory:
+                self._marker_changed = True
+                raise StartupError(f"audit marker directory {self.directory} changed during startup replay")
+            if cache_markers:
+                self._verified_marker_directory = marker_directory
+            # Clearance is a startup acknowledgement, not a standing policy
+            # for later transport lifespans. Consume it even for a clean replay.
+            clear_at_startup, self._startup_clearance = self._startup_clearance, False
             self._latched = set(latched)
             self._blocked_reason = None
             if self.blocked or not (unresolved or latched or self._outstanding):
@@ -354,7 +374,7 @@ class AuditLog:
             ledger_count = len(unresolved)
             for audit_id in sorted(key for key in self._outstanding if key not in unresolved):
                 unresolved[audit_id] = None
-            if self.settings.resolve_indeterminate:
+            if clear_at_startup:
                 # A single acknowledgement per ID in this replay, regardless
                 # of whether it appears in the ledger, marker files or both.
                 for audit_id in unresolved:
@@ -374,6 +394,7 @@ class AuditLog:
                     )
                     self._require_current_ledger()
                     self._clear_synced_outstanding(audit_id, tool="unknown", capability="unknown")
+                self._require_current_markers()
                 self._latched.clear()
                 return
             if latched:
@@ -404,12 +425,12 @@ class AuditLog:
             self.close()
             raise
 
-    def _lock_ledger(self, fd: int) -> None:
+    def _lock_owner(self, fd: int, lease: str) -> None:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise StartupError(
-                f"another bench process holds the audit log {self.path}; "
+                f"another bench process holds the audit log {lease} for {self.path}; "
                 "one writer is allowed per workspace"
             ) from exc
 
@@ -484,6 +505,33 @@ class AuditLog:
         if self._directory_fd is None:
             raise StartupError("audit log is not open")
         return self._directory_fd
+
+    def _require_current_markers(self, audit_id: str | None = None) -> None:
+        """Refuse new I/O when the marker set differs from replay and our own durable updates."""
+        directory_fd = self._require_directory_fd()
+        try:
+            if audit_id is not None and audit_id not in self._outstanding:
+                raise WorkspaceViolation("outstanding audit marker was not recorded")
+            stamp = _marker_directory_stamp(directory_fd)
+            if stamp == self._verified_marker_directory:
+                # In-place edits do not affect directory metadata.
+                for known_id in self._outstanding:
+                    self._require_outstanding(known_id)
+                if not self._outstanding:
+                    return
+                after = _marker_directory_stamp(directory_fd)
+                if after == stamp:
+                    return
+                stamp = after
+            cacheable = _marker_directory_settled(stamp)
+            if self._read_outstanding(directory_fd) != self._outstanding or (
+                _marker_directory_stamp(directory_fd) != stamp
+            ):
+                raise WorkspaceViolation("outstanding audit marker set differs from the verified set")
+            self._verified_marker_directory = stamp if cacheable else None
+        except (OSError, StartupError, WorkspaceViolation) as exc:
+            self._marker_changed = True
+            raise IndeterminateAuditError(_MARKER_CHANGED) from exc
 
     def _mark_outstanding(self, audit_id: str) -> None:
         directory_fd = self._require_directory_fd()
@@ -917,6 +965,15 @@ def _join_failure_notes(notes: Sequence[str]) -> str | None:
 
 def _is_owned_regular_file(metadata: os.stat_result) -> bool:
     return stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid() and metadata.st_nlink == 1
+
+
+def _marker_directory_stamp(fd: int) -> _MarkerDirectoryStamp:
+    metadata = os.fstat(fd)
+    return metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns
+
+
+def _marker_directory_settled(stamp: _MarkerDirectoryStamp) -> bool:
+    return time.time_ns() - max(stamp[1], stamp[2]) >= _MARKER_DIRECTORY_SETTLE_NS
 
 
 def _marker_stamp(metadata: os.stat_result) -> _MarkerStamp:

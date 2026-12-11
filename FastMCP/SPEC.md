@@ -152,11 +152,13 @@ Consequences the spec depends on:
 3. **Write audit log (fail closed, durable):**
    - Records go to a server-owned `HWBENCH_WORKSPACE/.audit/` directory (0700).
      Create the 0600 ledger exclusively or verify and pin the existing regular
-     file before opening it for append. Hold an exclusive non-blocking `flock`
-     and refuse startup if the published directory or file no longer matches
-     what was locked. The stdio lifespan replays the ledger on a bounded
-     worker before serving and holds it until all in-flight handlers finish.
-     An embedded caller supplying its own context owns that context's ledger.
+     file before opening it for append. Acquire an exclusive non-blocking `flock`
+     on the workspace directory before opening the audit ledger and separately
+     lock the ledger itself. Refuse startup if the published directory or file
+     no longer matches what was opened. Stdio replays on a bounded worker and
+     holds both locks until all in-flight handlers finish. An embedded caller
+     supplying its own context owns that context's ledger. Startup clearance
+     applies to the first verified replay per server, not to transport reopens.
      Never use a caller-chosen path. One JSON object per line: `ts`
      (UTC ISO-8601), `audit_id` (canonical lowercase UUIDv4), `phase`
      (`started`/`completed`/`failed`/`denied`/`latched`/`operator_cleared`), `tool`, `capability`,
@@ -200,10 +202,12 @@ Consequences the spec depends on:
      First dispatch requires the same durable outstanding marker created for
      that audit ID. The marker basename embeds the same canonical UUIDv4.
      Markers are empty, singly linked, server-owned 0600 regular files.
-     Startup refuses malformed IDs and markers without changing them,
-     even during operator clearance. A missing or substituted marker blocks
-     new writes; never remove a detected replacement as if it were the
-     transaction's marker.
+     Startup refuses malformed IDs and markers, and refuses a changing marker
+     directory during replay. Admission rechecks the full outstanding set
+     against replay and durable updates by the owner. Unexpected, missing,
+     edited, or substituted markers block new writes; never remove a detected
+     replacement as if it were the transaction's marker. A new marker during
+     clearance requires a separate inspection and acknowledgement.
      If the marker fails validation before the terminal append, preserve
      any observed backend trace on the unchanged ledger as a `latched`
      record, not a terminal. The original `started` stays unresolved.
@@ -254,18 +258,20 @@ Consequences the spec depends on:
      Both pipe EOFs and pidfd readiness must be observed before the deadline;
      a single status-consuming wait on that fd then confirms normal completion.
      On timeout or output overflow, signal the process group before reaping
-     its leader. The TERM grace period waits on the pidfd, and escalation
-     requires a fresh non-reaping ownership check.
+     its leader. During TERM grace for either case, drain both pipes while
+     waiting on the pidfd and discard bytes beyond the shared quota so a
+     blocked diagnostic writer can still finish cleanup. Escalation requires
+     a fresh non-reaping ownership check.
      Reap through the original pidfd when available. If the leader's exit
      status cannot be collected, report an unknown result and do not record
      a successful exit, even if both output streams closed on time.
      After timeout cleanup, capture only bytes immediately readable within
      the remaining quota and five-second diagnostic budget. Do not wait for
      EOF from a surviving idle writer.
-     If this diagnostic drain exceeds the remaining quota or hits a pipe
-     error, retain the bounded diagnostics, annotate the loss, and return
-     the confirmed timeout. Before timeout cleanup, exceeding the output
-     quota or failing to read a pipe makes the backend outcome unknown.
+     If timeout diagnostics exceed the quota or hit a pipe error, retain the
+     bounded capture, annotate the loss, and return the confirmed timeout.
+     Before timeout, exceeding the quota or failing to read a pipe makes the
+     backend outcome unknown.
      If recovery also fails, include that detail in the reported error;
      the original failure remains its cause.
    - Never pass raw user/LLM CLI flags to subprocesses. Validate `target_cfg`
@@ -297,10 +303,10 @@ Consequences the spec depends on:
      and no evidence of dispatch, completion, or session invalidation.
      Flush the dispatch checkpoint before target-specific live setup and
      `init`. Live success requires exact, unique dispatch and completion
-     receipts from the same run, with no rejection or invalidation.
-     Only a complete, matching run nonce identifies a receipt for that run.
-     Dispatch must precede completion if both appear in one stream; no
-     relative order is inferred between stdout and stderr.
+     receipts from the same run, in that order on stdout. Both are flushed.
+     A rejection, invalidation, or receipt from a different phase of the
+     protocol fails the live run. Both streams are checked for contradictory
+     same-run receipts; split streams cannot prove dispatch order.
      After sourcing the profile, restore adapter binding, disabled
      GDB/Telnet/Tcl ports and bounded speed. Use the qualified configuration
      and verify the request binding.
@@ -308,7 +314,11 @@ Consequences the spec depends on:
      for qualification. Before the live session, verify its metadata and
      execute the pinned descriptor so later pathname replacement cannot
      redirect the launch.
-     This does not freeze in-place changes, scripts, or runtime libraries.
+     Verify the selected target script's file generation and scripts-root
+     identity across qualification and at the live launch and result boundaries.
+     A change before live launch refuses the operation; drift during execution
+     leaves the target state indeterminate. This does not freeze installed files
+     or attest transitive includes and runtime libraries.
      For Nix OpenOCD, require a successful `nix-store --query --requisites`
      response containing the selected package, at most 1,024 records, and at
      most 256 KiB of stdout. Expose only the closure's `lib` and `lib64`
@@ -399,12 +409,14 @@ Consequences the spec depends on:
      descriptor, including ownership, mode 0700, and safe ancestors. SPI/JTAG
      dump access also requires an existing private `dumps/` directory. Missing
      directories and permission drift are not repaired by an operation.
-     Before returning an ancillary log path, verify the flushed file's entry,
-     byte size, owner, mode 0600 and single link in the pinned workspace.
+     Stage ancillary capture and transmit logs privately, verify their staged
+     bytes against the expected SHA-256 digest, publish by exclusive durable
+     link, and recheck the published entry, byte size, owner, mode 0600, and
+     single link in the pinned workspace before returning a log path.
      Detected log drift after a drained transmission does not authorize a
      resend. An uncertain submission or failed CAN silent restore still
-     takes precedence. This is not protection against same-size in-place
-     tampering or edits made after verification.
+     takes precedence. Verification catches drift before publication, not edits
+     made after verification returns.
    - Open inbound images and DBCs through no-follow directory descriptors.
      Check the opened inode is regular and read the same descriptor; do not
      validate a pathname and reopen it. Never follow an input symlink.
@@ -584,16 +596,21 @@ the additional unconfirmed CAN transmit opt-in. All tools return Pydantic types.
   - `stopbits: Literal[1, 2] = 1`
   - `encoding_preview: Literal["utf8", "hex"] = "utf8"`
   - `idle_timeout_sec: float | None = None` (`0.05..10.0`; armed only after the first received byte)
-  - `stop_on_regex: str | None = None` (≤ 256 UTF-8 chars; linear-safe AST validated against ReDoS; matched against an overlapping trailing byte window)
+  - `stop_on_regex: str | None = None` (≤ 256 ASCII chars; AST validated against ReDoS; matched against an overlapping trailing window of up to 8 KiB)
 - **Behavior:** Resolve a UART endpoint; CAN and Flipper ports are refused.
   An incomplete tty census cannot establish alias uniqueness, including for
   indexed aliases. An exact observed UART path still requires a pinned endpoint.
   Capture without transmitting, for up to `duration_sec`, `idle_timeout_sec` (after
   first byte), `stop_on_regex` match, or 32 MiB, saving retained bytes to
   `workspace/serial_<tag>.bin` and a separate preview log.
+  After the first byte, whichever time limit expires first determines the
+  stop reason. The overall duration wins a tie. Reaching the capture byte
+  cap takes precedence over a regex match in that read.
   Retain read chunks without joining the full capture, and use a bounded byte
-  prefix to render the preview. Verify both files in the same pinned workspace
-  before returning.
+  prefix for the preview. Stage and verify each file before publishing its
+  final name without overwriting. A failed preview leaves the completed raw
+  capture available. Recheck both artifacts in the pinned workspace before
+  returning their paths.
   Render at most 4096 preview characters. Opening may toggle DTR/RTS.
 - **Returns (`SerialCaptureResult`):**
   - `port`, `baudrate`, `bytes_captured`, `raw_path`, `workspace_rel_path`, `preview_log_path`,
@@ -658,9 +675,17 @@ the additional unconfirmed CAN transmit opt-in. All tools return Pydantic types.
     length match. CAN FD definitions and missing or failed decodes yield
     `null` for the frame's decoded preview. Non-finite signals and integers
     outside finite binary64 magnitude yield `null` for that signal only.
+    Other integers outside the JavaScript safe integer range are returned as
+    exact decimal strings so JSON readers cannot round wide signals.
     Reuse decodes of identical preview frames within one capture. The raw
     log is unchanged.
   - Writes up to 200,000 captured frames as `.jsonl` into `HWBENCH_WORKSPACE`.
+    Publishes the final log name without overwriting only after capture, preview
+    generation and verification of the staged log bytes all succeed.
+    Log and preview timestamps are Unix seconds anchored once at capture
+    start and advanced by the monotonic host clock. Frames emitted by one
+    serial read share a timestamp. Rate and period summaries estimate host
+    receipt across that span; they are not on-bus inter-frame measurements.
     Both the log and preview report `dlc` from the adapter framing. A remote
     frame has an empty data payload but may request a nonzero data length.
     Report at most 512 distinct IDs in first-seen order, treating standard
@@ -768,7 +793,7 @@ Their docstrings MUST state the required environment variable, e.g.
   - `append_newline: bool = False` (appends `\r\n` for `utf8` only)
   - `read_back_sec: float = 0.0` (clamped `0.0..60.0`; capture window after host queue drain)
   - `idle_timeout_sec: float | None = None` (`0.05..10.0`; requires `read_back_sec > 0`, armed after first byte)
-  - `stop_on_regex: str | None = None` (≤ 256 chars; requires `read_back_sec > 0`, ReDoS-safe AST checked)
+  - `stop_on_regex: str | None = None` (≤ 256 ASCII chars; requires `read_back_sec > 0`, ReDoS-safe AST checked)
 - **Behavior:** After checking write admission, validate the payload (≤4096
   bytes) and any stop conditions before UART discovery. Hex accepts digits, ASCII spaces and LF
   only, with an even digit count. Require a verified UART endpoint and
@@ -777,11 +802,17 @@ Their docstrings MUST state the required environment variable, e.g.
   Use the actual start, data, parity and stop bits to estimate wire time.
   Bound each host-queue poll sleep by the remaining drain deadline. An empty
   queue observation at or after the deadline does not confirm drain.
+  An empty queue does not confirm drain if the selected USB tty disconnects
+  or is replaced during the queue check.
   Host queue drain does not prove that the last bit left the wire or that the
   receiver acted. Readback can mix earlier buffered or local-echo bytes and
   genuine responses. Retain up to 256 KiB raw bytes in `serial_tx_<tag>.bin`
   (when `read_back_sec > 0`) and render at most 4096 preview characters.
+  Verify staged readback bytes before publishing the final file. A publication
+  failure after host drain is a post-transmit error, not permission to retry.
   A readback window expiring is not evidence of completeness.
+  Readback uses the same deadline and regex rules as `capture_serial`, but
+  reports `byte_limit` only if it observes a byte beyond 256 KiB.
 - **Returns (`SerialWriteResult`):** `bytes_written`, `payload_sha256`,
   `read_back_bytes`, `read_back_preview`, `read_back_notice | None`,
   `read_back_sha256 | None` (retained raw bytes), `log_path | None`,
@@ -812,18 +843,32 @@ Their docstrings MUST state the required environment variable, e.g.
     return the identity error without issuing a restore. `adapter_restored_silent`
     only means the command drained at the host. A restore failure latches the ledger.
   - Holds the adapter lock from configuration through the restore; a concurrent capture or TX cannot change mode underneath it.
-  - Writes a `.jsonl` transmit log into `HWBENCH_WORKSPACE`.
+  - Stages and verifies the `.jsonl` transmit log before exclusive publication.
+    The audit records its path only if publication succeeded.
   - Reports frames **submitted to the adapter**, never "frames on the bus": without loopback or a second node there is no bus-level acknowledgement, and the result must not imply one.
 - **Returns (`CanWriteResult`):** `bitrate`, `frames_submitted`, `frames_acked_by_adapter: int | None`, `log_path`, `adapter_restored_silent: bool`, `mode_confirmed: bool`, `audit_id`
 
 ### Tool 9b: `uds_request` (capability `can_tx` + `HWBENCH_ALLOW_UNCONFIRMED_CAN_TX=1`)
 - **Parameters:** `service_id`, `data_hex`, `tx_id`, `rx_id`, `extended`, `can_bitrate`, `device_alias_or_port`, `frame_mode`, `timeout_sec`, `padding_byte`, `max_response_pending`.
 - **Behavior:** Enforces physical addressing for multi-frame ISO-TP (`>7` bytes refused on functional `0x7DF`), flushes stale pre-arm RX bytes, arms normal mode with auto-retransmit disabled, runs bounded single UDS/ISO-TP exchange (`0x78 ResponsePending` bounded), writes `.jsonl` transcript, and unconditionally restores silent mode (`CanRestoreFailedError` latches audit).
+  The exchange deadline bounds serial frame submission as well as response
+  waits. Silent-mode restoration has a separate budget.
+  The transcript is verified before publication; a storage failure does not
+  invalidate an observed final response or change the restore outcome.
 - **Returns (`UdsRequestResult`):** `tx_id`, `rx_id`, `service_id`, `positive_response`, `nrc_code`, `nrc_name`, `payload_hex`, `frames_tx`, `frames_rx`, `host_submission_complete`, `adapter_restored_silent`, `log_path`, `transcript_truncated`, `audit_id`.
 
 ### Tool 9c: `uds_sweep_dids` (capability `can_tx` + `HWBENCH_ALLOW_UNCONFIRMED_CAN_TX=1`)
 - **Parameters:** `dids` (1..32 hex DIDs) or `start_did` + `end_did` (inclusive range ≤ 32 DIDs), `tx_id`, `rx_id`, `extended`, `can_bitrate`, `device_alias_or_port`, `frame_mode`, `timeout_sec` (`0.1..5.0`), `inter_request_gap_ms` (`10..1000`), `padding_byte`, `max_response_pending`.
-- **Behavior:** Strictly allowlisted to read-only `0x22 ReadDataByIdentifier`. Holds one normal-mode session across the sweep, flushes stale RX/NRC frames before each subsequent DID, filters ISO-TP First Frames by expected DID before sending Flow Control, aborts early on ECU throttle/lockout NRCs (`0x21`, `0x36`, `0x37`), logs `uds_sweep_*.jsonl`, records `log_path`/`timeout_count`/`abort_reason`/`transcript_truncated` in the write audit, and unconditionally restores silent mode (`CanRestoreFailedError` latches audit).
+- **Behavior:** Strictly allowlisted to read-only `0x22 ReadDataByIdentifier`. Holds one normal-mode session across the sweep, discards queued RX frames and partial adapter frames before each subsequent DID, filters ISO-TP First Frames by expected DID before sending Flow Control, aborts early on ECU throttle/lockout NRCs (`0x21`, `0x36`, `0x37`), logs `uds_sweep_*.jsonl`, records `log_path`/`timeout_count`/`abort_reason`/`transcript_truncated` in the write audit, and unconditionally restores silent mode (`CanRestoreFailedError` latches audit).
+  As with `uds_request`, the sweep deadline bounds serial frame submission,
+  without shortening the separate silent-mode restoration budget.
+  The transcript is verified before publication; observed counts and the
+  abort reason are preserved in the audit even if publication fails.
+  A DID counts as attempted once its request may have reached the adapter,
+  even if its write, drain or response collection fails. A refusal before
+  submission, a flow-control frame and an unstarted DID do not count.
+  Interrupted sweeps record an early abort without inventing a timeout or
+  other result for an unfinished DID.
 - **Returns (`UdsDidSweepResult`):** `tx_id`, `rx_ids`, `service_id`, `dids_requested`, `dids_attempted`, `positive_count`, `nrc_count`, `timeout_count`, `aborted_early`, `abort_reason`, `entries` (`UdsDidSweepEntry[]`), `frames_tx`, `frames_rx`, `adapter_restored_silent`, `log_path`, `transcript_truncated`, `audit_id`.
 
 ### Tool 10: `write_spi_flash_verified` (capability `spi_program`)

@@ -280,11 +280,7 @@ class Fixed20Parser:
                     break
                 start += 1
                 continue
-            if (
-                buf[start + 2] != 0x01
-                or buf[start + 9] > 8
-                or buf[end - 1] != (sum(mv[start + 2 : end - 1]) & 0xFF)
-            ):
+            if buf[start + 2] != 0x01:
                 start += 1
                 continue
             frame_type, frame_format, arbitration_id, dlc = _FIXED20_FIELDS.unpack_from(buf, start + 3)
@@ -293,6 +289,8 @@ class Fixed20Parser:
                 frame_type not in (0x01, 0x02)
                 or frame_format not in (0x01, 0x02)
                 or arbitration_id > (0x1FFFFFFF if extended else 0x7FF)
+                or dlc > 8
+                or buf[end - 1] != (sum(mv[start + 2 : end - 1]) & 0xFF)
             ):
                 start += 1
                 continue
@@ -304,13 +302,3 @@ class Fixed20Parser:
             start = end
         self._pending = buf[start:]
         return frames
-
-
-def decode_stream(data: bytes, frame_mode: str) -> list[CanFrame]:
-    if frame_mode == "fixed20":
-        parser: VariableParser | Fixed20Parser = Fixed20Parser()
-    elif frame_mode == "variable":
-        parser = VariableParser()
-    else:
-        raise ToolInputError("frame_mode must be 'variable' or 'fixed20'")
-    return parser.feed(data)

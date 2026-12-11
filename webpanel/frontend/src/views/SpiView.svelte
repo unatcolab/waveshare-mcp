@@ -5,6 +5,17 @@
   import type { SpiDumpResult, SpiEraseResult, SpiProbeResult, SpiWriteResult, ToolCallResponse } from '../lib/types';
 
   const SPISPEEDS = ['468.75K', '937.5K', '1.875M', '3.75M', '7.5M', '15M', '30M', '60M'] as const;
+  const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+  const DEFAULT_DUMP_NAME = 'spi_dump.bin';
+
+  function validDumpName(name: string): boolean {
+    return name.length <= 241 && /^[A-Za-z0-9._-]+$/.test(name)
+      && name !== '.' && name !== '..' && !name.endsWith('.verified.json');
+  }
+
+  function validChipName(name: string): boolean {
+    return name.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9._:()/+\-]*$/.test(name) && !name.includes('..');
+  }
 
   let readSpeed = $state<(typeof SPISPEEDS)[number]>('1.875M');
   let writeSpeed = $state<(typeof SPISPEEDS)[number]>('937.5K');
@@ -15,24 +26,101 @@
   let probeRes = $state<SpiProbeResult | null>(null);
 
   // Verified dual-read dump (spi_acquire)
-  let dumpFilename = $state('spi_dump.bin');
+  let defaultDumpName = $state(DEFAULT_DUMP_NAME);
+  let dumpFilename = $state(DEFAULT_DUMP_NAME);
+  let nextDumpNumber = 2;
   let dumping = $state(false);
   let dumpRes = $state<SpiDumpResult | null>(null);
 
   // Program (spi_program)
   let writeImagePath = $state('');
-  let programming = $state(false);
+  let writing = $state(false);
   let writeOutcome = $state.raw<{ image: string; response: ToolCallResponse<SpiWriteResult> } | null>(null);
 
   // Erase (spi_erase)
-  let eraseBackupSha = $state('');
+  let eraseBackupPath = $state('');
+  let eraseDigestOverride = $state<string | null>(null);
+  let eraseChipOverride = $state<string | null>(null);
   let erasing = $state(false);
   let eraseRes = $state<SpiEraseResult | null>(null);
 
   const binImages = $derived(bench.artifacts?.binary_images ?? []);
   const verifiedBackups = $derived(bench.artifacts?.verified_backups ?? []);
+  const selectedBackup = $derived(verifiedBackups.find((b) => b.path === eraseBackupPath));
+  const eraseDigest = $derived(eraseDigestOverride ?? selectedBackup?.sha256 ?? '');
+  const eraseChip = $derived(eraseChipOverride ?? selectedBackup?.chip_name ?? '');
+  const eraseChipName = $derived(eraseChip.trim() || selectedChip.trim());
+  const spiBusy = $derived(probing || dumping || writing || erasing);
+  const dumpNameConflict = $derived(dumpPathExists(dumpFilename));
+  const dumpError = $derived(
+    !validDumpName(dumpFilename) ? 'Use 1–241 ASCII letters, digits, dots, dashes or underscores. “.”, “..” and .verified.json are reserved.'
+      : dumpNameConflict ? 'This dump filename or its verification record already exists.'
+      : null,
+  );
+  const selectedChipTrimmed = $derived(selectedChip.trim());
+  const selectedChipError = $derived(
+    selectedChipTrimmed && !validChipName(selectedChipTrimmed)
+      ? 'Chip name must be 1–128 ASCII characters (letters, digits, . _ : ( ) / + -) without "..".'
+      : null,
+  );
+  const eraseChipError = $derived(
+    eraseChipName && !validChipName(eraseChipName)
+      ? 'Erase chip name must be 1–128 ASCII characters without "..".'
+      : null,
+  );
+  const probedChip = $derived(probeRes?.detected_chips.length === 1 ? probeRes.detected_chips[0] : null);
+  const probeChipSize = $derived(
+    probedChip && selectedChipTrimmed === probedChip.model
+      ? (probedChip.size_kb ?? 0) * 1024
+      : 0,
+  );
+  const selectedImage = $derived(binImages.find((img) => img.path === writeImagePath));
+  const writeImageError = $derived(
+    selectedImage ? imageSizeError(selectedImage.size_bytes)
+      : writeImagePath ? 'The selected image is no longer in the artifact catalog.'
+      : null,
+  );
+  const canProbe = $derived(bench.canInvokeRead && !spiBusy);
+  const canDump = $derived(bench.canInvokeWrite('dump_spi_flash_verified') && !spiBusy && !dumpError && !selectedChipError);
+  const canWrite = $derived(bench.canInvokeWrite('write_spi_flash_verified') && !spiBusy && !selectedChipError && Boolean(selectedImage) && !writeImageError);
+  const canErase = $derived(bench.canInvokeWrite('erase_spi_flash_chip') && !spiBusy
+    && Boolean(eraseChipName) && !eraseChipError && /^[0-9a-fA-F]{64}$/.test(eraseDigest.trim()));
+
+  $effect(() => {
+    if (bench.artifacts && eraseBackupPath && !selectedBackup) eraseBackupPath = '';
+  });
+
+  function dumpPathExists(name: string): boolean {
+    const path = `dumps/${name}`;
+    return bench.artifacts?.artifacts.some(
+      (artifact) => artifact.path === path || artifact.path === `${path}.verified.json`,
+    ) ?? false;
+  }
+
+  function advanceDumpName(): void {
+    let name: string;
+    do {
+      name = `spi_dump_${nextDumpNumber++}.bin`;
+    } while (dumpPathExists(name));
+    defaultDumpName = name;
+    dumpFilename = name;
+  }
+
+  function imageSizeError(size: number): string | null {
+    if (size < 1) return 'Image is empty.';
+    if (size > MAX_IMAGE_BYTES) return 'Image exceeds the 16 MiB limit.';
+    if (probeChipSize && size > probeChipSize) return `Image exceeds the probed chip size (${formatBytes(probeChipSize)}).`;
+    return null;
+  }
+
+  function selectEraseBackup(path: string): void {
+    eraseBackupPath = path;
+    if (selectedBackup?.sha256) eraseDigestOverride = null;
+    if (selectedBackup?.chip_name) eraseChipOverride = null;
+  }
 
   async function runProbe(): Promise<void> {
+    if (!canProbe) return;
     probing = true;
     probeRes = null;
     selectedChip = '';
@@ -53,19 +141,23 @@
   }
 
   async function runDump(): Promise<void> {
+    if (!canDump) return;
+    const filename = dumpFilename;
+    const usedDefault = filename === defaultDumpName;
     dumping = true;
     dumpRes = null;
     try {
       const args: Record<string, unknown> = {
-        output_filename: dumpFilename.trim(),
+        output_filename: filename,
         programmer: 'ch347_spi',
         spispeed: readSpeed,
       };
       if (selectedChip.trim()) args.chip_name = selectedChip.trim();
       const res = await bench.callTool<SpiDumpResult>('dump_spi_flash_verified', args);
       if (res.ok && res.result) {
+        await bench.refreshArtifacts();
+        if (usedDefault && dumpFilename === filename) advanceDumpName();
         dumpRes = res.result;
-        void bench.refreshArtifacts();
       }
     } finally {
       dumping = false;
@@ -73,8 +165,9 @@
   }
 
   async function runWrite(): Promise<void> {
+    if (!canWrite) return;
     const targetImage = writeImagePath;
-    programming = true;
+    writing = true;
     writeOutcome = null;
     try {
       const args: Record<string, unknown> = {
@@ -87,23 +180,23 @@
       writeOutcome = { image: targetImage, response: res };
       if (res.ok) void bench.refreshArtifacts();
     } finally {
-      programming = false;
+      writing = false;
     }
   }
 
   async function runErase(): Promise<void> {
+    if (!canErase) return;
     erasing = true;
     eraseRes = null;
     try {
       const res = await bench.callTool<SpiEraseResult>('erase_spi_flash_chip', {
-        chip_name: selectedChip.trim(),
-        pre_erase_dump_sha256: eraseBackupSha.trim().toLowerCase(),
+        chip_name: eraseChipName,
+        pre_erase_dump_sha256: eraseDigest.trim().toLowerCase(),
         programmer: 'ch347_spi',
         spispeed: writeSpeed,
       });
       if (res.ok && res.result) {
         eraseRes = res.result;
-        void bench.refreshArtifacts();
       }
     } finally {
       erasing = false;
@@ -137,10 +230,13 @@
         <label for="spi-chip">Selected Chip (-c, optional unless ambiguous)</label>
         <input id="spi-chip" class="mono" type="text" bind:value={selectedChip} placeholder="e.g. W25Q64.V" />
       </div>
-      <button class="primary" disabled={!bench.canInvokeRead || probing} onclick={() => void runProbe()}>
+      <button class="primary" disabled={!canProbe} onclick={() => void runProbe()}>
         {probing ? 'Probing SPI…' : `Probe Flash @ ${readSpeed}`}
       </button>
     </div>
+    {#if selectedChipError}
+      <div class="notice crimson">{selectedChipError}</div>
+    {/if}
 
     {#if probeRes}
       <div class="result-block" transition:slide={{ duration: 180 }}>
@@ -156,7 +252,7 @@
 
         {#if probeRes.detected_chips.length > 0}
           <div class="chip-grid">
-            {#each probeRes.detected_chips as chip (chip.model)}
+            {#each probeRes.detected_chips as chip, idx (`${chip.vendor}:${chip.model}:${idx}`)}
               <button
                 class="chip-card"
                 class:picked={selectedChip === chip.model}
@@ -203,12 +299,20 @@
         </div>
         <button
           class="amber"
-          disabled={!bench.canInvokeWrite('dump_spi_flash_verified') || dumping || !dumpFilename.trim()}
+          disabled={!canDump}
           onclick={() => void runDump()}
         >
           {dumping ? 'Dual-Reading & Hashing…' : `Dump Verified @ ${readSpeed}`}
         </button>
       </div>
+      {#if dumpError}
+        <div class="notice amber">
+          <span>{dumpError}</span>
+          {#if dumpNameConflict}
+            <button class="chip" onclick={advanceDumpName}>Choose unused name</button>
+          {/if}
+        </div>
+      {/if}
 
       {#if dumpRes}
         <div class="res-meta" style="margin-top: 10px" transition:slide={{ duration: 160 }}>
@@ -253,7 +357,10 @@
             <select id="spi-img" class="mono" bind:value={writeImagePath}>
               <option value="">Select workspace image…</option>
               {#each binImages as img (img.path)}
-                <option value={img.path}>{img.path} ({formatBytes(img.size_bytes)})</option>
+                {@const sizeError = imageSizeError(img.size_bytes)}
+                <option value={img.path} disabled={Boolean(sizeError)}>
+                  {img.path} ({formatBytes(img.size_bytes)}){sizeError ? ` — ${sizeError}` : ''}
+                </option>
               {/each}
             </select>
           </div>
@@ -267,12 +374,15 @@
           </div>
           <button
             class="danger"
-            disabled={!bench.canInvokeWrite('write_spi_flash_verified') || programming || !writeImagePath}
+            disabled={!canWrite}
             onclick={() => void runWrite()}
           >
-            {programming ? 'Programming…' : 'Program + Verify'}
+            {writing ? 'Programming…' : 'Program + Verify'}
           </button>
         </div>
+        {#if writeImageError}
+          <div class="notice amber">{writeImageError}</div>
+        {/if}
       {/if}
       {#if writeOutcome}
         {@const result = writeOutcome.response.result}
@@ -319,13 +429,8 @@
               <select
                 id="spi-bk"
                 class="mono"
-                onchange={(e) => {
-                  const sel = verifiedBackups.find((b) => b.path === (e.currentTarget as HTMLSelectElement).value);
-                  if (sel) {
-                    if (sel.sha256) eraseBackupSha = sel.sha256;
-                    if (sel.chip_name) selectedChip = sel.chip_name;
-                  }
-                }}
+                value={eraseBackupPath}
+                onchange={(e) => selectEraseBackup(e.currentTarget.value)}
               >
                 <option value="">Choose verified backup in dumps/…</option>
                 {#each verifiedBackups as bk (bk.path)}
@@ -334,18 +439,39 @@
               </select>
             </div>
           {/if}
+          <div class="field" style="flex:1; min-width: 150px">
+            <label for="spi-erase-chip">Erase Chip</label>
+            <input
+              id="spi-erase-chip"
+              class="mono"
+              type="text"
+              value={eraseChip}
+              oninput={(e) => (eraseChipOverride = e.currentTarget.value)}
+              placeholder={selectedChip.trim() || 'Chip model'}
+            />
+          </div>
           <div class="field" style="flex:1; min-width: 180px">
             <label for="spi-sha">Pre-Erase Backup SHA-256 (64 hex chars)</label>
-            <input id="spi-sha" class="mono" type="text" bind:value={eraseBackupSha} placeholder="64-char lowercase sha256" />
+            <input
+              id="spi-sha"
+              class="mono"
+              type="text"
+              value={eraseDigest}
+              oninput={(e) => (eraseDigestOverride = e.currentTarget.value)}
+              placeholder="64-char lowercase sha256"
+            />
           </div>
           <button
             class="danger"
-            disabled={!bench.canInvokeWrite('erase_spi_flash_chip') || erasing || !selectedChip.trim() || !/^[0-9a-fA-F]{64}$/.test(eraseBackupSha.trim())}
+            disabled={!canErase}
             onclick={() => void runErase()}
           >
             {erasing ? 'Erasing…' : 'Erase + Blank Check'}
           </button>
         </div>
+        {#if eraseChipError}
+          <div class="notice crimson">{eraseChipError}</div>
+        {/if}
 
         {#if eraseRes}
           <div class="res-meta" style="margin-top: 8px" transition:slide={{ duration: 160 }}>

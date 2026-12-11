@@ -1,26 +1,46 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { slide } from 'svelte/transition';
-  import { api, formatBytes, shortSha } from '../lib/api';
+  import { api, formatBytes, httpStatus, shortSha } from '../lib/api';
   import { bench } from '../lib/store.svelte';
   import type { PendingApproval } from '../lib/types';
 
-  let resolving = $state<Record<string, boolean>>({});
+  let resolving = $state<Record<string, 'approve' | 'deny'>>({});
   let denyReasons = $state<Record<string, string>>({});
+  let truncatedAck = $state<Record<string, boolean>>({});
+
+  $effect(() => {
+    const activeIds = new Set(bench.pendingApprovals.map((item) => item.approval_id));
+    untrack(() => {
+      for (const id of Object.keys(denyReasons)) {
+        if (!activeIds.has(id)) delete denyReasons[id];
+      }
+      for (const id of Object.keys(truncatedAck)) {
+        if (!activeIds.has(id)) delete truncatedAck[id];
+      }
+    });
+  });
+
+  function clearApproval(id: string): void {
+    bench.removePendingApproval(id);
+    delete denyReasons[id];
+    delete truncatedAck[id];
+  }
 
   async function decide(item: PendingApproval, decision: 'approve' | 'deny'): Promise<void> {
-    if (resolving[item.approval_id]) return;
-    resolving = { ...resolving, [item.approval_id]: true };
+    const id = item.approval_id;
+    if (resolving[id] || (decision === 'approve' && item.arguments_truncated && !truncatedAck[id])) return;
+    const gen = bench.authSessionGen;
+    const reason = decision === 'deny' ? denyReasons[id]?.trim() : undefined;
+    resolving[id] = decision;
     try {
-      await api.decideApproval(item.approval_id, decision, denyReasons[item.approval_id]);
-      const nextReasons = { ...denyReasons };
-      delete nextReasons[item.approval_id];
-      denyReasons = nextReasons;
+      await api.decideApproval(id, decision, reason || undefined);
+      if (gen === bench.authSessionGen) clearApproval(id);
     } catch (e) {
-      bench.reportException(e, item.tool);
+      if (gen === bench.authSessionGen && httpStatus(e) === 409) clearApproval(id);
+      bench.reportException(e, item.tool, gen);
     } finally {
-      const next = { ...resolving };
-      delete next[item.approval_id];
-      resolving = next;
+      delete resolving[id];
     }
   }
 </script>
@@ -37,9 +57,20 @@
             <span class="pill crimson mono">{item.capability}</span>
           </div>
           <div class="gate-actions">
+            {#if item.arguments_truncated}
+              <div class="gate-preview-warning">
+                <strong>Arguments preview truncated beyond display limit — verify carefully before approving.</strong>
+                <label>
+                  <input type="checkbox" bind:checked={truncatedAck[item.approval_id]} />
+                  Approve despite truncated preview
+                </label>
+              </div>
+            {/if}
             <input
               type="text"
               class="deny-reason"
+              aria-label="Deny reason (optional)"
+              maxlength={256}
               placeholder="Optional deny reason…"
               bind:value={denyReasons[item.approval_id]}
               disabled={Boolean(resolving[item.approval_id])}
@@ -49,14 +80,14 @@
               disabled={Boolean(resolving[item.approval_id])}
               onclick={() => void decide(item, 'deny')}
             >
-              Deny
+              {resolving[item.approval_id] === 'deny' ? 'Denying…' : 'Deny'}
             </button>
             <button
               class="small-btn primary"
-              disabled={Boolean(resolving[item.approval_id])}
+              disabled={Boolean(resolving[item.approval_id]) || (item.arguments_truncated && !truncatedAck[item.approval_id])}
               onclick={() => void decide(item, 'approve')}
             >
-              {resolving[item.approval_id] ? 'Sending…' : 'Approve & Execute'}
+              {resolving[item.approval_id] === 'approve' ? 'Approving…' : 'Approve & Execute'}
             </button>
           </div>
         </div>
@@ -67,17 +98,13 @@
 
         {#if item.image_preview}
           <div class="gate-img mono">
-            {#if item.image_preview.ok}
-              <span>
-                <strong>Image bound to SHA-256:</strong>
-                {item.image_preview.path} ({formatBytes(item.image_preview.size_bytes ?? 0)}) ·
-                <code>{shortSha(item.image_preview.sha256)}</code>
-              </span>
-              {#if item.image_preview.head_hex}
-                <div class="gate-hex">head: {item.image_preview.head_hex}</div>
-              {/if}
-            {:else}
-              <span class="err">Preview warning: {item.image_preview.error}</span>
+            <span>
+              <strong>Image bound to SHA-256:</strong>
+              {item.image_preview.path} ({formatBytes(item.image_preview.size_bytes)}) ·
+              <code>{shortSha(item.image_preview.sha256)}</code>
+            </span>
+            {#if item.image_preview.head_hex}
+              <div class="gate-hex">head: {item.image_preview.head_hex}</div>
             {/if}
           </div>
         {/if}
@@ -97,6 +124,9 @@
     flex-direction: column;
     gap: 8px;
     margin-bottom: 10px;
+    max-height: min(38vh, 340px);
+    overflow-y: auto;
+    flex-shrink: 0;
   }
   .gate-card {
     background: rgba(245, 158, 11, 0.08);
@@ -128,6 +158,18 @@
     gap: 6px;
     flex-wrap: wrap;
   }
+  .gate-preview-warning {
+    flex-basis: 100%;
+    font-size: 12px;
+    color: var(--amber);
+  }
+  .gate-preview-warning label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 4px;
+    color: var(--text-0);
+  }
   .deny-reason {
     width: 170px;
     font-size: 11.5px;
@@ -152,9 +194,6 @@
     font-size: 11px;
     color: var(--text-2);
     word-break: break-all;
-  }
-  .err {
-    color: var(--crimson);
   }
   .gate-args summary {
     font-size: 11px;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { slide } from 'svelte/transition';
   import { api, shortSha } from '../lib/api';
   import { bench } from '../lib/store.svelte';
@@ -13,6 +14,22 @@
   } from '../lib/types';
 
   const CAN_BITRATES = [5000, 10000, 20000, 50000, 100000, 125000, 200000, 250000, 400000, 500000, 800000, 1000000];
+  const MAX_PREVIEW_FRAMES = 100;
+  const LOG_PAGE_SIZE = 250;
+
+  function inRange(value: unknown, min: number, max: number): value is number {
+    return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
+  }
+
+  function parseHexBytes(text: string): string | null {
+    const compact = text.replace(/\s+/g, '');
+    return compact.length % 2 === 0 && /^[0-9a-fA-F]*$/.test(compact) ? compact.toUpperCase() : null;
+  }
+
+  function parseHexInt(text: string, maxDigits: number): number {
+    const hex = text.trim().replace(/^0x/i, '');
+    return hex.length <= maxDigits && /^[0-9a-fA-F]+$/.test(hex) ? Number.parseInt(hex, 16) : NaN;
+  }
 
   // Listen state
   let device = $state('waveshare_can_a');
@@ -20,20 +37,23 @@
   let frameMode = $state<'variable' | 'fixed20'>('variable');
   let durationSec = $state(5.0);
   let dbcPath = $state('');
-  let maxPreviewFrames = $state(100);
   let listening = $state(false);
   let captureRes = $state<CanCaptureResult | null>(null);
 
   // Offline / historical log inspection
-  const LOG_PAGE_SIZE = 250;
   let loadedLog = $state<CanLogPageResponse | null>(null);
   let loadedLogPath = $state<string | null>(null);
+  let loadedLogSeenInCatalog = false;
   let logLoading = $state(false);
+  let logChanged = $state(false);
+  let loadedLogFilter = $state<{ text: string; field: 'arb_id' | 'data_q'; arb_id?: string; data_q?: string } | null>(null);
   let logReqSeq = 0;
+  let logAbort: AbortController | null = null;
   let filterReloadTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Filter & expand state
   let arbFilter = $state('');
+  let filterField = $state<'arb_id' | 'data_q'>('arb_id');
   let expandedRow = $state<number | null>(null);
 
   // Gated TX batch builder (1..16 frames)
@@ -67,6 +87,8 @@
   let diffActLog = $state('');
   let diffingCan = $state(false);
   let canDiffRes = $state<CanLogDiffResponse | null>(null);
+  let canDiffSeq = 0;
+  let canDiffAbort: AbortController | null = null;
 
   // Guided 0x22 UDS DID Sweep (gated on can_tx + HWBENCH_ALLOW_UNCONFIRMED_CAN_TX=1)
   let sweepStartDid = $state('0xF180');
@@ -78,6 +100,15 @@
 
   const dbcOptions = $derived(bench.artifacts?.dbc_files ?? []);
   const canLogs = $derived((bench.artifacts?.artifacts ?? []).filter((a) => a.kind === 'can_log'));
+  const passiveCanLogs = $derived(canLogs.filter((log) => !/^(?:can_tx_|uds_)/i.test(log.name)));
+  const deviceInput = $derived(device.trim());
+  const canBusy = $derived(listening || sending || sendingUds || sweepingUds);
+  const listenValid = $derived(bench.canInvokeRead && !canBusy && Boolean(deviceInput) && inRange(durationSec, 1, 60));
+  const filterText = $derived(arbFilter.trim());
+  const filterPending = $derived(
+    Boolean(loadedLog && (filterText !== loadedLogFilter?.text || (filterText && filterField !== loadedLogFilter?.field))),
+  );
+  const filterTooLong = $derived(filterField === 'arb_id' && filterText.length > 32);
   const canTxAllowed = $derived(
     bench.canInvokeWrite('send_can_frames') && Boolean(bench.inventory?.allow_unconfirmed_can_tx),
   );
@@ -89,23 +120,54 @@
   );
 
   $effect(() => {
-    if (bench.selectedCanLogFile) {
-      const target = bench.selectedCanLogFile;
-      bench.selectedCanLogFile = null;
-      void openSavedCanLog(target);
-    }
+    const preferred = bench.preferredCanAlias;
+    if (!preferred) return;
+    untrack(() => {
+      device = preferred;
+      bench.preferredCanAlias = '';
+    });
   });
 
-  const activeFrames = $derived.by(() => {
-    if (loadedLog) return loadedLog.frames;
-    return captureRes?.decoded_preview ?? [];
+  $effect(() => {
+    const target = bench.selectedCanLogFile;
+    if (!target) return;
+    untrack(() => {
+      bench.selectedCanLogFile = null;
+      void openSavedCanLog(target);
+    });
+  });
+
+  $effect(() => {
+    if (!bench.artifacts) return;
+    const logs = canLogs;
+    const captures = passiveCanLogs;
+    const dbcs = dbcOptions;
+    untrack(() => {
+      if (loadedLogPath) {
+        if (logs.some((log) => log.path === loadedLogPath)) {
+          loadedLogSeenInCatalog = true;
+        } else if (loadedLogSeenInCatalog) {
+          clearLoadedCanLog();
+        }
+      }
+      if (dbcPath && !dbcs.includes(dbcPath)) {
+        dbcPath = '';
+        if (loadedLogPath) void openSavedCanLog(loadedLogPath);
+      }
+      setDiffLogs(
+        captures.some((log) => log.path === diffBaseLog) ? diffBaseLog : '',
+        captures.some((log) => log.path === diffActLog) ? diffActLog : '',
+      );
+    });
   });
 
   const filteredFrames = $derived.by(() => {
-    const q = arbFilter.trim().toLowerCase();
-    const list = q
-      ? activeFrames.filter((f) => f.arbitration_id.toLowerCase().includes(q) || f.data_hex.toLowerCase().includes(q))
-      : activeFrames;
+    // Saved-log pages are already filtered and normalized by the backend.
+    const q = filterText.toLowerCase();
+    const preview = !loadedLogPath ? captureRes?.decoded_preview ?? [] : [];
+    const list = loadedLog ? loadedLog.frames : q
+      ? preview.filter((f) => f.arbitration_id.toLowerCase().includes(q) || f.data_hex.toLowerCase().includes(q))
+      : preview;
 
     // Annotate changed bytes vs previous frame with the same arbitration_id for instant diff visibility
     const lastBytesById = new Map<string, string[]>();
@@ -124,68 +186,78 @@
     return Array.from(new Set(raw));
   });
 
-  function validateFrame(f: CanFrameSpec): string | null {
-    const cleanId = f.id.trim().replace(/^0x/i, '');
-    if (!/^[0-9a-fA-F]{1,8}$/.test(cleanId)) return 'Invalid hex ID';
-    const num = Number.parseInt(cleanId, 16);
-    if (!f.extended && num > 0x7ff) return 'Standard ID must be ≤ 0x7FF';
-    if (f.extended && num > 0x1fffffff) return 'Extended ID must be ≤ 0x1FFFFFFF';
-    const hexTokens = f.data_hex.trim();
-    if (f.rtr && hexTokens.length > 0) return 'RTR frame must have empty data';
-    if (hexTokens.length > 0) {
-      const compact = hexTokens.replace(/\s+/g, '');
-      if (!/^[0-9a-fA-F]+$/.test(compact) || compact.length % 2 !== 0) return 'Hex bytes must be even hex digits';
-      if (compact.length / 2 > 8) return 'Classic CAN max 8 bytes';
-    }
-    return null;
+  function validateFrame(f: CanFrameSpec): { frame: CanFrameSpec; error: string | null } {
+    const id = f.id.trim();
+    const num = parseHexInt(id, 8);
+    const data = f.rtr ? '' : parseHexBytes(f.data_hex);
+    const error = Number.isNaN(num) ? 'Invalid hex ID'
+      : !f.extended && num > 0x7ff ? 'Standard ID must be ≤ 0x7FF'
+      : f.extended && num > 0x1fffffff ? 'Extended ID must be ≤ 0x1FFFFFFF'
+      : data === null ? 'Payload must be even hex digits'
+      : data.length > 16 ? 'Classic CAN max 8 bytes'
+      : null;
+    return { frame: { id, extended: f.extended, rtr: f.rtr, data_hex: data ?? '' }, error };
   }
 
-  const txErrors = $derived(txFrames.map(validateFrame));
-  const txValid = $derived(txFrames.length >= 1 && txFrames.length <= 16 && txErrors.every((e) => e === null));
+  const validatedFrames = $derived(txFrames.map(validateFrame));
+  const txValid = $derived(
+    canTxAllowed && !canBusy && Boolean(deviceInput) && txFrames.length >= 1 && txFrames.length <= 16
+      && inRange(txGapMs, 1, 1000) && Number.isInteger(txGapMs) && validatedFrames.every((entry) => !entry.error),
+  );
 
-  const udsError = $derived.by((): string | null => {
-    const cleanTx = udsTxId.trim().replace(/^0x/i, '');
-    if (!/^[0-9a-fA-F]{1,8}$/.test(cleanTx)) return 'Invalid TX hex ID';
-    const txNum = Number.parseInt(cleanTx, 16);
-    if (!udsExtended && txNum > 0x7ff) return 'TX ID must be ≤ 0x7FF (11-bit)';
-    if (udsExtended && txNum > 0x1fffffff) return 'TX ID must be ≤ 0x1FFFFFFF';
-
-    if (udsRxId.trim()) {
-      const cleanRx = udsRxId.trim().replace(/^0x/i, '');
-      if (!/^[0-9a-fA-F]{1,8}$/.test(cleanRx)) return 'Invalid RX hex ID';
-      const rxNum = Number.parseInt(cleanRx, 16);
-      if (!udsExtended && rxNum > 0x7ff) return 'RX ID must be ≤ 0x7FF (11-bit)';
-      if (udsExtended && rxNum > 0x1fffffff) return 'RX ID must be ≤ 0x1FFFFFFF';
+  const udsTxNum = $derived(parseHexInt(udsTxId, 8));
+  const udsFunctional = $derived(!udsExtended && udsTxNum === 0x7df);
+  const udsAddressError = $derived.by(() => {
+    const maxId = udsExtended ? 0x1fffffff : 0x7ff;
+    if (Number.isNaN(udsTxNum)) return 'Invalid TX hex ID';
+    if (udsTxNum > maxId) return `TX ID must be ≤ 0x${maxId.toString(16).toUpperCase()}`;
+    if (!udsRxId.trim()) {
+      if (!udsExtended && (udsFunctional || (udsTxNum >= 0x7e0 && udsTxNum <= 0x7e7))) return null;
+      return 'Enter an RX ID for this TX address.';
     }
-
-    const cleanSid = udsServiceId.trim().replace(/^0x/i, '');
-    if (!/^[0-9a-fA-F]{1,2}$/.test(cleanSid)) return 'Service ID must be 1 hex byte (0x00–0xFF)';
-
-    const rawData = udsDataHex.trim();
-    if (rawData) {
-      const compact = rawData.replace(/\s+/g, '');
-      if (!/^[0-9a-fA-F]+$/.test(compact) || compact.length % 2 !== 0) {
-        return 'Payload must be even hex digits';
-      }
-      if (compact.length / 2 > 4094) return 'ISO-TP payload exceeds 4094 bytes';
-    }
-
-    const to = Number(udsTimeoutSec);
-    if (!Number.isFinite(to) || to < 0.1 || to > 10.0) return 'Timeout must be 0.1–10.0 s';
+    const rxNum = parseHexInt(udsRxId, 8);
+    if (Number.isNaN(rxNum)) return 'Invalid RX hex ID';
+    if (rxNum > maxId) return `RX ID must be ≤ 0x${maxId.toString(16).toUpperCase()}`;
     return null;
   });
+  const pendingValid = $derived(inRange(udsMaxPending, 0, 20) && Number.isInteger(udsMaxPending));
+  const udsData = $derived(parseHexBytes(udsDataHex));
+  const udsError = $derived.by(() => {
+    if (udsAddressError) return udsAddressError;
+    if (Number.isNaN(parseHexInt(udsServiceId, 2))) return 'Service ID must be 1 hex byte (0x00–0xFF)';
+    if (udsData === null) return 'Payload must be even hex digits';
+    if (udsFunctional && udsData.length > 12) return 'Standard 0x7DF functional requests allow at most 6 data bytes.';
+    if (udsData.length > 8188) return 'ISO-TP payload exceeds 4094 bytes';
+    if (!inRange(udsTimeoutSec, 0.1, 10)) return 'Timeout must be 0.1–10 s';
+    if (!pendingValid) return 'Max 0x78 must be a whole number from 0–20';
+    return null;
+  });
+  const sweepError = $derived.by(() => {
+    if (udsAddressError) return udsAddressError;
+    if (!pendingValid) return 'Max 0x78 above must be a whole number from 0–20';
+    const start = parseHexInt(sweepStartDid, 4);
+    const end = parseHexInt(sweepEndDid, 4);
+    if (Number.isNaN(start) || Number.isNaN(end) || end < start || end - start >= 32) {
+      return 'Enter an ascending 16-bit hex range of at most 32 DIDs.';
+    }
+    if (!inRange(sweepGapMs, 10, 1000) || !Number.isInteger(sweepGapMs)) return 'Gap must be a whole number from 10–1000 ms';
+    if (!inRange(sweepTimeoutSec, 0.1, 5)) return 'Timeout must be 0.1–5 s';
+    return null;
+  });
+  const udsValid = $derived(udsAllowed && !canBusy && Boolean(deviceInput) && !udsError);
+  const sweepValid = $derived(udsSweepAllowed && !canBusy && Boolean(deviceInput) && !sweepError);
 
   async function runListen(): Promise<void> {
+    if (!listenValid) return;
+    clearLoadedCanLog();
     listening = true;
-    loadedLog = null;
-    loadedLogPath = null;
     try {
       const args: Record<string, unknown> = {
-        device_alias_or_port: device,
-        can_bitrate: Number(bitrate),
+        device_alias_or_port: deviceInput,
+        can_bitrate: bitrate,
         frame_mode: frameMode,
-        duration_sec: Number(durationSec),
-        max_preview_frames: Number(maxPreviewFrames),
+        duration_sec: durationSec,
+        max_preview_frames: MAX_PREVIEW_FRAMES,
       };
       if (dbcPath) args.dbc_path = dbcPath;
       const res = await bench.callTool<CanCaptureResult>('listen_can', args);
@@ -198,30 +270,83 @@
     }
   }
 
-  async function openSavedCanLog(relPath: string, offset = 0): Promise<void> {
-    const reqId = ++logReqSeq;
+  function cancelLogLoad(): void {
+    if (filterReloadTimer !== null) {
+      clearTimeout(filterReloadTimer);
+      filterReloadTimer = null;
+    }
+    ++logReqSeq;
+    logAbort?.abort();
+    logAbort = null;
+    logLoading = false;
+  }
+
+  function clearLoadedCanLog(): void {
+    cancelLogLoad();
+    loadedLog = null;
+    loadedLogPath = null;
+    loadedLogSeenInCatalog = false;
+    logChanged = false;
+    expandedRow = null;
+    loadedLogFilter = null;
+  }
+
+  async function openSavedCanLog(relPath: string, offset = 0, revision?: string): Promise<void> {
+    if (revision && (filterPending || logChanged || logLoading)) return;
+    cancelLogLoad();
+    if (loadedLogPath !== relPath || (loadedLog && loadedLog.dbc_applied !== (dbcPath || null))) {
+      loadedLog = null;
+      loadedLogFilter = null;
+      expandedRow = null;
+      logChanged = false;
+    }
+    if (loadedLogPath !== relPath) {
+      loadedLogSeenInCatalog = canLogs.some((log) => log.path === relPath);
+    }
     loadedLogPath = relPath;
+    if (filterTooLong) return;
+
+    const reqId = logReqSeq;
+    const abort = new AbortController();
+    const gen = bench.authSessionGen;
+    logAbort = abort;
     logLoading = true;
-    const trimmed = arbFilter.trim();
-    const isArbQuery =
-      trimmed.toLowerCase().startsWith('0x') ||
-      uniqueIds.some((uid) => uid.toLowerCase().includes(trimmed.toLowerCase()));
+    const field = filterField;
+    const { text, field: appliedField, ...filter } = (revision && loadedLogFilter) || {
+      text: filterText,
+      field,
+      arb_id: filterText && field === 'arb_id' ? filterText : undefined,
+      data_q: filterText && field === 'data_q' ? filterText : undefined,
+    };
     try {
       const page = await api.getCanLog(relPath, {
         offset,
         limit: LOG_PAGE_SIZE,
-        arb_id: trimmed && isArbQuery ? trimmed : undefined,
-        data_q: trimmed && !isArbQuery ? trimmed : undefined,
+        ...filter,
+        revision,
         dbc: dbcPath || undefined,
+        signal: abort.signal,
       });
-      if (reqId !== logReqSeq) return;
+      if (reqId !== logReqSeq || gen !== bench.authSessionGen) return;
       loadedLog = page;
+      loadedLogFilter = { text, field: appliedField, ...filter };
+      logChanged = false;
       expandedRow = null;
     } catch (e) {
-      if (reqId !== logReqSeq) return;
-      bench.reportException(e, 'read_can_log');
+      if (reqId !== logReqSeq || gen !== bench.authSessionGen || bench.handleUnauthorized(e, gen)) return;
+      if (e instanceof Error && 'status' in e) {
+        if (e.status === 409) {
+          logChanged = true;
+          return;
+        }
+        if (!revision && e.status === 404) clearLoadedCanLog();
+      }
+      bench.reportException(e, 'read_can_log', gen);
     } finally {
-      if (reqId === logReqSeq) logLoading = false;
+      if (reqId === logReqSeq) {
+        logAbort = null;
+        logLoading = false;
+      }
     }
   }
 
@@ -230,16 +355,11 @@
     sending = true;
     try {
       const res = await bench.callTool<CanWriteResult>('send_can_frames', {
-        device_alias_or_port: device,
-        can_bitrate: Number(bitrate),
+        device_alias_or_port: deviceInput,
+        can_bitrate: bitrate,
         frame_mode: frameMode,
-        frames: txFrames.map((f) => ({
-          id: f.id.trim(),
-          extended: f.extended,
-          rtr: f.rtr,
-          data_hex: f.rtr ? '' : f.data_hex.trim(),
-        })),
-        inter_frame_gap_ms: Number(txGapMs),
+        frames: validatedFrames.map(({ frame }) => frame),
+        inter_frame_gap_ms: txGapMs,
       });
       if (res.ok && res.result) {
         txRes = res.result;
@@ -252,32 +372,28 @@
 
   $effect(() => {
     return () => {
-      if (filterReloadTimer) {
-        clearTimeout(filterReloadTimer);
-        filterReloadTimer = null;
-      }
+      cancelLogLoad();
+      invalidateCanDiff();
     };
   });
 
   function setArbFilter(next: string, immediate = false): void {
+    const previous = filterText;
     arbFilter = next;
-    if (!loadedLogPath) return;
-    if (filterReloadTimer) {
-      clearTimeout(filterReloadTimer);
-      filterReloadTimer = null;
-    }
+    if (!loadedLogPath || (!immediate && filterText === previous)) return;
     const target = loadedLogPath;
     if (immediate) {
-      void openSavedCanLog(target, 0);
-    } else {
-      filterReloadTimer = setTimeout(() => {
-        filterReloadTimer = null;
-        if (loadedLogPath === target) {
-          void openSavedCanLog(target, 0);
-        }
-      }, 220);
+      void openSavedCanLog(target);
+      return;
     }
+    cancelLogLoad();
+    if (filterTooLong) return;
+    filterReloadTimer = setTimeout(() => {
+      filterReloadTimer = null;
+      void openSavedCanLog(target);
+    }, 220);
   }
+
   function addTxFrame(): void {
     if (txFrames.length >= 16) return;
     txFrames = [...txFrames, { _uid: nextTxUid++, id: '0x124', extended: false, rtr: false, data_hex: '' }];
@@ -299,19 +415,19 @@
   }
 
   async function runUdsRequest(): Promise<void> {
-    if (udsError) return;
+    if (!udsValid) return;
     sendingUds = true;
     try {
       const args: Record<string, unknown> = {
-        device_alias_or_port: device,
-        can_bitrate: Number(bitrate),
+        device_alias_or_port: deviceInput,
+        can_bitrate: bitrate,
         frame_mode: frameMode,
         tx_id: udsTxId.trim(),
         extended: udsExtended,
         service_id: udsServiceId.trim(),
-        data_hex: udsDataHex.trim(),
-        timeout_sec: Number(udsTimeoutSec),
-        max_response_pending: Number(udsMaxPending),
+        data_hex: udsData,
+        timeout_sec: udsTimeoutSec,
+        max_response_pending: udsMaxPending,
       };
       if (udsRxId.trim()) args.rx_id = udsRxId.trim();
       const res = await bench.callTool<UdsRequestResult>('uds_request', args);
@@ -324,32 +440,59 @@
     }
   }
 
+  function invalidateCanDiff(): void {
+    ++canDiffSeq;
+    canDiffAbort?.abort();
+    canDiffAbort = null;
+    canDiffRes = null;
+    diffingCan = false;
+  }
+
+  function setDiffLogs(baseline: string, action: string): void {
+    if (baseline === diffBaseLog && action === diffActLog) return;
+    invalidateCanDiff();
+    diffBaseLog = baseline;
+    diffActLog = action;
+  }
+
   async function runCanDiff(): Promise<void> {
+    invalidateCanDiff();
     if (!diffBaseLog || !diffActLog) return;
+    const reqId = canDiffSeq;
+    const abort = new AbortController();
+    const gen = bench.authSessionGen;
+    canDiffAbort = abort;
     diffingCan = true;
     try {
-      canDiffRes = await api.diffCanLogs(diffBaseLog, diffActLog);
+      const result = await api.diffCanLogs(diffBaseLog, diffActLog, abort.signal);
+      if (reqId === canDiffSeq && gen === bench.authSessionGen) canDiffRes = result;
     } catch (e) {
-      bench.reportException(e, 'diff_can_logs');
+      if (reqId === canDiffSeq && gen === bench.authSessionGen && !bench.handleUnauthorized(e, gen)) {
+        bench.reportException(e, 'diff_can_logs', gen);
+      }
     } finally {
-      diffingCan = false;
+      if (reqId === canDiffSeq) {
+        canDiffAbort = null;
+        diffingCan = false;
+      }
     }
   }
 
   async function runUdsSweep(): Promise<void> {
+    if (!sweepValid) return;
     sweepingUds = true;
     try {
       const args: Record<string, unknown> = {
-        device_alias_or_port: device,
-        can_bitrate: Number(bitrate),
+        device_alias_or_port: deviceInput,
+        can_bitrate: bitrate,
         frame_mode: frameMode,
         tx_id: udsTxId.trim(),
         extended: udsExtended,
         start_did: sweepStartDid.trim(),
         end_did: sweepEndDid.trim(),
-        timeout_sec: Number(sweepTimeoutSec),
-        inter_request_gap_ms: Number(sweepGapMs),
-        max_response_pending: Number(udsMaxPending),
+        timeout_sec: sweepTimeoutSec,
+        inter_request_gap_ms: sweepGapMs,
+        max_response_pending: udsMaxPending,
       };
       if (udsRxId.trim()) args.rx_id = udsRxId.trim();
       const res = await bench.callTool<UdsDidSweepResult>('uds_sweep_dids', args);
@@ -372,14 +515,16 @@
           SILENT MODE · UNCONFIRMED
         </span>
       </div>
-      {#if canLogs.length > 0}
+      {#if canLogs.length > 0 || loadedLogPath}
         <select
           class="mono"
           style="max-width: 240px"
           value={loadedLogPath ?? ''}
+          aria-label="Saved CAN log"
           onchange={(e) => {
-            const v = (e.currentTarget as HTMLSelectElement).value;
+            const v = e.currentTarget.value;
             if (v) void openSavedCanLog(v);
+            else clearLoadedCanLog();
           }}
         >
           <option value="">Inspect saved .jsonl log…</option>
@@ -423,9 +568,10 @@
         <select
           id="can-dbc"
           class="mono"
-          bind:value={dbcPath}
-          onchange={() => {
-            if (loadedLogPath) void openSavedCanLog(loadedLogPath, loadedLog?.offset ?? 0);
+          value={dbcPath}
+          onchange={(e) => {
+            dbcPath = e.currentTarget.value;
+            setArbFilter(arbFilter, true);
           }}
         >
           <option value="">(raw hex only)</option>
@@ -435,12 +581,21 @@
         </select>
       </div>
 
-      <button class="primary" disabled={!bench.canInvokeRead || listening} onclick={() => void runListen()}>
+      <button class="primary" disabled={!listenValid} onclick={() => void runListen()}>
         {listening ? 'Listening…' : 'Listen CAN'}
       </button>
     </div>
 
-    {#if captureRes || loadedLog}
+    {#if logChanged && loadedLogPath}
+      <div class="notice crimson">
+        <span role="status">The CAN log or DBC changed. Reload to use the current files.</span>
+        <button class="chip" disabled={logLoading} onclick={() => loadedLogPath && void openSavedCanLog(loadedLogPath)}>
+          Reload from first page
+        </button>
+      </div>
+    {/if}
+
+    {#if captureRes || loadedLogPath}
       <div class="meta-bar" transition:slide={{ duration: 160 }}>
         {#if loadedLog}
           <span class="pill violet mono">LOG · {loadedLog.path}</span>
@@ -453,20 +608,24 @@
           {#if loadedLog.total_matched > loadedLog.limit}
             <button
               class="chip mono"
-              disabled={logLoading || loadedLog.offset <= 0}
-              onclick={() => loadedLogPath && void openSavedCanLog(loadedLogPath, Math.max(0, (loadedLog?.offset ?? 0) - LOG_PAGE_SIZE))}
+              disabled={logLoading || logChanged || filterPending || loadedLog.offset <= 0}
+              onclick={() => loadedLog && void openSavedCanLog(
+                loadedLog.path, Math.max(0, loadedLog.offset - LOG_PAGE_SIZE), loadedLog.revision,
+              )}
             >
               ◀ Prev
             </button>
             <button
               class="chip mono"
-              disabled={logLoading || loadedLog.offset + loadedLog.limit >= loadedLog.total_matched}
-              onclick={() => loadedLogPath && void openSavedCanLog(loadedLogPath, (loadedLog?.offset ?? 0) + LOG_PAGE_SIZE)}
+              disabled={logLoading || logChanged || filterPending || loadedLog.offset + loadedLog.limit >= loadedLog.total_matched}
+              onclick={() => loadedLog && void openSavedCanLog(
+                loadedLog.path, loadedLog.offset + LOG_PAGE_SIZE, loadedLog.revision,
+              )}
             >
               Next ▶
             </button>
           {/if}
-        {:else if captureRes}
+        {:else if !loadedLogPath && captureRes}
           <span class="pill cyan mono">{captureRes.bitrate / 1000} kbps · {captureRes.device_mode}</span>
           <span class="pill mono">{captureRes.total_frames} frames</span>
           <span class="pill mono">{captureRes.unique_arbitration_ids.length} IDs{captureRes.ids_truncated ? '+' : ''}</span>
@@ -474,23 +633,61 @@
           <span class="pill mono" title={captureRes.log_sha256}>sha {shortSha(captureRes.log_sha256)}</span>
         {/if}
 
+        {#if loadedLogPath}
+          <select
+            class="mono"
+            style="width:auto; min-width:96px"
+            aria-label="Saved CAN log filter field"
+            bind:value={filterField}
+            onchange={() => {
+              if (loadedLogPath && filterText) setArbFilter(arbFilter, true);
+            }}
+          >
+            <option value="arb_id">Arb ID</option>
+            <option value="data_q">Data hex</option>
+          </select>
+        {/if}
         <input
           class="mono filter-input"
           type="text"
+          maxlength={loadedLogPath && filterField === 'arb_id' ? 32 : 64}
+          aria-label="Filter CAN frames by arbitration ID or hex data"
+          aria-invalid={Boolean(loadedLogPath && filterTooLong)}
           value={arbFilter}
           oninput={(e) => setArbFilter((e.currentTarget as HTMLInputElement).value, false)}
-          placeholder="Filter Arb ID / hex…"
+          onkeydown={(e) => { if (e.key === 'Enter') setArbFilter(arbFilter, true); }}
+          placeholder={loadedLogPath ? (filterField === 'arb_id' ? 'Filter Arb ID (e.g. 0x123)…' : 'Filter payload hex (e.g. AABB)…') : 'Filter Arb ID / hex…'}
         />
       </div>
+      {#if loadedLogPath && filterTooLong}
+        <div class="notice amber">Arbitration ID filters can be at most 32 characters.</div>
+      {:else if filterPending}
+        <div class="notice amber" role="status">The displayed page uses the previous filter. Press Enter to apply the new filter now.</div>
+      {/if}
+      {#if !loadedLogPath && captureRes && (captureRes.total_frames > captureRes.decoded_preview.length || captureRes.capture_truncated || captureRes.preview_truncated)}
+        <div class="notice amber" role="status">
+          <span>
+            Preview: {captureRes.decoded_preview.length} of {captureRes.total_frames} recorded frames.
+            {captureRes.capture_truncated ? 'Capture was truncated; the saved log contains only recorded frames.' : ''}
+          </span>
+          {#if captureRes.log_path}
+            <button class="chip" onclick={() => captureRes?.log_path && bench.openCanLog(captureRes.log_path)}>Open Saved Log</button>
+          {/if}
+        </div>
+      {/if}
 
       {#if uniqueIds.length > 0}
         <div class="id-chips">
           <button class="chip mono" class:sel={!arbFilter} onclick={() => setArbFilter('', true)}>ALL</button>
           {#each uniqueIds.slice(0, 28) as uid (uid)}
+            {@const chipActive = arbFilter.toLowerCase() === uid.toLowerCase() && (!loadedLogPath || filterField === 'arb_id')}
             <button
               class="chip mono"
-              class:sel={arbFilter.toLowerCase() === uid.toLowerCase()}
-              onclick={() => setArbFilter(arbFilter.toLowerCase() === uid.toLowerCase() ? '' : uid, true)}
+              class:sel={chipActive}
+              onclick={() => {
+                filterField = 'arb_id';
+                setArbFilter(chipActive ? '' : uid, true);
+              }}
             >
               {uid}
             </button>
@@ -498,7 +695,7 @@
         </div>
       {/if}
 
-      {#if !loadedLog && (captureRes?.id_summaries?.length ?? 0) > 0}
+      {#if !loadedLogPath && (captureRes?.id_summaries?.length ?? 0) > 0}
         {@const summaries = captureRes?.id_summaries ?? []}
         <div class="table-wrap summary-wrap" transition:slide={{ duration: 160 }}>
           <table class="can-table mono">
@@ -653,8 +850,8 @@
               disabled={frame.rtr}
               placeholder="00 11 22 33 44 55 66 77"
             />
-            {#if txErrors[idx]}
-              <span class="pill crimson">{txErrors[idx]}</span>
+            {#if validatedFrames[idx]?.error}
+              <span class="pill crimson">{validatedFrames[idx].error}</span>
             {/if}
             <button class="ghost" disabled={txFrames.length <= 1} onclick={() => removeTxFrame(frame._uid)}>✕</button>
           </div>
@@ -670,7 +867,7 @@
         <button
           class="danger"
           style="margin-left:auto"
-          disabled={!canTxAllowed || !txValid || sending}
+          disabled={!txValid}
           onclick={() => void runSend()}
         >
           {sending ? 'Submitting…' : `Submit ${txFrames.length} Frame${txFrames.length > 1 ? 's' : ''}`}
@@ -681,7 +878,7 @@
         <div class="meta-bar" transition:slide={{ duration: 160 }}>
           <span class="pill emerald mono">{txRes.frames_submitted} submitted to adapter</span>
           <span class="pill {txRes.adapter_restored_silent ? 'cyan' : 'crimson'}">
-            silent restore: {txRes.adapter_restored_silent ? 'queued' : 'FAILED'}
+            {txRes.adapter_restored_silent ? 'Restore command queued; mode unconfirmed' : 'Silent restore failed'}
           </span>
           <button style="margin-left:auto" onclick={() => txRes && bench.jumpToAudit(txRes.audit_id)}>
             Audit {txRes.audit_id.slice(0, 8)}
@@ -730,9 +927,9 @@
           <input id="uds-tx" class="mono" type="text" bind:value={udsTxId} placeholder="0x7E0" />
         </div>
 
-        <div class="field" style="width: 120px">
-          <label for="uds-rx">RX ID (optional)</label>
-          <input id="uds-rx" class="mono" type="text" bind:value={udsRxId} placeholder="auto (tx+8)" />
+        <div class="field" style="min-width: 148px">
+          <label for="uds-rx">RX ID</label>
+          <input id="uds-rx" class="mono" type="text" bind:value={udsRxId} placeholder="Auto for 7DF / 7E0–7E7" aria-describedby="uds-rx-hint" />
         </div>
 
         <label class="chk" style="padding-bottom: 6px">
@@ -762,7 +959,7 @@
 
         <button
           class="amber"
-          disabled={!udsAllowed || sendingUds || Boolean(udsError)}
+          disabled={!udsValid}
           onclick={() => void runUdsRequest()}
         >
           {sendingUds ? 'Exchanging…' : 'Send UDS Request'}
@@ -770,6 +967,9 @@
         {#if udsError}
           <span class="pill crimson">{udsError}</span>
         {/if}
+      </div>
+      <div id="uds-rx-hint" class="muted">
+        Leave RX blank for standard TX 0x7E0–0x7E7 (TX + 8) or 0x7DF (responders 0x7E8–0x7EF). Other TX IDs require an RX ID.
       </div>
 
       {#if udsRes}
@@ -784,8 +984,14 @@
             {/if}
             <span class="pill mono">{udsRes.frames_tx} TX / {udsRes.frames_rx} RX</span>
             <span class="pill {udsRes.adapter_restored_silent ? 'cyan' : 'crimson'}">
-              silent restore: {udsRes.adapter_restored_silent ? 'OK' : 'FAILED'}
+              {udsRes.adapter_restored_silent ? 'Restore command queued; mode unconfirmed' : 'Silent restore failed'}
             </span>
+            {#if udsRes.host_submission_complete === false}
+              <span class="pill crimson">Host submission incomplete</span>
+            {/if}
+            {#if udsRes.transcript_truncated}
+              <span class="pill amber">Transcript truncated</span>
+            {/if}
             <button style="margin-left:auto" onclick={() => udsRes && bench.jumpToAudit(udsRes.audit_id)}>
               Audit {udsRes.audit_id.slice(0, 8)}
             </button>
@@ -832,11 +1038,14 @@
           </div>
           <button
             class="amber"
-            disabled={!udsSweepAllowed || sweepingUds}
+            disabled={!sweepValid}
             onclick={() => void runUdsSweep()}
           >
             {sweepingUds ? 'Sweeping 0x22…' : 'Sweep 0x22 DIDs'}
           </button>
+          {#if sweepError}
+            <span class="pill crimson">{sweepError}</span>
+          {/if}
         </div>
 
         {#if udsSweepRes}
@@ -889,18 +1098,18 @@
     <div class="field-grid">
       <div class="field" style="flex:1; min-width:190px">
         <label for="can-diff-a">Baseline Capture (Idle .jsonl)</label>
-        <select id="can-diff-a" bind:value={diffBaseLog}>
+        <select id="can-diff-a" value={diffBaseLog} onchange={(e) => setDiffLogs(e.currentTarget.value, diffActLog)}>
           <option value="">Select baseline CAN log…</option>
-          {#each canLogs as lg (lg.path)}
+          {#each passiveCanLogs as lg (lg.path)}
             <option value={lg.path}>{lg.path}</option>
           {/each}
         </select>
       </div>
       <div class="field" style="flex:1; min-width:190px">
         <label for="can-diff-b">Action Capture (Trigger .jsonl)</label>
-        <select id="can-diff-b" bind:value={diffActLog}>
+        <select id="can-diff-b" value={diffActLog} onchange={(e) => setDiffLogs(diffBaseLog, e.currentTarget.value)}>
           <option value="">Select action CAN log…</option>
-          {#each canLogs as lg (lg.path)}
+          {#each passiveCanLogs as lg (lg.path)}
             <option value={lg.path}>{lg.path}</option>
           {/each}
         </select>
@@ -915,6 +1124,15 @@
     </div>
 
     {#if canDiffRes}
+      <div class="meta-bar">
+        <span>Baseline: <code>{canDiffRes.baseline_path}</code></span>
+        <span>Action: <code>{canDiffRes.action_path}</code></span>
+      </div>
+      {#if canDiffRes.truncated}
+        <div class="notice amber" role="status">
+          Partial evidence: comparison limits were reached. Counts below describe observed results only; absence is not conclusive.
+        </div>
+      {/if}
       <div class="meta-bar" transition:slide={{ duration: 150 }}>
         <span class="pill cyan mono">{canDiffRes.only_in_action.length} new in action</span>
         <span class="pill amber mono">{canDiffRes.changed_candidates.length} changed candidates</span>
@@ -922,7 +1140,7 @@
         <span class="pill emerald mono">{canDiffRes.unchanged_count} unchanged</span>
       </div>
 
-      {#if canDiffRes.only_in_action.length > 0 || canDiffRes.changed_candidates.length > 0}
+      {#if canDiffRes.only_in_action.length > 0 || canDiffRes.changed_candidates.length > 0 || canDiffRes.only_in_baseline.length > 0}
         <div class="table-wrap" style="max-height: 240px; margin-top:6px">
           <table class="data-table mono">
             <thead>
@@ -935,19 +1153,22 @@
               </tr>
             </thead>
             <tbody>
-              {#each canDiffRes.only_in_action as row (`new-${row.arbitration_id}`)}
+              {#each canDiffRes.only_in_action as row (`new-${row.arbitration_id}:${row.extended ? 'ext' : 'std'}`)}
                 <tr>
-                  <td class="c-cyan">{row.arbitration_id}</td>
+                  <td class="c-cyan">{row.arbitration_id}{#if row.extended} <span class="pill">EXT</span>{/if}</td>
                   <td><span class="pill emerald">NEW</span></td>
                   <td>—</td>
                   <td>{row.action_sample_hex || '—'}</td>
                   <td>{row.action_hz ? `${row.action_hz} Hz` : `${row.action_count}f`}</td>
                 </tr>
               {/each}
-              {#each canDiffRes.changed_candidates as row (`chg-${row.arbitration_id}`)}
+              {#each canDiffRes.changed_candidates as row (`chg-${row.arbitration_id}:${row.extended ? 'ext' : 'std'}`)}
                 <tr>
-                  <td class="c-cyan">{row.arbitration_id}</td>
-                  <td><span class="pill amber">CHANGED</span></td>
+                  <td class="c-cyan">{row.arbitration_id}{#if row.extended} <span class="pill">EXT</span>{/if}</td>
+                  <td>
+                    <span class="pill amber">CHANGED</span>
+                    {#if row.rtr_changed}<span class="pill amber">RTR</span>{/if}
+                  </td>
                   <td class="c-amber">{row.novel_bit_mask || '—'}</td>
                   <td>{row.baseline_sample_hex || '—'} → {row.action_sample_hex || '—'}</td>
                   <td>
@@ -959,6 +1180,15 @@
                       —
                     {/if}
                   </td>
+                </tr>
+              {/each}
+              {#each canDiffRes.only_in_baseline as row (`base-${row.arbitration_id}:${row.extended ? 'ext' : 'std'}`)}
+                <tr>
+                  <td class="c-cyan">{row.arbitration_id}{#if row.extended} <span class="pill">EXT</span>{/if}</td>
+                  <td><span class="pill">ONLY BASELINE</span></td>
+                  <td>—</td>
+                  <td>{row.baseline_sample_hex || '—'} → —</td>
+                  <td>{row.baseline_hz ? `${row.baseline_hz} Hz` : `${row.baseline_count}f`}</td>
                 </tr>
               {/each}
             </tbody>
